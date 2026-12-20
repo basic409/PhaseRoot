@@ -19,6 +19,7 @@ pub mod insn;
 pub mod kallsyms;
 pub mod ksymtab;
 pub mod pe;
+pub mod rox_map;
 pub mod scan;
 pub mod scratch;
 pub mod typehash;
@@ -31,7 +32,7 @@ pub use blob::{
 };
 pub use bootimg::{BootError, BootHeader, BootImage};
 pub use entry::{screen, Replay, Verdict};
-pub use hole::{find_hole, verify_hole, Hole, HoleError};
+pub use hole::{find_hole, verify_hole, Hole, HoleError, HoleKind};
 pub use hook::{plan_hook, HookError, HookPatch};
 pub use image::{DecompressError, ImageHeader};
 pub use inject::{

@@ -238,7 +238,7 @@ fun CapConfigContent(
                         isBusy -> "正在更新 SVE..."
                         allowed -> "已授予 Root 的应用不适用 SVE"
                         !sveGlobalEnabled -> "请先在「设置」中开启 SVE 总开关"
-                        else -> "开启后对该应用启用 SVE，隐藏真实 Root 环境"
+                        else -> "开启后对该应用启用 SVE 主体隔离"
                     }
                     AnimatedContent(
                         targetState = sveHint,

@@ -160,17 +160,24 @@ fn exactly_one<'a>(args: &'a [String], sub: &str) -> Result<&'a str, Box<dyn std
     }
 }
 
-/// Return the uncompressed kernel payload; reject compressed streams (symbol/offset analysis needs raw bytes).
+/// Return the uncompressed kernel payload; transparently decompresses gzip / LZ4 streams.
 ///
-/// Shared by `symbols`, `kallsyms`, `offsets`, and `survey`.
-fn raw_kernel<'a>(img: &'a BootImage<'a>) -> Result<&'a [u8], Box<dyn std::error::Error>> {
+/// Shared by `symbols`, `kallsyms`, `offsets`, `entries`, `holes`, `typehash`, `assemble`,
+/// `survey`, `dis`, and `patch`.
+fn raw_kernel<'a>(
+    img: &'a BootImage<'a>,
+) -> Result<std::borrow::Cow<'a, [u8]>, Box<dyn std::error::Error>> {
     if img.kernel.is_empty() {
         return Err("the image has no kernel payload".into());
     }
     match Compression::detect(img.kernel) {
-        Compression::Raw => Ok(img.kernel),
+        Compression::Raw => Ok(std::borrow::Cow::Borrowed(img.kernel)),
+        Compression::Gzip | Compression::Lz4Frame | Compression::Lz4Legacy => {
+            let out = patch_engine::image::decompress(img.kernel)?;
+            Ok(std::borrow::Cow::Owned(out))
+        }
         other => Err(format!(
-            "the kernel is a {} stream; run extract to decompress it first",
+            "the kernel is a {} stream; decompress it first",
             other.as_str()
         )
         .into()),
@@ -332,7 +339,8 @@ fn cmd_symbols(args: &[String]) -> CmdResult {
 
     let data = std::fs::read(path)?;
     let img = BootImage::parse(&data)?;
-    let plain = raw_kernel(&img)?;
+    let plain_cow = raw_kernel(&img)?;
+    let plain: &[u8] = &plain_cow;
 
     let tab = Ksymtab::parse(plain)?;
     println!("spans         : {}", tab.spans().len());
@@ -379,7 +387,8 @@ fn cmd_survey(args: &[String]) -> CmdResult {
     let path = exactly_one(args, "survey")?;
     let data = std::fs::read(path)?;
     let img = BootImage::parse(&data)?;
-    let plain = raw_kernel(&img)?;
+    let plain_cow = raw_kernel(&img)?;
+    let plain: &[u8] = &plain_cow;
     let tab = Ksymtab::parse(plain)?;
     let ks = Kallsyms::parse(plain, &tab)?;
     let resolve = |name: &str| ks.value_of(name);
@@ -418,7 +427,8 @@ fn cmd_holes(args: &[String]) -> CmdResult {
     let path = exactly_one(args, "holes")?;
     let data = std::fs::read(path)?;
     let img = BootImage::parse(&data)?;
-    let plain = raw_kernel(&img)?;
+    let plain_cow = raw_kernel(&img)?;
+    let plain: &[u8] = &plain_cow;
 
     let tab = Ksymtab::parse(plain)?;
     let ks = Kallsyms::parse(plain, &tab)?;
@@ -439,7 +449,14 @@ fn cmd_holes(args: &[String]) -> CmdResult {
     let need = 1usize;
     match patch_engine::find_hole(plain, &ks, need) {
         Ok(hole) => {
-            println!("usable hole : 0x{:x} .. 0x{:x}", hole.start, hole.end);
+            let kind = match hole.kind {
+                patch_engine::HoleKind::Text => "text",
+                patch_engine::HoleKind::RodataTail => "rodata-tail (boot-time ROX)",
+            };
+            println!(
+                "usable hole : 0x{:x} .. 0x{:x} [{}]",
+                hole.start, hole.end, kind
+            );
             println!(
                 "capacity    : {} B ({} pages); payload fit not evaluated",
                 hole.len(),
@@ -448,7 +465,12 @@ fn cmd_holes(args: &[String]) -> CmdResult {
             println!("bound symbol : {}", hole.bound_symbol);
             println!();
             println!("safety criteria (all passed):");
-            println!("  - inside the executable mapping");
+            if hole.kind == patch_engine::HoleKind::Text {
+                println!("  - inside the executable mapping");
+            } else {
+                println!("  - inside [__start_rodata, __init_begin) after static page tables");
+                println!("  - mapped ROX at boot via init_rox_trampoline / mark_rodata_ro");
+            }
             println!("  - start is page aligned");
             println!("  - content is all zero (overwriting destroys no vendor data)");
             println!("  - no kernel symbol inside the hole");
@@ -475,7 +497,8 @@ fn cmd_typehash(args: &[String]) -> CmdResult {
     let path = exactly_one(args, "typehash")?;
     let data = std::fs::read(path)?;
     let img = BootImage::parse(&data)?;
-    let plain = raw_kernel(&img)?;
+    let plain_cow = raw_kernel(&img)?;
+    let plain: &[u8] = &plain_cow;
 
     let tab = Ksymtab::parse(plain)?;
     let ks = Kallsyms::parse(plain, &tab)?;
@@ -761,7 +784,8 @@ fn cmd_patch(args: &[String]) -> CmdResult {
         }
     }
     let img = BootImage::parse(&data)?;
-    let plain = raw_kernel(&img)?;
+    let plain_cow = raw_kernel(&img)?;
+    let plain: &[u8] = &plain_cow;
 
     // Entry guard against double-patching: see `find_existing_patch`.
     if let Some(at) = find_existing_patch(plain) {
@@ -924,10 +948,14 @@ fn cmd_patch(args: &[String]) -> CmdResult {
         )
     })?;
     println!(
-        "      code hole 0x{:x}..0x{:x} ({} B)",
+        "      code hole 0x{:x}..0x{:x} ({} B, {})",
         hole.start,
         hole.end,
-        hole.len()
+        hole.len(),
+        match hole.kind {
+            patch_engine::HoleKind::Text => "text",
+            patch_engine::HoleKind::RodataTail => "rodata-tail + boot-time ROX",
+        }
     );
 
     let hook = patch_engine::plan_hook(name, verdict, hole.start, blob.len())?;
@@ -1108,6 +1136,17 @@ fn cmd_patch(args: &[String]) -> CmdResult {
         avc_rva + 0x24
     );
 
+    if hole.kind == patch_engine::HoleKind::RodataTail {
+        let (slot, rox_patches) =
+            patch_engine::rox_map::plan_rodata_rox_patches(plain, &ks, &hole)?;
+        println!(
+            "      boot-time ROX mapping: init trampoline @0x{:x}, {} patches (map_kernel + mark_rodata_ro)",
+            slot,
+            rox_patches.len()
+        );
+        extra_hooks.extend(rox_patches);
+    }
+
     // Writable region: landing spot for payload handshake state (the `.text` hole is RX-only).
     let scratch = patch_engine::find_scratch(&ks, patch_engine::scratch::STATE_SIZE)
         .map_err(|e| format!("no writable region: {e}"))?;
@@ -1199,16 +1238,44 @@ fn cmd_patch(args: &[String]) -> CmdResult {
 
     // 6. Inject.
     println!("[6/6] injecting ...");
-    let mut out = patch_engine::inject_into_hole(
-        &img,
-        &data,
-        &blob,
-        &cfg.to_bytes(),
-        &hook,
-        hole.start,
-        (binary_size, 0), // BSS lives in the writable scratch region, not in the code hole.
-    )?;
-    patch_engine::apply_extra_hooks(&mut out, img.payload_start(), &extra_hooks)?;
+    let comp = Compression::detect(img.kernel);
+    let out = if matches!(comp, Compression::Raw) {
+        let mut out = patch_engine::inject_into_hole(
+            &img,
+            &data,
+            &blob,
+            &cfg.to_bytes(),
+            &hook,
+            hole.start,
+            (binary_size, 0), // BSS lives in the writable scratch region, not in the code hole.
+        )?;
+        patch_engine::apply_extra_hooks(&mut out, img.payload_start(), &extra_hooks)?;
+        out
+    } else {
+        let mut patched_kernel = plain.to_vec();
+        patch_engine::inject::patch_kernel_in_hole(
+            &mut patched_kernel,
+            &blob,
+            &cfg.to_bytes(),
+            &hook,
+            hole.start,
+            (binary_size, 0),
+        )?;
+        patch_engine::apply_extra_hooks(&mut patched_kernel, 0, &extra_hooks)?;
+        let recompressed = patch_engine::image::compress(&patched_kernel, comp)?;
+        let rebuilt = img.rebuild(&data, &recompressed, img.ramdisk);
+        if rebuilt.len() > data.len() {
+            return Err(format!(
+                "repacked compressed image ({} B) exceeds original partition ({} B)",
+                rebuilt.len(),
+                data.len()
+            )
+            .into());
+        }
+        let mut padded = rebuilt;
+        padded.resize(data.len(), 0);
+        padded
+    };
 
     // Write out: temp file -> read-back verify -> atomic publish.
     // Overwriting the target directly risks leaving a half-written image on failure.
@@ -1240,7 +1307,7 @@ fn cmd_patch(args: &[String]) -> CmdResult {
     } else {
         match BootImage::parse(&back) {
             Ok(bi) => match raw_kernel(&bi) {
-                Ok(pl) => find_existing_patch(pl).is_some(),
+                Ok(pl) => find_existing_patch(&pl).is_some(),
                 Err(_) => false,
             },
             Err(_) => false,
@@ -1259,7 +1326,8 @@ fn cmd_patch(args: &[String]) -> CmdResult {
     // Re-parse the embedded PatchConfig from the assembled kernel bytes and verify its
     // kdf_profile, entry_id, and keys match `cfg`.
     let final_bi = BootImage::parse(&back)?;
-    let final_kernel = raw_kernel(&final_bi)?;
+    let final_kernel_cow = raw_kernel(&final_bi)?;
+    let final_kernel: &[u8] = &final_kernel_cow;
     let final_cfg_off = find_existing_patch(final_kernel)
         .ok_or("post-patch verification failed: embedded PatchConfig missing")?;
     let final_cfg = PatchConfig::from_bytes(
@@ -1419,7 +1487,8 @@ fn cmd_entries(args: &[String]) -> CmdResult {
     let path = image_path.ok_or("missing image path")?;
     let data = std::fs::read(path)?;
     let img = BootImage::parse(&data)?;
-    let plain = raw_kernel(&img)?;
+    let plain_cow = raw_kernel(&img)?;
+    let plain: &[u8] = &plain_cow;
 
     let tab = Ksymtab::parse(plain)?;
     let ks = Kallsyms::parse(plain, &tab)?;
@@ -1581,7 +1650,8 @@ fn cmd_assemble(args: &[String]) -> CmdResult {
 
     let data = std::fs::read(path)?;
     let img = BootImage::parse(&data)?;
-    let plain = raw_kernel(&img)?;
+    let plain_cow = raw_kernel(&img)?;
+    let plain: &[u8] = &plain_cow;
 
     let tab = Ksymtab::parse(plain)?;
     let ks = Kallsyms::parse(plain, &tab)?;
@@ -1658,7 +1728,8 @@ fn cmd_offsets(args: &[String]) -> CmdResult {
     let path = exactly_one(args, "offsets")?;
     let data = std::fs::read(path)?;
     let img = BootImage::parse(&data)?;
-    let plain = raw_kernel(&img)?;
+    let plain_cow = raw_kernel(&img)?;
+    let plain: &[u8] = &plain_cow;
 
     let tab = Ksymtab::parse(plain)?;
     let ks = Kallsyms::parse(plain, &tab)?;
@@ -1728,7 +1799,8 @@ fn cmd_kallsyms(args: &[String]) -> CmdResult {
 
     let data = std::fs::read(path)?;
     let img = BootImage::parse(&data)?;
-    let plain = raw_kernel(&img)?;
+    let plain_cow = raw_kernel(&img)?;
+    let plain: &[u8] = &plain_cow;
 
     let tab = Ksymtab::parse(plain)?;
     let ks = Kallsyms::parse(plain, &tab)?;
@@ -1821,7 +1893,8 @@ fn cmd_dis(args: &[String]) -> CmdResult {
     let name = sym.ok_or("missing --sym")?;
     let data = std::fs::read(path)?;
     let img = BootImage::parse(&data)?;
-    let plain = raw_kernel(&img)?;
+    let plain_cow = raw_kernel(&img)?;
+    let plain: &[u8] = &plain_cow;
     let tab = Ksymtab::parse(plain)?;
     let ks = Kallsyms::parse(plain, &tab)?;
 

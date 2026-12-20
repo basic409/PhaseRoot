@@ -128,7 +128,17 @@ impl core::fmt::Display for HoleError {
 
 impl std::error::Error for HoleError {}
 
-/// A usable text-section code cave.
+/// Which kernel mapping tier the located cave belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HoleKind {
+    /// Already mapped read-only executable inside `[_stext, __start_rodata)`.
+    Text,
+    /// Trailing zero padding inside `[__start_rodata, __init_begin)` after all static
+    /// page tables; requires a boot-time `mark_rodata_ro` ROX mapping patch.
+    RodataTail,
+}
+
+/// A usable code cave.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Hole {
     /// Cave start offset (RVA within payload, page-aligned).
@@ -137,6 +147,8 @@ pub struct Hole {
     pub end: usize,
     /// Upper-bound symbol name (the cave sits immediately **before** it).
     pub bound_symbol: &'static str,
+    /// Mapping tier the cave belongs to.
+    pub kind: HoleKind,
 }
 
 impl Hole {
@@ -151,11 +163,20 @@ impl Hole {
     }
 }
 
-/// Locate an all-zero code cave at the end of `.text`.
+fn align_up(v: usize, align: usize) -> usize {
+    (v + align - 1) & !(align - 1)
+}
+
+/// Locate an all-zero code cave.
 ///
-/// Strategy: scan **backward** from `__start_rodata` (right boundary of the executable
-/// mapping) across all-zero pages to find the maximal contiguous zero region, bounded
-/// on the left by `_stext`.
+/// Tier 1: scan **backward** from `__start_rodata` (right boundary of the executable
+/// mapping) across all-zero pages inside `[_stext, __start_rodata)`.
+///
+/// Tier 2 fallback (when `.text` has no cave large enough, as on kernels whose `.text`
+/// ends immediately with hypervisor code): scan **backward** from `__init_begin` across
+/// all-zero pages inside `[__start_rodata, __init_begin)`, strictly after all static page
+/// tables (`swapper_pg_dir`/`idmap_pg_dir`/`tramp_pg_dir`/`reserved_pg_dir`). This region
+/// is mapped RO at boot and made ROX by `mark_rodata_ro` via the boot-time trampoline.
 ///
 /// `need` is the payload size to place; the returned cave is at least `need` bytes.
 pub fn find_hole(image: &[u8], ks: &Kallsyms, need: usize) -> Result<Hole, HoleError> {
@@ -173,7 +194,7 @@ pub fn find_hole(image: &[u8], ks: &Kallsyms, need: usize) -> Result<Hole, HoleE
         });
     }
 
-    // Scan backward from the right boundary across all-zero pages.
+    // Tier 1: scan backward from the right boundary across all-zero pages.
     let mut start = text_hi;
     while start >= text_lo + PAGE {
         let page_lo = start - PAGE;
@@ -183,18 +204,100 @@ pub fn find_hole(image: &[u8], ks: &Kallsyms, need: usize) -> Result<Hole, HoleE
             break;
         }
     }
-    if start == text_hi {
-        // Not even a single all-zero page exists.
-        return Err(HoleError::TooSmall { need, have: 0 });
+    if start != text_hi {
+        let hole = Hole {
+            start,
+            end: text_hi,
+            bound_symbol: "__start_rodata",
+            kind: HoleKind::Text,
+        };
+        if verify_hole(image, ks, &hole, need).is_ok() {
+            return Ok(hole);
+        }
+        if hole.len() >= need {
+            // Safety invariants failed (non-zero/symbol/reference) -> do not silently fall through.
+            verify_hole(image, ks, &hole, need)?;
+        }
     }
 
+    // Tier 2: trailing zero padding inside [__start_rodata, __init_begin) after static page tables.
+    find_rodata_tail_hole(image, ks, need).ok_or(HoleError::TooSmall { need, have: 0 })
+}
+
+fn find_rodata_tail_hole(image: &[u8], ks: &Kallsyms, need: usize) -> Option<Hole> {
+    let text_lo = ks.value_of("_stext")? as usize;
+    let rodata_lo = ks.value_of("__start_rodata")? as usize;
+    let init_begin = ks
+        .value_of("__init_begin")
+        .or_else(|| ks.value_of("__inittext_begin"))? as usize;
+    if init_begin <= rodata_lo || init_begin > image.len() {
+        return None;
+    }
+
+    // Must have static page tables located and leave them untouched.
+    let mut min_safe_lo = rodata_lo;
+    if let Some(v) = ks.value_of("swapper_pg_end").map(|v| v as usize) {
+        if v >= rodata_lo && v <= init_begin {
+            min_safe_lo = min_safe_lo.max(v);
+        }
+    } else if let Some(v) = ks.value_of("swapper_pg_dir").map(|v| v as usize) {
+        if v >= rodata_lo && v < init_begin {
+            min_safe_lo = min_safe_lo.max(v + PAGE);
+        }
+    }
+    for sym in [
+        "idmap_pg_dir",
+        "tramp_pg_dir",
+        "reserved_pg_dir",
+        "init_idmap_pg_dir",
+    ] {
+        if let Some(v) = ks.value_of(sym).map(|v| v as usize) {
+            if v >= rodata_lo && v < init_begin {
+                min_safe_lo = min_safe_lo.max(v + PAGE);
+            }
+        }
+    }
+    for sym in [
+        "__end_rodata",
+        "__idmap_text_end",
+        "__entry_tramp_text_end",
+        "__hyp_rodata_end",
+    ] {
+        if let Some(v) = ks.value_of(sym).map(|v| v as usize) {
+            if v >= rodata_lo && v <= init_begin {
+                min_safe_lo = min_safe_lo.max(align_up(v, PAGE));
+            }
+        }
+    }
+    if min_safe_lo <= rodata_lo || min_safe_lo >= init_begin {
+        return None;
+    }
+
+    // Branch reachability from _stext (payload is jumped to via B imm26 +/-128 MiB).
+    if init_begin.saturating_sub(text_lo) >= 0x0780_0000 {
+        return None;
+    }
+
+    let mut start = init_begin;
+    while start >= min_safe_lo + PAGE {
+        let page_lo = start - PAGE;
+        if image[page_lo..start].iter().all(|&b| b == 0) {
+            start = page_lo;
+        } else {
+            break;
+        }
+    }
+    if start == init_begin {
+        return None;
+    }
     let hole = Hole {
         start,
-        end: text_hi,
-        bound_symbol: "__start_rodata",
+        end: init_begin,
+        bound_symbol: "__init_begin",
+        kind: HoleKind::RodataTail,
     };
-    verify_hole(image, ks, &hole, need)?;
-    Ok(hole)
+    verify_hole(image, ks, &hole, need).ok()?;
+    Some(hole)
 }
 
 /// Verify that a code cave satisfies all safety criteria.
@@ -212,20 +315,73 @@ pub fn verify_hole(image: &[u8], ks: &Kallsyms, hole: &Hole, need: usize) -> Res
     if !hole.start.is_multiple_of(PAGE) {
         return Err(HoleError::Misaligned { start: hole.start });
     }
-    // 3. Within executable mapping.
+    // 3. Within the expected mapping range for this tier.
     let text_lo = ks
         .value_of("_stext")
         .ok_or(HoleError::MissingBoundary { name: "_stext" })? as usize;
-    let text_hi = ks
+    let rodata_lo = ks
         .value_of("__start_rodata")
         .ok_or(HoleError::MissingBoundary {
             name: "__start_rodata",
         })? as usize;
-    if hole.start < text_lo || hole.end > text_hi {
-        return Err(HoleError::NotExecutable {
-            start: hole.start,
-            text: (text_lo, text_hi),
-        });
+    match hole.kind {
+        HoleKind::Text => {
+            if hole.start < text_lo || hole.end > rodata_lo {
+                return Err(HoleError::NotExecutable {
+                    start: hole.start,
+                    text: (text_lo, rodata_lo),
+                });
+            }
+        }
+        HoleKind::RodataTail => {
+            let init_begin = ks
+                .value_of("__init_begin")
+                .or_else(|| ks.value_of("__inittext_begin"))
+                .ok_or(HoleError::MissingBoundary {
+                    name: "__init_begin",
+                })? as usize;
+            if hole.start < rodata_lo || hole.end > init_begin {
+                return Err(HoleError::NotExecutable {
+                    start: hole.start,
+                    text: (rodata_lo, init_begin),
+                });
+            }
+            // Never overlap static page tables.
+            let swapper_pg = match ks.value_of("swapper_pg_end").map(|v| v as usize) {
+                Some(v) if v >= rodata_lo && v <= init_begin => Some(v),
+                _ => ks
+                    .value_of("swapper_pg_dir")
+                    .map(|v| v as usize)
+                    .filter(|&v| v >= rodata_lo && v < init_begin)
+                    .map(|v| v + PAGE),
+            };
+            let Some(swapper_pg) = swapper_pg else {
+                return Err(HoleError::MissingBoundary {
+                    name: "swapper_pg_dir",
+                });
+            };
+            if hole.start < swapper_pg {
+                return Err(HoleError::NotExecutable {
+                    start: hole.start,
+                    text: (swapper_pg, init_begin),
+                });
+            }
+            for sym in [
+                "idmap_pg_dir",
+                "tramp_pg_dir",
+                "reserved_pg_dir",
+                "init_idmap_pg_dir",
+            ] {
+                if let Some(v) = ks.value_of(sym).map(|v| v as usize) {
+                    if v >= rodata_lo && v < init_begin && hole.start < v + PAGE {
+                        return Err(HoleError::NotExecutable {
+                            start: hole.start,
+                            text: (v + PAGE, init_begin),
+                        });
+                    }
+                }
+            }
+        }
     }
     // 4. All-zero contents (overwriting destroys no stock data).
     let region = image
@@ -239,10 +395,10 @@ pub fn verify_hole(image: &[u8], ks: &Kallsyms, hole: &Hole, need: usize) -> Res
     // 5. No kernel symbols inside the cave.
     //
     // Boundary markers sitting exactly at `hole.start` are exempt: symbols like
-    // `__hyp_text_end` mark the end of the preceding region rather than the start
-    // of data inside the cave. Code referencing them only passes the address as an
-    // exclusive boundary (e.g., `end` in `free_reserved_area`) without reading or
-    // writing its contents. Only symbols strictly **inside** the cave indicate use.
+    // `__hyp_text_end` or `swapper_pg_end` mark the end of the preceding region rather than the
+    // start of data inside the cave. Code referencing them only passes the address as an
+    // exclusive boundary without reading or writing its contents. Only symbols strictly
+    // **inside** the cave indicate use.
     for sym in ks.symbols() {
         let v = sym.value as usize;
         if v > hole.start && v < hole.end {
@@ -253,7 +409,7 @@ pub fn verify_hole(image: &[u8], ks: &Kallsyms, hole: &Hole, need: usize) -> Res
         }
     }
     // 6. No data-section pointers pointing into the cave (which would imply reads).
-    let data_lo = ks.value_of("_data").unwrap_or(text_hi as u64) as usize;
+    let data_lo = ks.value_of("_data").unwrap_or(rodata_lo as u64) as usize;
     let mut p = data_lo;
     while p + 8 <= image.len() {
         let mut b = [0u8; 8];
@@ -306,6 +462,7 @@ mod tests {
         assert_eq!(hole.end, 0x20000);
         assert_eq!(hole.len(), 8 * PAGE);
         assert_eq!(hole.bound_symbol, "__start_rodata");
+        assert_eq!(hole.kind, HoleKind::Text);
     }
 
     #[test]
@@ -315,6 +472,7 @@ mod tests {
             start: 0x18000,
             end: 0x19000,
             bound_symbol: "__start_rodata",
+            kind: HoleKind::Text,
         };
         assert!(matches!(
             verify_hole(&buf, &ks, &hole, 8 * PAGE),
@@ -331,6 +489,7 @@ mod tests {
             start: 0x18000,
             end: 0x20000,
             bound_symbol: "__start_rodata",
+            kind: HoleKind::Text,
         };
         assert!(matches!(
             verify_hole(&buf, &ks, &hole, 1024),
@@ -348,6 +507,7 @@ mod tests {
             start: 0x20000,
             end: 0x21000,
             bound_symbol: "__start_rodata",
+            kind: HoleKind::Text,
         };
         assert!(matches!(
             verify_hole(&buf, &ks, &hole, 1024),
@@ -365,6 +525,7 @@ mod tests {
             start: 0x18100,
             end: 0x20000,
             bound_symbol: "__start_rodata",
+            kind: HoleKind::Text,
         };
         assert!(matches!(
             verify_hole(&buf, &ks, &hole, 1024),
@@ -386,6 +547,7 @@ mod tests {
             start: 0x18000,
             end: 0x20000,
             bound_symbol: "__start_rodata",
+            kind: HoleKind::Text,
         };
         assert!(matches!(
             verify_hole(&buf, &ks, &hole, 1024),
@@ -402,6 +564,7 @@ mod tests {
             start: 0x18000,
             end: 0x20000,
             bound_symbol: "__start_rodata",
+            kind: HoleKind::Text,
         };
         assert!(matches!(
             verify_hole(&buf, &ks, &hole, 1024),
@@ -418,6 +581,91 @@ mod tests {
             Err(HoleError::MissingBoundary {
                 name: "__start_rodata"
             })
+        ));
+    }
+
+    /// Synthetic layout like 1+13boot.img: `.text` ends with hyp code (zero cave),
+    /// `__start_rodata`..`__init_begin` has rodata, static page tables, then zero padding.
+    fn synth_rodata_tail() -> (Vec<u8>, Kallsyms) {
+        let mut buf = vec![0xAAu8; 0x100000];
+        // .text 0x10000..0x20000 all non-zero
+        for b in buf[0x10000..0x20000].iter_mut() {
+            *b = 0x11;
+        }
+        // rodata 0x20000..0x28000 non-zero
+        for b in buf[0x20000..0x28000].iter_mut() {
+            *b = 0x22;
+        }
+        // static page tables 0x28000..0x2c000 non-zero
+        for b in buf[0x28000..0x2c000].iter_mut() {
+            *b = 0x33;
+        }
+        // tail padding 0x2c000..0x30000 all zero (16 KiB = 4 pages)
+        for b in buf[0x2c000..0x30000].iter_mut() {
+            *b = 0;
+        }
+        // inittext 0x30000..0x40000 non-zero
+        for b in buf[0x30000..0x40000].iter_mut() {
+            *b = 0x44;
+        }
+        let ks = Kallsyms::from_pairs(&[
+            ("_stext", 0x10000),
+            ("__start_rodata", 0x20000),
+            ("__end_rodata", 0x28000),
+            ("swapper_pg_dir", 0x28000),
+            ("swapper_pg_end", 0x2c000),
+            ("__init_begin", 0x30000),
+            ("_data", 0x38000),
+        ]);
+        (buf, ks)
+    }
+
+    #[test]
+    fn falls_back_to_rodata_tail_when_text_has_no_cave() {
+        let (buf, ks) = synth_rodata_tail();
+        let hole = find_hole(&buf, &ks, 8192).expect("should find rodata tail cave");
+        assert_eq!(hole.kind, HoleKind::RodataTail);
+        assert_eq!(hole.start, 0x2c000);
+        assert_eq!(hole.end, 0x30000);
+        assert_eq!(hole.len(), 4 * PAGE);
+        assert_eq!(hole.bound_symbol, "__init_begin");
+    }
+
+    #[test]
+    fn rodata_tail_ignores_pg_dirs_outside_rodata_region() {
+        let (buf, mut ks) = synth_rodata_tail();
+        // Add init_idmap_pg_dir after __init_begin (in .init.data): it must not
+        // push the lower bound past the actual rodata tail cave.
+        let mut pairs: Vec<(&str, u64)> = ks
+            .symbols()
+            .iter()
+            .map(|s| (s.name.as_str(), s.value))
+            .collect();
+        pairs.push(("init_idmap_pg_dir", 0x34000));
+        ks = Kallsyms::from_pairs(&pairs);
+        let hole = find_hole(&buf, &ks, 8192).expect("should find rodata tail cave");
+        assert_eq!(hole.kind, HoleKind::RodataTail);
+        assert_eq!(hole.start, 0x2c000);
+        assert_eq!(hole.end, 0x30000);
+    }
+
+    #[test]
+    fn rodata_tail_never_overlaps_swapper_pg_dir() {
+        let (mut buf, ks) = synth_rodata_tail();
+        // Zero the static page tables too; without swapper_pg_end guard the scan would
+        // swallow them, but verify_hole must still reject a hole overlapping swapper_pg_dir.
+        for b in buf[0x28000..0x2c000].iter_mut() {
+            *b = 0;
+        }
+        let hole = Hole {
+            start: 0x28000,
+            end: 0x30000,
+            bound_symbol: "__init_begin",
+            kind: HoleKind::RodataTail,
+        };
+        assert!(matches!(
+            verify_hole(&buf, &ks, &hole, 1024),
+            Err(HoleError::NotExecutable { .. })
         ));
     }
 }

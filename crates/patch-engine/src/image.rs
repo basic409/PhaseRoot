@@ -164,6 +164,48 @@ pub fn decompress(data: &[u8]) -> Result<Vec<u8>, DecompressError> {
     }
 }
 
+/// Compresses a kernel payload using the same format detected by [`Compression::detect`].
+///
+/// Supports `Raw`, `Gzip`, `Lz4Frame`, and `Lz4Legacy`; `Zstd`/`Unknown` fail closed.
+pub fn compress(data: &[u8], kind: Compression) -> Result<Vec<u8>, DecompressError> {
+    use std::io::Write;
+
+    match kind {
+        Compression::Raw => Ok(data.to_vec()),
+        Compression::Gzip => {
+            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            enc.write_all(data)
+                .map_err(|e| DecompressError::Corrupt(e.to_string()))?;
+            enc.finish()
+                .map_err(|e| DecompressError::Corrupt(e.to_string()))
+        }
+        Compression::Lz4Frame => {
+            let mut enc = lz4_flex::frame::FrameEncoder::new(Vec::new());
+            enc.write_all(data)
+                .map_err(|e| DecompressError::Corrupt(e.to_string()))?;
+            enc.finish()
+                .map_err(|e| DecompressError::Corrupt(e.to_string()))
+        }
+        Compression::Lz4Legacy => {
+            let mut out = Vec::new();
+            out.extend_from_slice(&LZ4_LEGACY_MAGIC.to_le_bytes());
+            let mut chunk_buf = Vec::new();
+            for chunk in data.chunks(LZ4_MAX_BLOCK) {
+                chunk_buf.resize(lz4_flex::block::get_maximum_output_size(chunk.len()), 0);
+                let n = lz4_flex::block::compress_into(chunk, &mut chunk_buf)
+                    .map_err(|e| DecompressError::Corrupt(e.to_string()))?;
+                out.extend_from_slice(&(n as u32).to_le_bytes());
+                out.extend_from_slice(&chunk_buf[..n]);
+            }
+            // Terminator: 4 zero bytes.
+            out.extend_from_slice(&0u32.to_le_bytes());
+            Ok(out)
+        }
+        Compression::Zstd => Err(DecompressError::Unsupported(Compression::Zstd)),
+        Compression::Unknown => Err(DecompressError::Unsupported(Compression::Unknown)),
+    }
+}
+
 /// Legacy LZ4 frame magic (old format used by `lz4 -l` / Android `mkbootimg`).
 pub const LZ4_LEGACY_MAGIC: u32 = 0x184C_2102;
 
@@ -333,5 +375,27 @@ mod tests {
     fn zstd_reports_unsupported() {
         let e = decompress(&[0x28, 0xB5, 0x2F, 0xFD, 0, 0]).unwrap_err();
         assert!(matches!(e, DecompressError::Unsupported(Compression::Zstd)));
+    }
+
+    #[test]
+    fn compress_roundtrips_all_supported_formats() {
+        let mut payload = image_with_magic();
+        payload.resize(200_000, 0x5A);
+        for (i, b) in payload.iter_mut().enumerate().take(1024) {
+            *b = (i % 251) as u8;
+        }
+        // Restore the ARM64 Image magic so Compression::detect recognizes Raw.
+        let hdr = image_with_magic();
+        payload[..IMAGE_HEADER_LEN].copy_from_slice(&hdr);
+        for kind in [
+            Compression::Raw,
+            Compression::Gzip,
+            Compression::Lz4Frame,
+            Compression::Lz4Legacy,
+        ] {
+            let packed = compress(&payload, kind).unwrap();
+            assert_eq!(Compression::detect(&packed), kind, "magic for {kind:?}");
+            assert_eq!(decompress(&packed).unwrap(), payload, "roundtrip {kind:?}");
+        }
     }
 }

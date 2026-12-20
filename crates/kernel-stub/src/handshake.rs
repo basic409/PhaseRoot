@@ -1563,41 +1563,6 @@ pub unsafe extern "C" fn rust_binder_transaction(tr: u64, reply: u64, _saved_x18
     let _ = (tr, reply, _saved_x18);
 }
 
-/// Whether the caller is an isolated subject and this path is another process state.
-///
-/// Disabled for `/proc` lookups so an isolated app can always inspect its own `/proc/<pid>` state.
-#[cfg(target_arch = "aarch64")]
-#[allow(dead_code)]
-unsafe fn isolated_subject(_name_ptr: u64, _saved_x18: u64) -> bool {
-    false
-}
-
-#[cfg(target_arch = "aarch64")]
-#[allow(dead_code)]
-unsafe fn privacy_confine(norm_text: &[u8], saved_x18: u64) -> Option<(PatchConfig, u64)> {
-    // Observation CLIs (dumpsys, screencap, cmd, service, wm, settings) are transparently redirected
-    // on `execve` (FMODE_EXEC) to the SVE emulation entry for unauthorized SVE-isolated subjects so
-    // the subject observes an independent stock Android environment instead of an EACCES/ENOENT denial.
-    // Stat/lookup and plain O_RDONLY reads (e.g., ELF hash checks) pass through untouched.
-    if !crate::pathrules::is_confined_tool_path(norm_text) {
-        return None;
-    }
-    let cfg = unsafe { crate::config_snapshot() }?;
-    let uid = current_uid(&cfg)?;
-    if uid < 10000 {
-        return None;
-    }
-    let (state, kernel_base) = unsafe { crate::locate_live_state(&cfg) }?;
-    if state.is_uid_allowed(uid) {
-        return None;
-    }
-    if !state.is_emulated_uid(uid) && !state.is_tree_denied(uid) {
-        return None;
-    }
-    unsafe { crate::boottrigger::note_sve_confine(&cfg, saved_x18, uid, 3) };
-    Some((cfg, kernel_base))
-}
-
 /// Common admission result before intercepting the su path.
 ///
 /// The `ViewPath` payload makes this the largest value on the hook's stack, and it cannot be boxed:
@@ -1623,6 +1588,7 @@ unsafe fn check_su_access(
     filename_ptr: u64,
     cfg_out: &mut Option<PatchConfig>,
     saved_x18: u64,
+    is_exec_open: bool,
 ) -> SuAccess {
     if !is_valid_kernel_ptr(filename_ptr) {
         return SuAccess::PassThrough;
@@ -1703,24 +1669,38 @@ unsafe fn check_su_access(
         return SuAccess::EmulateTree(kernel_base, path);
     }
     if !is_target && !is_backing {
-        // KGSL global GPU busy telemetry: return EACCES on open for unprivileged non-allowlisted apps
-        // so per-app GPU busy counters cannot reveal parasitic rendering activity.
-        if !normalized.truncated && crate::pathrules::is_kgsl_global_telemetry_path(norm_text) {
+        // SVE-only gates: KGSL global GPU telemetry (DenyEacces on open) and observation CLIs
+        // (redirect execve to the SVE emulation entry). Ordinary unauthorized apps are untouched.
+        let is_kgsl =
+            !normalized.truncated && crate::pathrules::is_kgsl_global_telemetry_path(norm_text);
+        let is_confined = is_exec_open
+            && !normalized.truncated
+            && crate::pathrules::is_confined_tool_path(norm_text);
+        if is_kgsl || is_confined {
             if let Some(cfg) = unsafe { crate::config_snapshot() } {
                 if let Some(uid) = current_uid(&cfg) {
                     if uid >= 10000 {
-                        if let Some((state, _)) = unsafe { crate::locate_live_state(&cfg) } {
+                        if let Some((state, kernel_base)) =
+                            unsafe { crate::locate_live_state(&cfg) }
+                        {
                             if is_sve_subject(state, uid) {
-                                return SuAccess::DenyEacces;
+                                if is_kgsl {
+                                    return SuAccess::DenyEacces;
+                                }
+                                unsafe {
+                                    crate::boottrigger::note_sve_confine(&cfg, saved_x18, uid, 3)
+                                };
+                                *cfg_out = Some(cfg);
+                                return SuAccess::Emulate(kernel_base);
                             }
                         }
                     }
                 }
             }
         }
-        // Scheme 1: platform observation tools pass through untouched so unprivileged apps get
+        // Platform observation tools pass through untouched for non-SVE apps so they get
         // authentic stock Android behavior (stat/ELF/real ENOENT/EACCES), while /product/bin/su
-        // and /data/adb remain hidden (`-ENOENT`). Optional SVE decoy-su still works when enabled.
+        // and /data/adb remain hidden (`-ENOENT`).
         return SuAccess::PassThrough;
     }
     let Some(cfg) = (unsafe { crate::config_snapshot() }) else {
@@ -2164,7 +2144,7 @@ pub unsafe extern "C" fn rust_filename_lookup(
         return outcome;
     }
     let mut cfg_slot = None;
-    let decision = unsafe { check_su_access(filename, &mut cfg_slot, saved_x18) };
+    let decision = unsafe { check_su_access(filename, &mut cfg_slot, saved_x18, false) };
     let (kernel_base, backing) = match &decision {
         SuAccess::PassThrough => {
             return HookOutcome {
@@ -2242,7 +2222,8 @@ pub unsafe extern "C" fn rust_do_filp_open(
         return outcome;
     }
     let mut cfg_slot = None;
-    let decision = unsafe { check_su_access(pathname, &mut cfg_slot, saved_x18) };
+    let is_exec_open = is_valid_kernel_ptr(op) && (unsafe { read_u32_at(op, 0) } & 0x20) != 0; // __FMODE_EXEC
+    let decision = unsafe { check_su_access(pathname, &mut cfg_slot, saved_x18, is_exec_open) };
     let (kernel_base, backing) = match &decision {
         SuAccess::PassThrough => {
             return HookOutcome {

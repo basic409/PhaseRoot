@@ -326,20 +326,57 @@ pub(crate) fn strip_proc_root(norm: &[u8]) -> &[u8] {
     text
 }
 
+#[cfg(any(target_arch = "aarch64", test))]
+#[inline(never)]
+fn matches_nul_list(s: &[u8], list: &[u8]) -> bool {
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while let Some(&b) = list.get(i) {
+        if b == 0 {
+            if let Some(entry) = list.get(start..i) {
+                if s == entry {
+                    return true;
+                }
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    list.get(start..)
+        .is_some_and(|tail| !tail.is_empty() && s == tail)
+}
+
+#[cfg(any(target_arch = "aarch64", test))]
+#[inline(never)]
+fn strip_nul_prefix<'a>(s: &'a [u8], list: &[u8]) -> Option<&'a [u8]> {
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while let Some(&b) = list.get(i) {
+        if b == 0 {
+            if let Some(pat) = list.get(start..i) {
+                if let Some(rest) = s.strip_prefix(pat) {
+                    return Some(rest);
+                }
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    list.get(start..)
+        .filter(|tail| !tail.is_empty())
+        .and_then(|pat| s.strip_prefix(pat))
+}
+
 /// Whether a normalized path targets any standard `su` entry path (including `/proc/<pid>/root` aliases).
 ///
-/// Explicit inline comparisons avoid static slice tables in `.rodata` (no relocatable fat pointers).
+/// Uses a flat NUL-separated byte table so `.rodata` holds no relocatable pointers.
 #[cfg(any(target_arch = "aarch64", test))]
+#[inline(never)]
 pub(crate) fn is_su_target_path(norm: &[u8]) -> bool {
-    let p = strip_proc_root(norm);
-    p == b"/product/bin/su"
-        || p == b"/system/bin/su"
-        || p == b"/system/xbin/su"
-        || p == b"/system/sbin/su"
-        || p == b"/vendor/bin/su"
-        || p == b"/odm/bin/su"
-        || p == b"/su/bin/su"
-        || p == b"/debug_ramdisk/su"
+    matches_nul_list(
+        strip_proc_root(norm),
+        b"/product/bin/su\0/system/bin/su\0/system/xbin/su\0/system/sbin/su\0/vendor/bin/su\0/odm/bin/su\0/su/bin/su\0/debug_ramdisk/su",
+    )
 }
 
 /// Whether a normalized path points to the real `su` backing binary.
@@ -354,34 +391,15 @@ pub(crate) fn is_sve_backing_path(norm: &[u8]) -> bool {
     strip_proc_root(norm) == b"/data/local/tmp/.pr_sve"
 }
 
-/// Whether a normalized path names an observation CLI confined for untrusted subjects.
+/// Whether a normalized path names an observation CLI confined for SVE subjects.
 #[cfg(any(target_arch = "aarch64", test))]
-#[allow(dead_code)]
+#[inline(never)]
 pub(crate) fn is_confined_tool_path(norm: &[u8]) -> bool {
-    let p = strip_proc_root(norm);
-    p == b"/system/bin/dumpsys"
-        || p == b"/system/bin/screencap"
-        || p == b"/system_ext/bin/dumpsys"
-        || p == b"/system_ext/bin/screencap"
-        || p == b"/system_ext/bin/cmd"
-        || p == b"/system_ext/bin/service"
-        || p == b"/system_ext/bin/wm"
-        || p == b"/system_ext/bin/settings"
-        || p == b"/odm/bin/dumpsys"
-        || p == b"/odm/bin/screencap"
-        || p == b"/odm/bin/cmd"
-        || p == b"/odm/bin/wm"
-        || p == b"/odm/bin/settings"
-        || p == b"/system/bin/cmd"
-        || p == b"/system/bin/service"
-        || p == b"/system/bin/wm"
-        || p == b"/system/bin/settings"
-        || p == b"/vendor/bin/dumpsys"
-        || p == b"/vendor/bin/screencap"
-        || p == b"/vendor/bin/cmd"
-        || p == b"/vendor/bin/service"
-        || p == b"/vendor/bin/wm"
-        || p == b"/vendor/bin/settings"
+    strip_nul_prefix(
+        strip_proc_root(norm),
+        b"/system/bin/\0/system_ext/bin/\0/odm/bin/\0/vendor/bin/",
+    )
+    .is_some_and(|base| matches_nul_list(base, b"dumpsys\0screencap\0cmd\0service\0wm\0settings"))
 }
 
 /// Whether a normalized path targets a raw framebuffer device node.
@@ -616,6 +634,7 @@ mod tests {
             "/proc/self/root/system/bin/su",
             "/proc/thread-self/root/product/bin/su",
             "/proc/1234/root/vendor/bin//su",
+            "/debug_ramdisk/su",
         ] {
             let norm = norm_of(alias);
             assert!(is_su_target_path(&norm), "must match su alias: {alias}");
@@ -630,6 +649,8 @@ mod tests {
 
         assert!(is_confined_tool_path(&norm_of("/system/bin//dumpsys")));
         assert!(is_confined_tool_path(&norm_of("/system/bin//screencap")));
+        assert!(is_confined_tool_path(&norm_of("/vendor/bin/settings")));
+        assert!(is_confined_tool_path(&norm_of("/system/bin/settings")));
         assert!(!is_confined_tool_path(&norm_of(
             "/system/bin/app_process64"
         )));

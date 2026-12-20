@@ -186,7 +186,7 @@ fun SettingsScreen(
                     SettingsGroup(title = "实验性功能") {
                         SettingToggleRow(
                             title = "SVE",
-                            subtitle = "为指定未授权应用启用 SVE，隐藏真实 Root 环境；开启后可在「授权」页按应用单独配置。",
+                            subtitle = "为指定未授权应用启用 SVE 主体隔离（KGSL / 观测工具 / 跨应用隐私通道）；开启后可在「授权」页按应用单独配置。",
                             checked = state.sveStatus.enabled,
                             isBusy = state.isSveBusy,
                             onCheckedChange = {

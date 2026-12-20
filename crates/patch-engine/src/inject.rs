@@ -708,6 +708,102 @@ pub fn apply_extra_hooks(
     Ok(())
 }
 
+/// Patches a raw (uncompressed) kernel byte buffer in place for a code-hole landing.
+///
+/// Shared by [`inject_into_hole`] (raw kernel) and the compressed-kernel path in `cmd_patch`.
+/// Validates the landing offset, full-footprint zero region, and displaced entry instructions
+/// before writing the payload and the 8-byte entry patch.
+pub fn patch_kernel_in_hole(
+    kernel: &mut [u8],
+    stub: &[u8],
+    config: &[u8],
+    hook: &crate::hook::HookPatch,
+    hole_at: usize,
+    sizes: (usize, usize),
+) -> Result<(), InjectError> {
+    let (binary_size, bss_size) = sizes;
+    if config.len() != CONFIG_SIZE {
+        return Err(InjectError::BadConfigLength(config.len()));
+    }
+    let config_slot = find_config_slot(stub)?;
+    if config_slot % 8 != 0 {
+        return Err(InjectError::ConfigSlotMisaligned(config_slot));
+    }
+    if config_slot + CONFIG_SIZE > stub.len() {
+        return Err(InjectError::ConfigSlotOutOfRange);
+    }
+    let total_footprint = binary_size
+        .checked_add(bss_size)
+        .ok_or(InjectError::Overflow("total footprint"))?;
+    if !hole_at.is_multiple_of(4096) {
+        return Err(InjectError::HoleMisaligned { at: hole_at });
+    }
+    if hole_at
+        .checked_add(total_footprint)
+        .is_none_or(|e| e > kernel.len())
+    {
+        return Err(InjectError::HoleTooSmall {
+            at: hole_at,
+            need: total_footprint,
+            have: kernel.len().saturating_sub(hole_at),
+        });
+    }
+    if hook.entry >= hole_at && hook.entry < hole_at + total_footprint {
+        return Err(InjectError::EntryInHole {
+            entry: hook.entry,
+            hole_at,
+        });
+    }
+    if hook.entry + 8 > kernel.len() {
+        return Err(InjectError::EntryOutOfKernel {
+            entry: hook.entry,
+            kernel_size: kernel.len(),
+        });
+    }
+    if hook.stub != hole_at {
+        return Err(InjectError::HookStubMismatch {
+            hook_stub: hook.stub,
+            planned_stub: hole_at,
+        });
+    }
+    if let Some(off) = kernel[hole_at..hole_at + total_footprint]
+        .iter()
+        .position(|&b| b != 0)
+    {
+        return Err(InjectError::TargetNotZero {
+            offset: hole_at,
+            first_nonzero: hole_at + off,
+        });
+    }
+    let displaced = [
+        u32::from_le_bytes([
+            kernel[hook.entry],
+            kernel[hook.entry + 1],
+            kernel[hook.entry + 2],
+            kernel[hook.entry + 3],
+        ]),
+        u32::from_le_bytes([
+            kernel[hook.entry + 4],
+            kernel[hook.entry + 5],
+            kernel[hook.entry + 6],
+            kernel[hook.entry + 7],
+        ]),
+    ];
+    if displaced != hook.displaced {
+        return Err(InjectError::HookDisplacedMismatch {
+            entry: hook.entry,
+            image: displaced,
+            hook: hook.displaced,
+        });
+    }
+    let mut blob = stub.to_vec();
+    blob[config_slot..config_slot + CONFIG_SIZE].copy_from_slice(config);
+    kernel[hole_at..hole_at + binary_size].copy_from_slice(&blob[..binary_size]);
+    kernel[hook.entry..hook.entry + 4].copy_from_slice(&hook.insns[0].to_le_bytes());
+    kernel[hook.entry + 4..hook.entry + 8].copy_from_slice(&hook.insns[1].to_le_bytes());
+    Ok(())
+}
+
 /// Write the stub and config into the image, returning the new image bytes and injection plan.
 ///
 /// When `hook` is `Some`, also writes the entry patch (`adr x10, #8` + `b <stub>`)
