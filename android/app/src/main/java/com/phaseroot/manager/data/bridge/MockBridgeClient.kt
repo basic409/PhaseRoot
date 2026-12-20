@@ -375,7 +375,7 @@ class MockBridgeClient(
 
     override suspend fun sveSetUid(uid: Int, enabled: Boolean): BridgeResult<com.phaseroot.manager.data.model.SveUidResult> = mutex.withLock {
         if (!mockSveEnabled && enabled) {
-            return@withLock BridgeResult.Error("EDISABLED", "先在设置里打开 SVE 总开关")
+            return@withLock BridgeResult.Error("EDISABLED", "请先在「设置」中开启 SVE 总开关")
         }
         if (enabled) mockSveUids.add(uid) else mockSveUids.remove(uid)
         BridgeResult.Success(com.phaseroot.manager.data.model.SveUidResult(uid, enabled, "committed", "confirmed"))

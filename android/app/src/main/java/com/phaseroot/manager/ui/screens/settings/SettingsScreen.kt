@@ -173,7 +173,7 @@ fun SettingsScreen(
                         Spacer(modifier = Modifier.height(10.dp))
                         SettingToggleRow(
                             title = "减弱动效",
-                            subtitle = "关掉位移动画和弹性缩放，只保留柔和淡入淡出",
+                            subtitle = "关闭位移动画与弹性缩放，仅保留淡入淡出效果",
                             checked = state.appPreferences.reducedMotion,
                             onCheckedChange = viewModel::setReducedMotion,
                         )
@@ -185,8 +185,8 @@ fun SettingsScreen(
                 StaggeredEntrance(index = 1, animate = !entranceSettled) {
                     SettingsGroup(title = "实验性功能") {
                         SettingToggleRow(
-                            title = "Subject View Emulation (SVE)",
-                            subtitle = "给指定未授权应用套上隔离视图，隐藏真实 Root 环境。开启后可在「授权」页按应用单独配置。",
+                            title = "SVE",
+                            subtitle = "为指定未授权应用启用 SVE，隐藏真实 Root 环境；开启后可在「授权」页按应用单独配置。",
                             checked = state.sveStatus.enabled,
                             isBusy = state.isSveBusy,
                             onCheckedChange = {
@@ -231,7 +231,7 @@ fun SettingsScreen(
                             state.bootPropStatus.persisted && state.bootPropStatus.hardened ->
                                 "已生效 · flash.locked=${state.bootPropStatus.flashLocked} / verified=${state.bootPropStatus.verifiedBootState}"
                             state.bootPropStatus.persisted && !state.bootPropStatus.hardened ->
-                                "已打开持久化，但部分属性还没隐蔽到位（点一下重试）"
+                                "已开启持久化，但部分属性尚未生效，可点击重试"
                             state.bootPropStatus.hardened ->
                                 "本次开机仍有效 · 已关闭持久化，重启后恢复原值"
                             else ->
@@ -295,7 +295,7 @@ fun SettingsScreen(
                             TextButton(
                                 onClick = {
                                     runCatching {
-                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/phaseroot/phaseroot")))
+                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/basic049/PhaseRoot")))
                                     }
                                 },
                                 modifier = Modifier.pressScale(),
@@ -305,7 +305,7 @@ fun SettingsScreen(
                             TextButton(
                                 onClick = {
                                     runCatching {
-                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/phaseroot/phaseroot/issues")))
+                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/basic049/PhaseRoot/issues")))
                                     }
                                 },
                                 modifier = Modifier.pressScale(),

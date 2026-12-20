@@ -342,9 +342,9 @@ fun SuperuserScreen(
                     }
                     "error" -> {
                         SuperuserMessageCard(
-                            title = "没拉到授权列表",
+                            title = "未能加载授权列表",
                             description = state.errorMessage ?: "",
-                            ctaLabel = "再试一次",
+                            ctaLabel = "重试",
                             onCtaClick = viewModel::refresh,
                         )
                     }
@@ -354,10 +354,10 @@ fun SuperuserScreen(
                                 it != state.selectedFilter && state.matchingItems(it).isNotEmpty()
                             }
                         SuperuserMessageCard(
-                            title = "没找到匹配的应用",
-                            description = other?.let { "在「${it.label}」里找到了相关结果。" }
-                                ?: "当前只在「${state.selectedFilter.label}」里找。",
-                            ctaLabel = other?.let { "去${it.label}看看" } ?: "回到用户应用",
+                            title = "未找到匹配的应用",
+                            description = other?.let { "在「${it.label}」分类下有匹配结果。" }
+                                ?: "当前仅筛选「${state.selectedFilter.label}」分类。",
+                            ctaLabel = other?.let { "切换至${it.label}" } ?: "返回用户应用",
                             onCtaClick = {
                                 if (other == null) viewModel.updateSearch("")
                                 viewModel.selectFilter(other ?: AppFilter.USER)
@@ -476,12 +476,12 @@ fun SuperuserScreen(
                                                         modifier = Modifier.size(32.dp),
                                                     )
                                                     Text(
-                                                        text = "点选左侧应用来调权限",
+                                                        text = "在左侧选择应用以配置权限",
                                                         style = MaterialTheme.typography.titleSmall,
                                                         color = colors.textPrimary,
                                                     )
                                                     Text(
-                                                        text = "可以在这里开关 Root、为未授权应用开启 SVE，或查看 Linux Capabilities 配置。",
+                                                        text = "可在此管理 Root 授权、为未授权应用开启 SVE，或查看 Linux Capabilities 配置。",
                                                         style = MaterialTheme.typography.bodySmall,
                                                         color = colors.textSecondary,
                                                     )

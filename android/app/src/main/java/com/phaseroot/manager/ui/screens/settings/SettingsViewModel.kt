@@ -92,7 +92,7 @@ class SettingsViewModel(
                         snackbarMessage = when {
                             !enable -> "已关闭 Bootloader 属性隐藏持久化（重启后恢复）"
                             res.data.hardened -> "Bootloader 属性隐藏已生效"
-                            else -> "部分引导属性还没隐蔽到位，可以查看日志排查"
+                            else -> "部分 Bootloader 属性尚未生效，请查看日志排查"
                         },
                     )
                 }

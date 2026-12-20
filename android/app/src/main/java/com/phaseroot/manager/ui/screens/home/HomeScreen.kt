@@ -368,15 +368,15 @@ private fun HeroKernelCard(
     val titleText = when {
         status != null && status.kernelActive -> "内核已激活"
         status != null -> "内核未激活"
-        state.errorCode == "EACCES" -> "口令没对上"
-        else -> "还没连上"
+        state.errorCode == "EACCES" -> "口令校验失败"
+        else -> "未连接"
     }
 
     val subtitleText = when {
-        status != null && status.kernelActive -> "点这里管理口令，或修补 boot.img"
-        status != null -> "点这里输入口令，或先修补镜像"
+        status != null && status.kernelActive -> "点击管理连接口令，或修补 boot.img"
+        status != null -> "点击输入口令，或先修补镜像"
         state.errorMessage != null -> state.errorMessage
-        else -> "点这里输入口令连接，或先预检 boot.img"
+        else -> "点击输入口令连接，或预检 boot.img"
     }
 
     val borderColorState = animateColorAsState(

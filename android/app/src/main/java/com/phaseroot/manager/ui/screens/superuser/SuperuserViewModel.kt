@@ -208,7 +208,7 @@ class SuperuserViewModel(
                     val msg = when {
                         confirmed && res.data.view -> "已为 ${item.appName} 开启 SVE"
                         confirmed && !res.data.view -> "已关闭 ${item.appName} 的 SVE"
-                        else -> "内核还没确认 ${item.appName} 的 SVE 状态（runtime=${res.data.runtime}，disk=${res.data.disk}）"
+                        else -> "内核尚未确认 ${item.appName} 的 SVE 状态（runtime=${res.data.runtime}，disk=${res.data.disk}）"
                     }
                     _uiState.update { st ->
                         val updatedItems = st.items.map {

@@ -158,7 +158,7 @@ class BootPatchEngine(
                     stepIndex = 1,
                     totalSteps = 6,
                     stageTitle = "缺少派生材料",
-                    logLine = "请先在「口令连接」里完成一次连接，让本机派生出内核侧材料，再回到这里修补。",
+                    logLine = "请先在「口令连接」中完成一次连接，生成本地内核派生材料后再进行修补。",
                     error = "缺少派生材料",
                 )
             )

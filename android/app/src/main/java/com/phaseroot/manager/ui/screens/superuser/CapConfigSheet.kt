@@ -230,15 +230,15 @@ fun CapConfigContent(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Subject View Emulation (SVE)",
+                        text = "SVE",
                         style = MaterialTheme.typography.labelMedium,
                         color = colors.textPrimary,
                     )
                     val sveHint = when {
                         isBusy -> "正在更新 SVE..."
-                        allowed -> "已给 Root 的应用不走 SVE"
-                        !sveGlobalEnabled -> "先去「设置」里打开 SVE 总开关"
-                        else -> "开启后对该应用隐藏真实环境并隔离视图"
+                        allowed -> "已授予 Root 的应用不适用 SVE"
+                        !sveGlobalEnabled -> "请先在「设置」中开启 SVE 总开关"
+                        else -> "开启后对该应用启用 SVE，隐藏真实 Root 环境"
                     }
                     AnimatedContent(
                         targetState = sveHint,
@@ -350,7 +350,7 @@ fun CapConfigContent(
             if (!CapabilityCatalog.RESTRICTED_PRESETS_ENABLED) {
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
-                    text = "受限预设和单项开关目前还只是预览，执行侧暂未生效；保存时会默认给完整 Root 能力。",
+                    text = "受限预设与单项开关当前仅作预览，执行侧暂未生效；保存时默认授予完整 Root 能力。",
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.textSecondary,
                 )
@@ -624,7 +624,7 @@ fun CapConfigContent(
                                     modifier = Modifier.size(18.dp),
                                 )
                                 Text(
-                                    text = "打开上方开关即可立即授予 Root，无需手动保存",
+                                    text = "开启上方开关即可授予 Root 权限，无需手动保存",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = colors.textSecondary,
                                 )
@@ -651,7 +651,7 @@ fun CapConfigContent(
                 Column {
                     Spacer(modifier = Modifier.height(12.dp))
                     Text(
-                        text = "已关闭 Root，但还留有一条历史记录；点下方可彻底清除并恢复默认状态。",
+                        text = "已关闭 Root 授权，当前仍保留历史策略记录；点击下方可清除并恢复默认状态。",
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.textSecondary,
                     )

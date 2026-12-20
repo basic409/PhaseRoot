@@ -253,7 +253,7 @@ class HomeViewModel(
                             it.copy(
                                 isCleaningMigration = false,
                                 migration = null,
-                                snackbarMessage = "已清理 " + removed + " 项上一个管理器的残留",
+                                snackbarMessage = "已清理 $removed 项旧管理器残留",
                             )
                         }
                     } else {
@@ -352,7 +352,7 @@ class HomeViewModel(
                         // When no passphrase was entered, try starting from the Keystore-wrapped passphrase (post-reboot case).
                         if (repository.startDaemonFromVault()) {
                             (repository.getStatus() as? BridgeResult.Success)?.let { status = it.data }
-                            daemonNote = " · 授权服务已用已保存口令启动"
+                            daemonNote = " · 授权服务已通过已保存口令启动"
                         } else {
                             daemonNote = " · 已保存口令无法解封，请重新输入"
                         }

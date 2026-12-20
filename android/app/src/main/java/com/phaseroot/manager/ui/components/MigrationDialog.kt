@@ -66,7 +66,7 @@ fun MigrationDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = "在 ${report.root} 里扫到了 KernelSU / APatch / Magisk 留下的目录。两套混着跑容易让模块重复启动，出问题也不好排查，建议清理干净。",
+                    text = "在 ${report.root} 检测到 KernelSU / APatch / Magisk 的残留目录。多套管理器并存容易导致模块重复启动或冲突，建议清理。",
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.textSecondary,
                 )
@@ -109,7 +109,7 @@ fun MigrationDialog(
                 }
                 if (shared > 0) {
                     Text(
-                        text = "注意：其中 $shared 个是共享模块目录，清掉后旧管理器装过的模块也会一起删掉。",
+                        text = "注意：其中 $shared 个为共享模块目录，清理后原有已安装模块也会一并移除。",
                         style = MaterialTheme.typography.labelSmall,
                         color = colors.statusDegraded,
                     )
@@ -141,7 +141,7 @@ fun MigrationDialog(
                             color = colors.onPrimary,
                         )
                     } else {
-                        Text("帮我清理")
+                        Text("立即清理")
                     }
                 }
             }
@@ -152,7 +152,7 @@ fun MigrationDialog(
                 enabled = !isCleaning,
                 modifier = Modifier.pressScale(enabled = !isCleaning),
             ) {
-                Text("先留着", color = colors.textSecondary)
+                Text("暂不清理", color = colors.textSecondary)
             }
         },
     )

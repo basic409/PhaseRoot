@@ -280,17 +280,17 @@ fun ModulesScreen(
                     }
                     "error" -> {
                         ModulesMessageCard(
-                            title = "模块列表没拉下来",
+                            title = "未能加载模块列表",
                             description = state.errorMessage ?: "",
-                            ctaLabel = "再试一次",
+                            ctaLabel = "重试",
                             onCtaClick = viewModel::refresh,
                         )
                     }
                     "empty" -> {
                         ModulesMessageCard(
-                            title = "还没有安装模块",
-                            description = "点右上角选个 ZIP 包就能装，或者把模块放进目录后下拉刷新。",
-                            ctaLabel = "刷新一下",
+                            title = "暂未安装模块",
+                            description = "点击右上角选择模块 ZIP 安装，或放入模块目录后下拉刷新。",
+                            ctaLabel = "刷新",
                             onCtaClick = viewModel::refresh,
                         )
                     }
@@ -310,9 +310,9 @@ fun ModulesScreen(
                         ) {
                             if (filteredItems.isEmpty()) {
                                 ModulesMessageCard(
-                                    title = "这个分类下还没有模块",
-                                    description = "切回「全部」就能看到已安装的所有模块。",
-                                    ctaLabel = "看全部",
+                                    title = "当前分类下暂无模块",
+                                    description = "切换至「全部」可查看所有已安装模块。",
+                                    ctaLabel = "查看全部",
                                     onCtaClick = { selectedFilter = ModuleFilter.ALL },
                                 )
                             } else if (isExpandedWidth) {
@@ -444,7 +444,7 @@ fun ModulesScreen(
             shape = RoundedCornerShape(24.dp),
             titleContentColor = colors.textPrimary,
             textContentColor = colors.textSecondary,
-            title = { Text("卸载这个模块？", style = MaterialTheme.typography.titleMedium) },
+            title = { Text("确认卸载该模块？", style = MaterialTheme.typography.titleMedium) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
@@ -453,7 +453,7 @@ fun ModulesScreen(
                         color = colors.textPrimary,
                     )
                     Text(
-                        text = "会删除模块本体和它的私有数据，如果有卸载脚本也会一并执行；你存好的原 ZIP 包不受影响。",
+                        text = "将删除模块文件与私有数据，并执行卸载脚本（如有）；已保存的本地 ZIP 副本不受影响。",
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.textSecondary,
                     )

@@ -210,7 +210,7 @@ fun KernelSetupSheet(
                         color = colors.textPrimary,
                     )
                     Text(
-                        text = "输入 v1 口令连内核，或给 boot.img 打补丁",
+                        text = "输入 v1 口令连接内核，或修补 boot.img",
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.textSecondary,
                     )
@@ -298,7 +298,7 @@ private fun PrivateKeyConnectTab(
             value = state.rawKeyInput,
             onValueChange = onUpdateRawKey,
             label = "v1 连接口令",
-            placeholder = "填入生成凭据文件时设的口令",
+            placeholder = "输入生成凭据文件时设置的口令",
             errorText = state.keyValidationError,
             modifier = Modifier.horizontalShake(shakeTrigger),
             visualTransformation = if (revealKey) {
@@ -414,7 +414,7 @@ private fun PrivateKeyConnectTab(
                     color = colors.textPrimary,
                 )
                 Text(
-                    text = "没有真机内核时，用内置模拟数据体验完整界面",
+                    text = "未连接真机内核时，使用内置模拟数据预览界面",
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.textSecondary,
                 )
