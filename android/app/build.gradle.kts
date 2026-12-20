@@ -17,7 +17,7 @@ android {
         minSdk = 31
         targetSdk = 35
         versionCode = 1
-        versionName = "1.0.0"
+        versionName = "0.1.0-beta"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -27,7 +27,10 @@ android {
 
     // Release signing must come from a real key. Falling back to the debug certificate made
     // "release" builds indistinguishable from debug ones; fail loudly instead.
-    val releaseKeystore = rootProject.file("keystore/release.jks")
+    val releaseKeystore = System.getenv("PHASEROOT_RELEASE_KEYSTORE")
+        ?.takeIf { it.isNotBlank() }
+        ?.let { file(it) }
+        ?: rootProject.file("keystore/release.jks")
     signingConfigs {
         if (releaseKeystore.exists()) {
             create("release") {
@@ -81,7 +84,12 @@ android {
 }
 
 // A release build without a real key must fail, not silently inherit the debug certificate.
-val releaseSigningConfigured = rootProject.file("keystore/release.jks").exists()
+val releaseSigningConfigured = (
+    System.getenv("PHASEROOT_RELEASE_KEYSTORE")
+        ?.takeIf { it.isNotBlank() }
+        ?.let { file(it) }
+        ?: rootProject.file("keystore/release.jks")
+    ).exists()
 gradle.taskGraph.whenReady {
     val wantsRelease = allTasks.any { it.name.contains("Release", ignoreCase = true) }
     if (wantsRelease && !releaseSigningConfigured) {
