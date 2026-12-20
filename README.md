@@ -30,26 +30,45 @@
 
 ```mermaid
 flowchart TB
-    subgraph Host["宿主侧 (std)"]
-        PE["patch-engine<br/>boot.img -> patched.img"]
+    subgraph Host["离线构建侧 · Host (std)"]
+        PE["patch-engine<br/>镜像解析 · 偏移推导 · 载荷注入"]
     end
 
-    subgraph Device["设备侧"]
-        KS["kernel-stub (EL1, no_std)<br/>跳板 / 握手 / 钩子 / 内核表"]
-        SU["pr-su<br/>真实入口"]
-        SVE["pr-sve<br/>仿真入口"]
-        DM["pr-daemon<br/>私钥 / ADMIN 通道 / 账本"]
-        CLI["prctl<br/>策略 / 模块 / 启动 / 诊断"]
-        MGR["Manager (Kotlin)<br/>零端口直连 + WebUI 桥"]
+    subgraph Userspace["设备用户态 · Userspace"]
+        direction LR
+        MGR["Manager (Kotlin)<br/>零端口直连 · WebUI 桥"]
+        CLI["prctl<br/>策略 · 模块 · 启动 · 诊断"]
+        DM["pr-daemon<br/>P-256 私钥 · ADMIN · 账本"]
+        SU["pr-su<br/>真实 su 入口"]
+        SVE["pr-sve<br/>仿真入口 (无密钥)"]
+        CLI <-->|"ADMIN (HMAC + txn) / 派生表"| DM
     end
 
-    PE -->|"512 B PatchConfig"| KS
-    SU -->|"PHASE_SU (允许表判定)"| KS
-    SVE -->|"调用者凭据, 无密钥"| KS
-    CLI -->|"HMAC 握手 + 0x4B0x"| KS
+    subgraph Kernel["内核态 · EL1 (no_std)"]
+        KS["kernel-stub<br/>__stub_slot 跳板 · 两阶段 HMAC 握手 · 钩子引擎 · 三张内核表"]
+    end
+
+    PE -.->|"512 B PatchConfig (boot.img)"| KS
     MGR -->|"4 syscall 直连 / CLI"| KS
-    CLI -->|"ADMIN (HMAC + txn)"| DM
-    DM -->|"发布派生表与账本"| CLI
+    CLI -->|"HMAC 握手 · 0x4B0x"| KS
+    SU -->|"PHASE_SU (允许表判定)"| KS
+    SVE -.->|"调用者凭据 · 仅合成视图"| KS
+
+    classDef host fill:#1d4ed8,stroke:#93c5fd,stroke-width:1.5px,color:#ffffff
+    classDef ctrl fill:#1e293b,stroke:#94a3b8,stroke-width:1.5px,color:#f8fafc
+    classDef auth fill:#3730a3,stroke:#a5b4fc,stroke-width:1.5px,color:#eef2ff
+    classDef entry fill:#0f766e,stroke:#5eead4,stroke-width:1.5px,color:#f0fdfa
+    classDef kern fill:#0f172a,stroke:#38bdf8,stroke-width:2px,color:#e0f2fe
+
+    class PE host
+    class MGR,CLI ctrl
+    class DM auth
+    class SU,SVE entry
+    class KS kern
+
+    style Host fill:none,stroke:#3b82f6,stroke-width:1.5px,stroke-dasharray:5 3
+    style Userspace fill:none,stroke:#64748b,stroke-width:1.5px,stroke-dasharray:5 3
+    style Kernel fill:none,stroke:#0ea5e9,stroke-width:1.5px
 ```
 
 | 目录 | 说明 |

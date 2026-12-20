@@ -42,6 +42,21 @@ flowchart TB
     end
 
     Ffk -.->|"HKDF-SHA256: PhaseRoot:AdminAuth:v1 / admin_mac_key"| AdminMac["ADMIN MAC Key"]
+
+    classDef input fill:#334155,stroke:#94a3b8,stroke-width:1.5px,color:#f8fafc
+    classDef kdf fill:#1e293b,stroke:#60a5fa,stroke-width:1.5px,color:#f8fafc
+    classDef userKey fill:#3730a3,stroke:#a5b4fc,stroke-width:1.5px,color:#eef2ff
+    classDef kernKey fill:#0f766e,stroke:#5eead4,stroke-width:1.5px,color:#f0fdfa
+    classDef artifact fill:#0f172a,stroke:#38bdf8,stroke-width:2px,color:#e0f2fe
+
+    class Pass,Salt input
+    class Argon,Master,HK1,HK2 kdf
+    class P256,ECDH,Seal,Pub userKey
+    class EntryId,Ffk,Vk,Pdh,AdminMac kernKey
+    class Cfg artifact
+
+    style UserTree fill:none,stroke:#6366f1,stroke-width:1.5px,stroke-dasharray:5 3
+    style KernelTree fill:none,stroke:#0ea5e9,stroke-width:1.5px,stroke-dasharray:5 3
 ```
 
 ### 1.1 材料职责对照
