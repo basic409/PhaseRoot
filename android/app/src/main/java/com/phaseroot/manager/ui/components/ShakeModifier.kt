@@ -869,7 +869,7 @@ fun PhaseRootSnackbarHost(
                         modifier = Modifier
                             .size(6.dp)
                             .clip(CircleShape)
-                            .background(colors.primary),
+                            .background(Color(0xFFFAFAFA)),
                     )
                     Text(
                         text = snackbarData.visuals.message,
@@ -880,7 +880,7 @@ fun PhaseRootSnackbarHost(
                         Text(
                             text = action,
                             style = MaterialTheme.typography.labelMedium,
-                            color = colors.primary,
+                            color = Color(0xFFFAFAFA),
                             modifier = Modifier
                                 .clip(RoundedCornerShape(8.dp))
                                 .clickable { snackbarData.performAction() }
