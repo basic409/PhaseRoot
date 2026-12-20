@@ -1769,20 +1769,27 @@ class DirectKernelBridgeClient(
             if (!MODULE_ID.matches(moduleId)) {
                 return@withContext BridgeResult.Error("EINVAL", "无效模块 ID：$moduleId")
             }
-            val destPath = destDir.absolutePath
-            val parentPath = destDir.parentFile?.absolutePath
-            if (destDir.isAbsolute && destDir.exists() && android.system.Os.lstat(destPath).st_mode.let {
-                    (it and android.system.OsConstants.S_IFMT) == android.system.OsConstants.S_IFLNK
-                }
-            ) {
-                return@withContext BridgeResult.Error("EINVAL", "目标路径不能为符号链接")
+            if (!destDir.isAbsolute) {
+                return@withContext BridgeResult.Error("EINVAL", "目标目录必须为绝对路径")
             }
-            val cache = appContext?.cacheDir?.canonicalPath
-            if (cache != null) {
-                val canonParent = runCatching { destDir.parentFile?.canonicalPath }.getOrNull()
-                if (canonParent == null || !canonParent.startsWith(cache)) {
+            val cacheCanon = appContext?.cacheDir?.canonicalFile
+            val canonParent = runCatching { destDir.parentFile?.canonicalFile }.getOrNull()
+            if (cacheCanon != null) {
+                val parentPath = canonParent?.path
+                val cachePath = cacheCanon.path
+                if (parentPath == null || (parentPath != cachePath && !parentPath.startsWith("$cachePath/"))) {
                     return@withContext BridgeResult.Error("EINVAL", "目标目录必须在应用缓存目录内")
                 }
+            }
+            val targetDir = if (canonParent != null) File(canonParent, destDir.name) else destDir
+            val targetPath = targetDir.absolutePath
+            if (runCatching {
+                    android.system.Os.lstat(targetPath).st_mode.let {
+                        (it and android.system.OsConstants.S_IFMT) == android.system.OsConstants.S_IFLNK
+                    }
+                }.getOrDefault(false)
+            ) {
+                return@withContext BridgeResult.Error("EINVAL", "目标路径不能为符号链接")
             }
             val uid = android.os.Process.myUid()
             val completed = when (
@@ -1790,7 +1797,7 @@ class DirectKernelBridgeClient(
                     "mod",
                     "stage-webroot",
                     moduleId,
-                    destPath,
+                    targetPath,
                     "--uid",
                     uid.toString(),
                     "--dir",
@@ -1801,10 +1808,10 @@ class DirectKernelBridgeClient(
                 is PolicyCliOutcome.NotStarted -> return@withContext BridgeResult.Error("ENOTSTARTED", outcome.reason)
                 is PolicyCliOutcome.Unknown -> return@withContext BridgeResult.Error("EIO", outcome.reason)
             }
-            if (completed.rc != 0 || !File(destDir, "index.html").isFile) {
+            if (completed.rc != 0 || !File(targetDir, "index.html").isFile) {
                 return@withContext BridgeResult.Error("EIO", completed.stderr.ifBlank { "无法加载模块 WebUI (rc=${completed.rc})" })
             }
-            BridgeResult.Success(destDir)
+            BridgeResult.Success(targetDir)
         }
 
     override suspend fun execModuleShell(moduleId: String, command: String): BridgeResult<ExecResult> =

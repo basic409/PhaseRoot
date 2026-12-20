@@ -279,6 +279,7 @@ fun CapConfigContent(
                             onToggleSve(it)
                         }
                     },
+                    enabled = !isBusy && sveGlobalEnabled && !allowed,
                     contentDescriptionText = "启用 ${item.appName} 的 SVE",
                 )
             }

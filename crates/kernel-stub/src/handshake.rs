@@ -1306,6 +1306,17 @@ unsafe fn copy_to_user_bytes(
     rc == 0
 }
 
+/// Whether `uid` is an active SVE subject (non-root, not allowlisted, and explicitly configured
+/// for SVE via the tree-deny or emulation table). KGSL isolation and property/ioctl enforcement
+/// must apply only to these subjects, never to ordinary apps.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn is_sve_subject(state: &protocol::State, uid: u32) -> bool {
+    uid >= 10000
+        && !state.is_uid_allowed(uid)
+        && (state.is_tree_denied(uid) || state.is_emulated_uid(uid))
+}
+
 /// `ksys_mmap_pgoff` guard for KGSL global memstore shadow offset (`0xeffff000`).
 ///
 /// # Safety
@@ -1338,7 +1349,7 @@ pub unsafe extern "C" fn rust_mmap_kgsl_shadow() -> HookOutcome {
             value: 0,
         };
     };
-    if state.is_uid_allowed(uid) {
+    if !is_sve_subject(state, uid) {
         return HookOutcome {
             handled: 0,
             value: 0,
@@ -1699,7 +1710,7 @@ unsafe fn check_su_access(
                 if let Some(uid) = current_uid(&cfg) {
                     if uid >= 10000 {
                         if let Some((state, _)) = unsafe { crate::locate_live_state(&cfg) } {
-                            if !state.is_uid_allowed(uid) {
+                            if is_sve_subject(state, uid) {
                                 return SuAccess::DenyEacces;
                             }
                         }
@@ -2474,7 +2485,7 @@ pub unsafe extern "C" fn rust_vfs_ioctl(
             value: 0,
         };
     };
-    let enforce = uid >= 10000 && !state.is_uid_allowed(uid);
+    let enforce = is_sve_subject(state, uid);
     if !enforce && !is_track_only {
         return HookOutcome {
             handled: 0,

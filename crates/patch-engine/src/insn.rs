@@ -906,7 +906,7 @@ pub fn rules() -> Vec<Rule> {
             min_sources: 1,
             needs_kcfi: false,
             align: 8,
-            anchors: &["file_cred", "selinux_file_permission"],
+            anchors: &["file_ns_capable", "file_cred"],
             adjudicate: None,
         },
         Rule {

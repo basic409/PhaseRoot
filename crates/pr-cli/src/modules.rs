@@ -2070,6 +2070,43 @@ fn copy_webroot_recursive(
     res
 }
 
+/// On Android, `/data/user/0` is a system-managed symlink to `/data/data`, and app cache
+/// directories arrive under `/data/user/0/<pkg>/...`. Rewrite only that verified system prefix to
+/// the canonical `/data/data/...` form so `ensure_real_dir` does not reject the legitimate
+/// platform symlink; every other path component remains strictly symlink-checked.
+#[cfg(unix)]
+fn normalize_android_user0_prefix(path: &Path) -> PathBuf {
+    use std::os::unix::fs::MetadataExt;
+
+    let Some(rest) = path.to_str().and_then(|s| {
+        if s == "/data/user/0" {
+            Some("")
+        } else {
+            s.strip_prefix("/data/user/0/")
+        }
+    }) else {
+        return path.to_path_buf();
+    };
+    let Ok(user_meta) = fs::symlink_metadata("/data/user") else {
+        return path.to_path_buf();
+    };
+    if user_meta.file_type().is_symlink() || !user_meta.is_dir() || user_meta.uid() != 0 {
+        return path.to_path_buf();
+    }
+    let Ok(link) = fs::read_link("/data/user/0") else {
+        return path.to_path_buf();
+    };
+    if link != Path::new("/data/data") && link != Path::new("../data") {
+        return path.to_path_buf();
+    }
+    let base = PathBuf::from("/data/data");
+    if rest.is_empty() {
+        base
+    } else {
+        base.join(rest)
+    }
+}
+
 /// Stages a module's `webroot` directory to `dest_dir` owned by `owner_uid` (Manager UID),
 /// rejecting symlinks/special files and keeping files private (`0600` files, `0700` dirs)
 /// instead of world-readable `cp -a` + `chmod -R a+rX`.
@@ -2080,6 +2117,13 @@ pub fn stage_module_webroot(
     dest_dir: &Path,
     owner_uid: u32,
 ) -> Result<(), String> {
+    let normalized_dest;
+    let dest_dir = if dest_dir.is_absolute() {
+        normalized_dest = normalize_android_user0_prefix(dest_dir);
+        normalized_dest.as_path()
+    } else {
+        dest_dir
+    };
     let mod_dir = module_path(base_dir, id)?;
     let src = mod_dir.join("webroot");
     let src_meta =
@@ -3891,5 +3935,23 @@ mod compatibility_tests {
         assert_eq!(n2, 0);
         assert_eq!(fs::read_to_string(root.join("avc.allow")).unwrap(), "");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn android_user0_prefix_normalization_is_conservative() {
+        // Non-Android and arbitrary paths must remain untouched so symlink checks still reject them.
+        assert_eq!(
+            normalize_android_user0_prefix(Path::new("/tmp/cache/webui/mod")),
+            PathBuf::from("/tmp/cache/webui/mod")
+        );
+        assert_eq!(
+            normalize_android_user0_prefix(Path::new("/data/user/10/pkg/cache")),
+            PathBuf::from("/data/user/10/pkg/cache")
+        );
+        assert_eq!(
+            normalize_android_user0_prefix(Path::new("/data/user/0")),
+            PathBuf::from("/data/user/0")
+        );
     }
 }
