@@ -12,51 +12,45 @@ PhaseRoot 将**授权签名能力**与**内核握手能力**分为两条独立�
 
 ```mermaid
 flowchart TB
-    Pass["用户口令 (stdin / KeyStore Vault)"]
-    Salt["32 字节设备盐 (salt.bin, 0600)"]
-    Argon["Argon2id (m=19 MiB, t=3, p=1)"]
-    Master["32 字节主密钥"]
+    Pass("用户口令 (stdin / KeyStore Vault)")
+    Salt("32 字节设备盐 (salt.bin, 0600)")
+    Argon("Argon2id (m=19 MiB, t=3, p=1)")
+    Master("32 字节主密钥")
 
     Pass --> Argon
     Salt --> Argon
     Argon --> Master
 
     subgraph UserTree["用户态密钥树 (pr-keys / Manager)"]
-        Master --> HK1["HKDF-SHA256"]
-        HK1 -->|"info = phaseroot:v1:sign"| P256["P-256 ECDSA 私钥 (常驻内存, 不落盘明文)"]
-        HK1 -->|"info = phaseroot:v1:ecdh"| ECDH["P-256 ECDH 协商密钥 (ECIES 封装)"]
-        HK1 -->|"info = phaseroot:v1:entry-seal"| Seal["AES-256-GCM 封装密钥"]
-        P256 --> Pub["P-256 公钥 (内嵌入口 / keys/pub.hex)"]
+        Master --> HK1("HKDF-SHA256")
+        HK1 -->|"info = phaseroot:v1:sign"| P256("P-256 ECDSA 私钥 (常驻内存, 不落盘明文)")
+        HK1 -->|"info = phaseroot:v1:ecdh"| ECDH("P-256 ECDH 协商密钥 (ECIES 封装)")
+        HK1 -->|"info = phaseroot:v1:entry-seal"| Seal("AES-256-GCM 封装密钥")
+        P256 --> Pub("P-256 公钥 (内嵌入口 / keys/pub.hex)")
     end
 
     subgraph KernelTree["内核握手密钥树 (crypto-host / PatchConfig)"]
-        Master --> HK2["HKDF-SHA256"]
-        HK2 -->|"label = phaseroot/entry-id/v1"| EntryId["entry_id (2 B)"]
-        HK2 -->|"label = phaseroot/fast-fail-key/v1"| Ffk["fast_fail_key (8 B)"]
-        HK2 -->|"verify label"| Vk["verify_key (32 B)"]
-        HK2 -->|"priv-dir label"| Pdh["priv_dir_hash (16 B)"]
-        EntryId --> Cfg["512 B PatchConfig (写入并封入 boot.img)"]
+        Master --> HK2("HKDF-SHA256")
+        HK2 -->|"label = phaseroot/entry-id/v1"| EntryId("entry_id (2 B)")
+        HK2 -->|"label = phaseroot/fast-fail-key/v1"| Ffk("fast_fail_key (8 B)")
+        HK2 -->|"verify label"| Vk("verify_key (32 B)")
+        HK2 -->|"priv-dir label"| Pdh("priv_dir_hash (16 B)")
+        EntryId --> Cfg("512 B PatchConfig (写入并封入 boot.img)")
         Ffk --> Cfg
         Vk --> Cfg
         Pdh --> Cfg
     end
 
-    Ffk -.->|"HKDF-SHA256: PhaseRoot:AdminAuth:v1 / admin_mac_key"| AdminMac["ADMIN MAC Key"]
+    Ffk -.->|"HKDF-SHA256: PhaseRoot:AdminAuth:v1 / admin_mac_key"| AdminMac("ADMIN MAC Key")
 
-    classDef input fill:#334155,stroke:#94a3b8,stroke-width:1.5px,color:#f8fafc
-    classDef kdf fill:#1e293b,stroke:#60a5fa,stroke-width:1.5px,color:#f8fafc
-    classDef userKey fill:#3730a3,stroke:#a5b4fc,stroke-width:1.5px,color:#eef2ff
-    classDef kernKey fill:#0f766e,stroke:#5eead4,stroke-width:1.5px,color:#f0fdfa
-    classDef artifact fill:#0f172a,stroke:#38bdf8,stroke-width:2px,color:#e0f2fe
+    classDef box fill:#161b22,stroke:#475569,stroke-width:1.2px,color:#e6edf3
+    classDef core fill:#0d1117,stroke:#3b82f6,stroke-width:2px,color:#f8fafc
 
-    class Pass,Salt input
-    class Argon,Master,HK1,HK2 kdf
-    class P256,ECDH,Seal,Pub userKey
-    class EntryId,Ffk,Vk,Pdh,AdminMac kernKey
-    class Cfg artifact
+    class Pass,Salt,Argon,HK1,HK2,P256,ECDH,Seal,Pub,EntryId,Ffk,Vk,Pdh,AdminMac box
+    class Master,Cfg core
 
-    style UserTree fill:none,stroke:#6366f1,stroke-width:1.5px,stroke-dasharray:5 3
-    style KernelTree fill:none,stroke:#0ea5e9,stroke-width:1.5px,stroke-dasharray:5 3
+    style UserTree fill:none,stroke:#475569,stroke-width:1px,stroke-dasharray:4 4
+    style KernelTree fill:none,stroke:#475569,stroke-width:1px,stroke-dasharray:4 4
 ```
 
 ### 1.1 材料职责对照
