@@ -1,0 +1,48 @@
+#!/system/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# PhaseRoot resetprop shim: maps `set` -> `prctl prop set` and `--delete` -> `prctl prop unset`.
+
+prctl_bin() {
+  for c in "${PHASEROOT_STATE_DIR:-/data/adb/phaseroot}/bin/prctl" /data/local/tmp/prctl; do
+    if [ -x "$c" ]; then
+      echo "$c"
+      return 0
+    fi
+  done
+  p=$(command -v prctl 2>/dev/null) && [ -n "$p" ] && {
+    echo "$p"
+    return 0
+  }
+  return 1
+}
+
+DELETE_MODE=0
+case ${1:-} in
+--delete)
+  DELETE_MODE=1
+  shift
+  ;;
+-n | --no-trigger | -p | --persist)
+  shift
+  ;;
+--help | -h)
+  echo "usage: resetprop [-n] NAME VALUE | resetprop --delete NAME"
+  exit 0
+  ;;
+esac
+
+name=${1:-}
+value=${2:-}
+if [ -z "$name" ]; then
+  echo "resetprop: missing NAME" >&2
+  exit 2
+fi
+
+bin=$(prctl_bin) || {
+  echo "resetprop: prctl not found (PhaseRoot state dir has no bin/prctl)" >&2
+  exit 127
+}
+if [ "$DELETE_MODE" -eq 1 ]; then
+  exec "$bin" prop unset "$name"
+fi
+exec "$bin" prop set "$name" "$value"

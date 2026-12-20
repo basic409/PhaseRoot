@@ -1,0 +1,15 @@
+[package]
+name = "shared-abi"
+description = "PhaseRoot 三端共享二进制契约：PatchConfig、ioctl 命令字、错误码"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "GPL-2.0-only"
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+
+[features]
+default = []

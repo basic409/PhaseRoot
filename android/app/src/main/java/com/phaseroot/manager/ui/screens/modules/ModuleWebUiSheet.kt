@@ -1,0 +1,378 @@
+// SPDX-License-Identifier: GPL-2.0-only
+package com.phaseroot.manager.ui.screens.modules
+
+import android.annotation.SuppressLint
+import android.graphics.Color as AndroidColor
+import android.net.Uri
+import android.view.ViewGroup
+import android.webkit.JavascriptInterface
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.Toast
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
+import androidx.core.view.WindowCompat
+import com.phaseroot.manager.data.model.BridgeResult
+import com.phaseroot.manager.data.model.ExecResult
+import com.phaseroot.manager.data.model.L0Module
+import com.phaseroot.manager.data.repo.PhaseRootRepository
+import com.phaseroot.manager.ui.theme.PhaseRootThemeTokens
+import java.io.ByteArrayInputStream
+import java.io.File
+import java.io.FileInputStream
+import java.net.URI
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import org.json.JSONObject
+
+private const val WEBUI_HOST = "mui.kernelsu.org"
+private const val WEBUI_ORIGIN = "https://$WEBUI_HOST"
+private const val WEBUI_CSP =
+    "default-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob:; frame-src 'none'; object-src 'none'; connect-src 'self'; base-uri 'self'"
+
+internal fun isTrustedWebUiOrigin(
+    scheme: String?,
+    userInfo: String?,
+    host: String?,
+    port: Int,
+): Boolean {
+    if (!scheme.equals("https", ignoreCase = true)) return false
+    if (!userInfo.isNullOrEmpty()) return false
+    if (!host.equals(WEBUI_HOST, ignoreCase = true)) return false
+    return port == -1 || port == 443
+}
+
+internal fun isTrustedWebUiUrlString(url: String?): Boolean {
+    if (url.isNullOrBlank()) return false
+    return runCatching {
+        val parsed = URI(url)
+        isTrustedWebUiOrigin(parsed.scheme, parsed.userInfo, parsed.host, parsed.port)
+    }.getOrDefault(false)
+}
+
+internal fun isTrustedWebUiUri(uri: Uri?): Boolean {
+    if (uri == null) return false
+    return isTrustedWebUiOrigin(uri.scheme, uri.userInfo, uri.host, uri.port)
+}
+
+internal fun isPathContainedIn(rootCanon: File, targetCanon: File): Boolean {
+    val rootPath = rootCanon.path
+    val rootPrefix = if (rootPath.endsWith(File.separator)) rootPath else rootPath + File.separator
+    return targetCanon.path.startsWith(rootPrefix)
+}
+
+internal fun resolveSafeWebUiAsset(rootDir: File, rawPath: String?): File? {
+    val trimmed = rawPath?.trimStart('/')?.takeIf { it.isNotEmpty() } ?: "index.html"
+    if (trimmed.contains('\u0000') || trimmed.contains('\\')) return null
+    val segments = trimmed.split('/')
+    if (segments.any { it == ".." || it == "." }) return null
+    val rootCanon = runCatching { rootDir.canonicalFile }.getOrNull() ?: return null
+    val target = runCatching { File(rootCanon, trimmed).canonicalFile }.getOrNull() ?: return null
+    if (!isPathContainedIn(rootCanon, target) || !target.isFile) return null
+    return target
+}
+
+@Composable
+fun ModuleWebUiDialog(
+    module: L0Module,
+    repository: PhaseRootRepository,
+    onDismiss: () -> Unit,
+) {
+    ModuleWebUiDialog(
+        module = module,
+        onStageWebroot = { dest -> repository.stageModuleWebroot(module.id, dest) },
+        onExecShell = { cmd -> repository.execModuleShell(module.id, cmd) },
+        onDismiss = onDismiss,
+    )
+}
+
+@Composable
+fun ModuleWebUiDialog(
+    module: L0Module,
+    onStageWebroot: suspend (File) -> BridgeResult<File>,
+    onExecShell: suspend (String) -> BridgeResult<ExecResult>,
+    onDismiss: () -> Unit,
+) {
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false,
+        ),
+    ) {
+        val window = (LocalView.current.parent as? DialogWindowProvider)?.window
+        LaunchedEffect(window) {
+            if (window != null) {
+                window.setLayout(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                )
+                WindowCompat.setDecorFitsSystemWindows(window, false)
+            }
+        }
+        ModuleWebUiOverlay(
+            module = module,
+            onStageWebroot = onStageWebroot,
+            onExecShell = onExecShell,
+            onDismiss = onDismiss,
+        )
+    }
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+fun ModuleWebUiOverlay(
+    module: L0Module,
+    onStageWebroot: suspend (File) -> BridgeResult<File>,
+    onExecShell: suspend (String) -> BridgeResult<ExecResult>,
+    onDismiss: () -> Unit,
+) {
+    val colors = PhaseRootThemeTokens.colors
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var stagedDir by remember(module.id) { mutableStateOf<File?>(null) }
+    var loadError by remember(module.id) { mutableStateOf<String?>(null) }
+    var isFullScreen by remember { mutableStateOf(false) }
+    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+
+    LaunchedEffect(module.id) {
+        val dest = File(context.cacheDir, "webui/${module.id}")
+        when (val res = onStageWebroot(dest)) {
+            is BridgeResult.Success -> stagedDir = res.data
+            is BridgeResult.Error -> loadError = res.message
+        }
+    }
+
+    BackHandler {
+        val wv = webViewRef
+        if (wv != null && wv.canGoBack()) {
+            wv.goBack()
+        } else {
+            onDismiss()
+        }
+    }
+
+    Surface(
+        modifier = Modifier.fillMaxSize(),
+        color = colors.surface0,
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .then(
+                    if (isFullScreen) {
+                        Modifier
+                    } else {
+                        Modifier
+                            .windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout))
+                            .imePadding()
+                    },
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            when {
+                loadError != null -> {
+                    Text(
+                        text = loadError ?: "WebUI 加载失败",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.statusDanger,
+                        modifier = Modifier.padding(24.dp),
+                    )
+                }
+                stagedDir == null -> CircularProgressIndicator(color = colors.primary)
+                else -> {
+                    val rootDir = stagedDir!!
+                    AndroidView(
+                        modifier = Modifier.fillMaxSize(),
+                        factory = { ctx ->
+                            WebView(ctx).apply {
+                                layoutParams = ViewGroup.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                )
+                                setBackgroundColor(AndroidColor.TRANSPARENT)
+                                settings.javaScriptEnabled = true
+                                settings.domStorageEnabled = true
+                                settings.setSupportZoom(false)
+                                settings.builtInZoomControls = false
+                                settings.displayZoomControls = false
+                                settings.useWideViewPort = true
+                                settings.loadWithOverviewMode = false
+                                settings.textZoom = 100
+                                settings.allowFileAccess = false
+                                settings.allowContentAccess = false
+                                @Suppress("DEPRECATION")
+                                settings.allowFileAccessFromFileURLs = false
+                                @Suppress("DEPRECATION")
+                                settings.allowUniversalAccessFromFileURLs = false
+                                settings.setSupportMultipleWindows(false)
+                                settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+
+                                        val webView = this
+                                        val bridge = object {
+                                            @JavascriptInterface
+                                            fun exec(cmd: String, callback: String) {
+                                                exec(cmd, "{}", callback)
+                                            }
+
+                                            @JavascriptInterface
+                                            fun exec(cmd: String, @Suppress("UNUSED_PARAMETER") options: String, callback: String) {
+                                                if (callback.isBlank() || callback.length > 128) return
+                                                scope.launch(Dispatchers.IO) {
+                                                    val urlDeferred = CompletableDeferred<String?>()
+                                                    post { urlDeferred.complete(webView.url) }
+                                                    val currentUrl = urlDeferred.await()
+                                                    if (!isTrustedWebUiUrlString(currentUrl)) {
+                                                        post {
+                                                            if (isTrustedWebUiUrlString(webView.url)) {
+                                                                val js = "window[${JSONObject.quote(callback)}] && window[${JSONObject.quote(callback)}](1, \"\", \"blocked: untrusted origin\");"
+                                                                evaluateJavascript(js, null)
+                                                            }
+                                                        }
+                                                        return@launch
+                                                    }
+                                                    val res = onExecShell(cmd)
+                                                    val (rc, out, err) = when (res) {
+                                                        is BridgeResult.Success -> Triple(res.data.exitCode, res.data.stdout, res.data.stderr)
+                                                        is BridgeResult.Error -> Triple(1, "", res.message)
+                                                    }
+                                                    post {
+                                                        if (isTrustedWebUiUrlString(webView.url)) {
+                                                            val js = "window[${JSONObject.quote(callback)}] && window[${JSONObject.quote(callback)}]($rc, ${JSONObject.quote(out)}, ${JSONObject.quote(err)});"
+                                                            evaluateJavascript(js, null)
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            @JavascriptInterface
+                                            fun toast(msg: String) {
+                                                post {
+                                                    if (isTrustedWebUiUrlString(webView.url)) {
+                                                        Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
+                                                    }
+                                                }
+                                            }
+
+                                            @JavascriptInterface
+                                            fun fullScreen(enable: Boolean) {
+                                                post {
+                                                    if (isTrustedWebUiUrlString(webView.url)) {
+                                                        isFullScreen = enable
+                                                    }
+                                                }
+                                            }
+
+                                            @JavascriptInterface
+                                            fun moduleInfo(): String = JSONObject()
+                                                .put("id", module.id)
+                                                .put("name", module.name)
+                                                .put("version", module.version)
+                                                .put("moduleDir", "/data/adb/phaseroot/modules/${module.id}")
+                                                .toString()
+                                        }
+                                        addJavascriptInterface(bridge, "ksu")
+                                        webViewClient = object : WebViewClient() {
+                                            override fun shouldOverrideUrlLoading(
+                                                view: WebView?,
+                                                request: WebResourceRequest?,
+                                            ): Boolean {
+                                                return !isTrustedWebUiUri(request?.url)
+                                            }
+
+                                            override fun shouldInterceptRequest(
+                                                view: WebView?,
+                                                request: WebResourceRequest?,
+                                            ): WebResourceResponse {
+                                                val url = request?.url
+                                                if (!isTrustedWebUiUri(url)) {
+                                                    return WebResourceResponse(
+                                                        "text/plain",
+                                                        "utf-8",
+                                                        403,
+                                                        "Forbidden",
+                                                        emptyMap(),
+                                                        ByteArrayInputStream(ByteArray(0)),
+                                                    )
+                                                }
+                                                val target = resolveSafeWebUiAsset(rootDir, url?.path)
+                                                    ?: return WebResourceResponse(
+                                                        "text/plain",
+                                                        "utf-8",
+                                                        404,
+                                                        "Not Found",
+                                                        emptyMap(),
+                                                        ByteArrayInputStream(ByteArray(0)),
+                                                    )
+                                                val mime = mimeFor(target.name)
+                                                val headers = if (mime == "text/html") {
+                                                    mapOf("Content-Security-Policy" to WEBUI_CSP)
+                                                } else {
+                                                    emptyMap()
+                                                }
+                                                return WebResourceResponse(
+                                                    mime,
+                                                    "utf-8",
+                                                    200,
+                                                    "OK",
+                                                    headers,
+                                                    FileInputStream(target),
+                                                )
+                                            }
+                                        }
+                                        webViewRef = this
+                                        loadUrl("$WEBUI_ORIGIN/index.html")
+                                    }
+                                },
+                                onRelease = { it.destroy() },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+private fun mimeFor(name: String): String = when (name.substringAfterLast('.', "").lowercase()) {
+    "html", "htm" -> "text/html"
+    "js", "mjs" -> "application/javascript"
+    "css" -> "text/css"
+    "json" -> "application/json"
+    "svg" -> "image/svg+xml"
+    "png" -> "image/png"
+    "jpg", "jpeg" -> "image/jpeg"
+    "woff2" -> "font/woff2"
+    "wasm" -> "application/wasm"
+    else -> "application/octet-stream"
+}

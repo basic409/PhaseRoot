@@ -1,0 +1,27 @@
+[package]
+name = "kernel-stub"
+description = "PhaseRoot EL1 极简载荷：入口跳板与握手状态机（aarch64-unknown-none，no_std）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "GPL-2.0-only"
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+shared-abi = { workspace = true }
+# 握手状态机用 HMAC-SHA256 派生 nonce 与验证响应。`crypto-kern` 是 no_std 零 alloc，
+# 不会给载荷引入外部符号或重定位（CI 的 `llvm-nm -u` 与 `llvm-readobj --relocations`
+# 断言覆盖）。
+crypto-kern = { path = "../crypto-kern" }
+
+[features]
+default = []
+# Diagnostic kernel tracing for development builds; release payloads stay silent.
+diag-klog = []
+# Per-decision kernel audit lines; the durable policy record is the manager journal.
+audit-klog = []

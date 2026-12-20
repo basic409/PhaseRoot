@@ -1,0 +1,20 @@
+[package]
+name = "patch-engine"
+description = "PhaseRoot 离线补丁引擎：boot.img 解析、ARM64 Image 头处理、配置注入与重打包"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "GPL-2.0-only"
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+shared-abi = { workspace = true }
+sha2 = { workspace = true }
+flate2 = "1.0"
+lz4_flex = { version = "0.11", default-features = false, features = ["safe-encode", "safe-decode", "frame"] }
+
+[[bin]]
+name = "patch-engine"
+path = "src/main.rs"

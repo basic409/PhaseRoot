@@ -1,0 +1,661 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Path rules for the management tree: normalization and alias-aware prefix matching.
+//!
+//! These live outside the aarch64-only hook module so that the part of tree hiding which *can* be
+//! verified off-device gets verified there. The caller string reaches the hook verbatim, so
+//! /data//adb, /data/./adb and /proc/self/root/data/adb all resolve to the same directory while
+//! comparing differently against a naive prefix.
+
+/// Maximum length of a normalized caller path considered by the management-tree rules.
+pub const MAX_NORM_PATH: usize = 512;
+
+/// Cap on scanned input bytes (matches Linux PATH_MAX).
+const MAX_INPUT_BYTES: usize = 4096;
+
+/// Cap on nested `/proc/.../root` prefixes stripped during alias resolution.
+const MAX_PROC_ROOT_STRIPS: usize = 32;
+
+/// Whether a normalized slice is exactly a `/proc/.../root` magic-symlink target.
+fn is_exact_proc_root(s: &[u8]) -> bool {
+    if s == b"/proc/self/root" || s == b"/proc/thread-self/root" {
+        return true;
+    }
+    let Some(rest) = s.strip_prefix(b"/proc/") else {
+        return false;
+    };
+    let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+    digits > 0 && rest.get(digits..) == Some(b"/root")
+}
+
+/// Outcome of [`normalize_path_into`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Normalized {
+    /// Bytes written to the output buffer, **including** the NUL terminator.
+    pub len: usize,
+    /// The path did not fit: the text is a faithful resolution of the components that did, and the
+    /// components past the buffer were dropped.
+    ///
+    /// A truncated text is still usable for a prefix decision (the management tree is matched by its
+    /// leading components, which are exactly the ones that survive), but never for rebuilding a
+    /// full path.
+    pub truncated: bool,
+}
+
+impl Normalized {
+    /// The written text without its NUL terminator.
+    pub fn text<'a>(&self, buf: &'a [u8]) -> &'a [u8] {
+        buf.get(..self.len.saturating_sub(1)).unwrap_or_default()
+    }
+}
+
+/// Reads one byte of the caller path.
+///
+/// # Safety
+///
+/// `name_ptr` must address a NUL-terminated string valid for the duration of the call.
+#[inline]
+unsafe fn byte_at(name_ptr: u64, at: usize) -> u8 {
+    // SAFETY: Caller guarantees a NUL-terminated kernel string; the loop stops at its NUL.
+    unsafe { core::ptr::read_volatile((name_ptr as *const u8).add(at)) }
+}
+
+/// Normalizes a caller path: collapses duplicate separators, drops `.` components and resolves
+/// `..` against the components already written.
+///
+/// Returns the length written (including the NUL) and whether the path was truncated. Truncation is
+/// **not** a failure: callers that decide on a prefix keep using the text, and callers that need the
+/// whole path must refuse when `truncated` is set.
+///
+/// # Safety
+///
+/// `name_ptr` must address a NUL-terminated string valid for the duration of the call.
+pub unsafe fn normalize_path_into(name_ptr: u64, out: &mut [u8]) -> Normalized {
+    let truncated_out = Normalized {
+        len: 0,
+        truncated: true,
+    };
+    // One byte is reserved for the terminator so `len` always indexes a writable byte below it.
+    let Some(usable) = out.len().checked_sub(1) else {
+        return truncated_out;
+    };
+    let absolute = unsafe { byte_at(name_ptr, 0) } == b'/';
+    let root = usize::from(absolute);
+    let mut len = 0usize;
+    if absolute {
+        let Some(first) = out.get_mut(0) else {
+            return truncated_out;
+        };
+        *first = b'/';
+        len = 1;
+    }
+
+    let mut overflow_depth: usize = 0;
+    let mut hit_input_cap = false;
+    let mut i = 0usize;
+    loop {
+        if i >= MAX_INPUT_BYTES {
+            hit_input_cap = true;
+            break;
+        }
+        // Skip separators between components.
+        let mut c = unsafe { byte_at(name_ptr, i) };
+        while c == b'/' {
+            i += 1;
+            if i >= MAX_INPUT_BYTES {
+                hit_input_cap = true;
+                break;
+            }
+            c = unsafe { byte_at(name_ptr, i) };
+        }
+        if hit_input_cap || c == 0 {
+            break;
+        }
+        // Measure the component without copying it yet.
+        let start = i;
+        while c != 0 && c != b'/' {
+            i += 1;
+            if i >= MAX_INPUT_BYTES {
+                hit_input_cap = true;
+                break;
+            }
+            c = unsafe { byte_at(name_ptr, i) };
+        }
+        if hit_input_cap {
+            break;
+        }
+        let comp_len = i - start;
+        let first = unsafe { byte_at(name_ptr, start) };
+        let is_dot = comp_len == 1 && first == b'.';
+        let is_dot_dot =
+            comp_len == 2 && first == b'.' && unsafe { byte_at(name_ptr, start + 1) } == b'.';
+        if is_dot {
+            continue;
+        }
+        if is_dot_dot {
+            // Unwind overflowing components first so trailing `..` segments always resolve.
+            if overflow_depth > 0 {
+                overflow_depth -= 1;
+                continue;
+            }
+            // Pop the previous component, never above the root: `..` is a no-op at "/".
+            if len > root {
+                let mut cut = len;
+                while cut > root {
+                    cut -= 1;
+                    if out.get(cut) == Some(&b'/') {
+                        break;
+                    }
+                }
+                len = if cut > root { cut } else { root };
+            }
+            continue;
+        }
+        let sep = usize::from(len > root);
+        let need = comp_len.saturating_add(sep);
+        if overflow_depth == 0 && len.saturating_add(need) <= usable {
+            if sep == 1 {
+                if let Some(dst) = out.get_mut(len) {
+                    *dst = b'/';
+                    len += 1;
+                }
+            }
+            for k in 0..comp_len {
+                if let Some(dst) = out.get_mut(len) {
+                    *dst = unsafe { byte_at(name_ptr, start + k) };
+                    len += 1;
+                }
+            }
+            // Collapse `/proc/<pid|self|thread-self>/root` to `/` just like Linux VFS magic links,
+            // preventing stacked-prefix bypasses and keeping normalized form compact.
+            if absolute && is_exact_proc_root(out.get(..len).unwrap_or_default()) {
+                len = root;
+            }
+        } else {
+            overflow_depth = overflow_depth.saturating_add(1);
+        }
+    }
+
+    let truncated = overflow_depth > 0 || hit_input_cap;
+    if let Some(dst) = out.get_mut(len) {
+        *dst = 0;
+        Normalized {
+            len: len + 1,
+            truncated,
+        }
+    } else {
+        truncated_out
+    }
+}
+
+/// Normalizes a caller path and fails when it does not fit the buffer.
+///
+/// Returns the length written including the NUL, or None when the path does not fit. Callers that
+/// must not fail open on a long path use [`normalize_path_into`] and inspect `truncated`.
+///
+/// # Safety
+///
+/// `name_ptr` must address a NUL-terminated string valid for the duration of the call.
+pub unsafe fn normalize_path(name_ptr: u64, out: &mut [u8]) -> Option<usize> {
+    let normalized = unsafe { normalize_path_into(name_ptr, out) };
+    (!normalized.truncated).then_some(normalized.len)
+}
+
+/// Offset of the management-tree tail inside a normalized path, or None when it does not address it.
+///
+/// Accepted forms: the tree itself, the tree reached through the caller's own process root, and
+/// through any other PID's root (`/proc/<pid>/root/data/adb`). Lookalikes such as /data/adbd or
+/// /proc/1/rootx/data/adb are rejected, so the rule cannot be widened by a similar prefix.
+pub fn tree_tail_offset(prefix: &[u8], norm: &[u8]) -> Option<usize> {
+    let mut cur = norm.split(|b| *b == 0).next().unwrap_or_default();
+    let mut offset = 0usize;
+    let is_tail = |s: &[u8]| s.is_empty() || s.first() == Some(&b'/');
+    for _ in 0..=MAX_PROC_ROOT_STRIPS {
+        if let Some(rest) = cur.strip_prefix(prefix) {
+            if is_tail(rest) {
+                return Some(offset + prefix.len());
+            }
+        }
+        // Explicit branches, not an array: an array of byte slices would put fat pointers in .rodata and
+        // the payload verifier rejects the result (measured twice in this project).
+        let next = if let Some(rest) = cur.strip_prefix(b"/proc/self/root") {
+            if rest.is_empty() || rest.first() == Some(&b'/') {
+                Some((rest, b"/proc/self/root".len()))
+            } else {
+                None
+            }
+        } else if let Some(rest) = cur.strip_prefix(b"/proc/thread-self/root") {
+            if rest.is_empty() || rest.first() == Some(&b'/') {
+                Some((rest, b"/proc/thread-self/root".len()))
+            } else {
+                None
+            }
+        } else if let Some(rest) = cur.strip_prefix(b"/proc/") {
+            let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+            if digits > 0 {
+                rest.get(digits..)
+                    .and_then(|s| s.strip_prefix(b"/root"))
+                    .filter(|after| after.is_empty() || after.first() == Some(&b'/'))
+                    .map(|after| (after, 6 + digits + 5))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let Some((after, consumed)) = next else {
+            break;
+        };
+        if let Some(rest) = after.strip_prefix(prefix) {
+            if is_tail(rest) {
+                return Some(offset + consumed + prefix.len());
+            }
+        }
+        offset += consumed;
+        cur = after;
+    }
+    None
+}
+
+/// Builds a view-tree path from a normalized tail (view root + the caller tail).
+///
+/// Returns the length written including the NUL, or None when it does not fit.
+pub fn build_view_path_from_tail(
+    root: &[u8],
+    norm: &[u8],
+    tail: usize,
+    out: &mut [u8],
+) -> Option<usize> {
+    let mut len = 0usize;
+    for b in root.iter() {
+        *out.get_mut(len)? = *b;
+        len += 1;
+    }
+    for b in norm.get(tail..)? {
+        if *b == 0 {
+            break;
+        }
+        if len + 2 > out.len() {
+            return None;
+        }
+        *out.get_mut(len)? = *b;
+        len += 1;
+    }
+    *out.get_mut(len)? = 0;
+    Some(len + 1)
+}
+
+/// Strips a `/proc/self/root`, `/proc/thread-self/root`, or `/proc/<digits>/root` prefix when
+/// followed by `/` or end-of-path, returning the underlying root-relative path.
+///
+/// Leaves lookalikes such as `/proc/1/rootx/...` untouched.
+#[cfg(any(target_arch = "aarch64", test))]
+fn strip_one_proc_root(text: &[u8]) -> Option<&[u8]> {
+    let is_boundary = |s: &[u8]| s.is_empty() || s.first() == Some(&b'/');
+    if let Some(rest) = text.strip_prefix(b"/proc/self/root") {
+        if is_boundary(rest) {
+            return Some(if rest.is_empty() { b"/" } else { rest });
+        }
+    }
+    if let Some(rest) = text.strip_prefix(b"/proc/thread-self/root") {
+        if is_boundary(rest) {
+            return Some(if rest.is_empty() { b"/" } else { rest });
+        }
+    }
+    if let Some(rest) = text.strip_prefix(b"/proc/") {
+        let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+        if digits > 0 {
+            if let Some(after) = rest.get(digits..).and_then(|s| s.strip_prefix(b"/root")) {
+                if is_boundary(after) {
+                    return Some(if after.is_empty() { b"/" } else { after });
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(any(target_arch = "aarch64", test))]
+pub(crate) fn strip_proc_root(norm: &[u8]) -> &[u8] {
+    let mut text = norm.split(|b| *b == 0).next().unwrap_or_default();
+    for _ in 0..MAX_PROC_ROOT_STRIPS {
+        let Some(next) = strip_one_proc_root(text) else {
+            break;
+        };
+        text = next;
+    }
+    text
+}
+
+/// Whether a normalized path targets any standard `su` entry path (including `/proc/<pid>/root` aliases).
+///
+/// Explicit inline comparisons avoid static slice tables in `.rodata` (no relocatable fat pointers).
+#[cfg(any(target_arch = "aarch64", test))]
+pub(crate) fn is_su_target_path(norm: &[u8]) -> bool {
+    let p = strip_proc_root(norm);
+    p == b"/product/bin/su"
+        || p == b"/system/bin/su"
+        || p == b"/system/xbin/su"
+        || p == b"/system/sbin/su"
+        || p == b"/vendor/bin/su"
+        || p == b"/odm/bin/su"
+        || p == b"/su/bin/su"
+        || p == b"/debug_ramdisk/su"
+}
+
+/// Whether a normalized path points to the real `su` backing binary.
+#[cfg(any(target_arch = "aarch64", test))]
+pub(crate) fn is_real_backing_path(norm: &[u8]) -> bool {
+    strip_proc_root(norm) == b"/data/local/tmp/.pr_su"
+}
+
+/// Whether a normalized path points to the SVE emulation entry binary.
+#[cfg(any(target_arch = "aarch64", test))]
+pub(crate) fn is_sve_backing_path(norm: &[u8]) -> bool {
+    strip_proc_root(norm) == b"/data/local/tmp/.pr_sve"
+}
+
+/// Whether a normalized path names an observation CLI confined for untrusted subjects.
+#[cfg(any(target_arch = "aarch64", test))]
+#[allow(dead_code)]
+pub(crate) fn is_confined_tool_path(norm: &[u8]) -> bool {
+    let p = strip_proc_root(norm);
+    p == b"/system/bin/dumpsys"
+        || p == b"/system/bin/screencap"
+        || p == b"/system_ext/bin/dumpsys"
+        || p == b"/system_ext/bin/screencap"
+        || p == b"/system_ext/bin/cmd"
+        || p == b"/system_ext/bin/service"
+        || p == b"/system_ext/bin/wm"
+        || p == b"/system_ext/bin/settings"
+        || p == b"/odm/bin/dumpsys"
+        || p == b"/odm/bin/screencap"
+        || p == b"/odm/bin/cmd"
+        || p == b"/odm/bin/wm"
+        || p == b"/odm/bin/settings"
+        || p == b"/system/bin/cmd"
+        || p == b"/system/bin/service"
+        || p == b"/system/bin/wm"
+        || p == b"/system/bin/settings"
+        || p == b"/vendor/bin/dumpsys"
+        || p == b"/vendor/bin/screencap"
+        || p == b"/vendor/bin/cmd"
+        || p == b"/vendor/bin/service"
+        || p == b"/vendor/bin/wm"
+        || p == b"/vendor/bin/settings"
+}
+
+/// Whether a normalized path targets a raw framebuffer device node.
+#[cfg(any(target_arch = "aarch64", test))]
+#[allow(dead_code)]
+pub(crate) fn is_raw_fb_path(norm: &[u8]) -> bool {
+    let p = strip_proc_root(norm);
+    p.starts_with(b"/dev/graphics/fb") || p.starts_with(b"/dev/fb")
+}
+
+#[cfg(any(target_arch = "aarch64", test))]
+/// Whether a normalized path points to the global KGSL GPU busy telemetry node.
+pub(crate) fn is_kgsl_global_telemetry_path(norm: &[u8]) -> bool {
+    strip_proc_root(norm).ends_with(b"/kgsl-3d0/gpubusy")
+}
+
+#[cfg(any(target_arch = "aarch64", test))]
+#[allow(dead_code)]
+/// Pure decision for the /proc rule: the directory itself, or another pid, is someone else state.
+///
+/// Directory granularity is deliberate: denying the listing and the per-pid lookup together is what
+/// keeps readdir and lookup consistent for an isolated subject.
+pub(crate) fn proc_state_is_someone_elses(text: &[u8]) -> bool {
+    let text = strip_proc_root(text);
+    if text == b"/proc" {
+        return true;
+    }
+    let Some(rest) = text.strip_prefix(b"/proc/".as_slice()) else {
+        return false;
+    };
+    if rest == b"self"
+        || rest.starts_with(b"self/")
+        || rest == b"thread-self"
+        || rest.starts_with(b"thread-self/")
+    {
+        return false;
+    }
+    rest.first().is_some_and(|b| b.is_ascii_digit())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn proc_state_rule_denies_the_directory_and_other_pids_but_not_self() {
+        use super::proc_state_is_someone_elses as deny;
+        // The directory itself is denied so a listing cannot contradict the per-pid rule.
+        assert!(deny(b"/proc"));
+        assert!(deny(b"/proc/1234"));
+        assert!(deny(b"/proc/1234/status"));
+        assert!(deny(b"/proc/1/cmdline"));
+        // Self must keep working: every app reads its own state.
+        assert!(!deny(b"/proc/self"));
+        assert!(!deny(b"/proc/self/status"));
+        assert!(!deny(b"/proc/thread-self/maps"));
+        // Anything outside /proc is not this rule business.
+        assert!(!deny(b"/data/local/tmp/x"));
+        assert!(!deny(b"/procfoo"));
+        assert!(!deny(b"/proc/version"));
+    }
+
+    use super::{build_view_path_from_tail, normalize_path, tree_tail_offset};
+
+    fn norm_of(text: &str) -> Vec<u8> {
+        // The hook always sees a NUL-terminated kernel string; a Rust literal is not one, so the
+        // test builds the same shape the hook actually receives.
+        let mut c = text.as_bytes().to_vec();
+        c.push(0);
+        let mut buf = [0u8; 256];
+        // SAFETY: c is NUL-terminated and alive for the duration of the call.
+        // A failure here yields an empty normalization, which every caller asserts against.
+        let n = unsafe { normalize_path(c.as_ptr() as u64, &mut buf) }.unwrap_or(0);
+        buf.get(..n).unwrap_or_default().to_vec()
+    }
+
+    fn tail_of(text: &str) -> Option<usize> {
+        tree_tail_offset(b"/data/adb", &norm_of(text))
+    }
+
+    #[test]
+    fn debug_dump() {
+        for t in [
+            "/proc/thread-self/root/data//adb",
+            "/proc/self/root/data//adb/./phaseroot/policy.json",
+        ] {
+            let n = norm_of(t);
+            println!("IN {t}");
+            println!("NORM {n:?}");
+            println!("TAIL {:?}", tree_tail_offset(b"/data/adb", &n));
+        }
+    }
+
+    #[test]
+    fn every_alias_form_addresses_the_management_tree() {
+        for text in [
+            "/data/adb",
+            "/data//adb",
+            "/data/./adb",
+            "/data/adb/",
+            "/data/adb/ksu",
+            "/data/./adb/./magisk",
+            "/proc/self/root/data/adb",
+            "/proc/self/root/data/adb/ksu",
+            "/proc/1/root/data/adb/ksu",
+            "/proc/thread-self/root/data//adb",
+            // A component above the tree must not hide it: the kernel resolves `..` and lands here.
+            "/data/adb2/../adb",
+            "/data/x/../../data/adb",
+            "/data/adb/ksu/../ksu",
+            "/../data/adb",
+            "/./data/./adb/.",
+        ] {
+            assert!(tail_of(text).is_some(), "{text} must address the tree");
+        }
+    }
+
+    #[test]
+    fn lookalike_paths_are_not_the_management_tree() {
+        for text in [
+            "/data/adbd",
+            "/data/adb2",
+            "/data/ad",
+            "/system/bin/su",
+            "/proc/self/status",
+            "/proc/1/root/data/adbd",
+            "/proc/1/rootx/data/adb",
+            // `..` may not *create* the tree either: this resolves to /data/adb2.
+            "/data/adb/../adb2",
+            "/data/adb2/../adb2",
+        ] {
+            assert!(tail_of(text).is_none(), "{text} must not address the tree");
+        }
+    }
+
+    fn norm_text(text: &str) -> Vec<u8> {
+        let n = norm_of(text);
+        n.get(..n.len().saturating_sub(1))
+            .unwrap_or_default()
+            .to_vec()
+    }
+
+    #[test]
+    fn dot_dot_at_the_root_is_a_no_op() {
+        assert_eq!(norm_text("/.."), b"/");
+        assert_eq!(norm_text("/../.."), b"/");
+        assert_eq!(norm_text("/data/../.."), b"/");
+        assert_eq!(norm_text(".."), b"");
+        assert_eq!(norm_text("a/../b"), b"b");
+        assert_eq!(norm_text("a/../../b"), b"b");
+        // Trailing separators are collapsed, which keeps the view-path build byte-identical.
+        assert_eq!(norm_text("/data/adb/"), b"/data/adb");
+    }
+
+    #[test]
+    fn a_long_path_is_truncated_instead_of_rejected() {
+        let mut c = Vec::new();
+        c.extend_from_slice(b"/data/adb/phaseroot/");
+        for _ in 0..200 {
+            c.extend_from_slice(b"pad/");
+        }
+        c.push(0);
+        let mut buf = [0u8; super::MAX_NORM_PATH];
+        // SAFETY: c is NUL-terminated and alive for the duration of the call.
+        let n = unsafe { super::normalize_path_into(c.as_ptr() as u64, &mut buf) };
+        assert!(n.truncated, "an over-long path must be marked truncated");
+        assert!(n.len <= super::MAX_NORM_PATH);
+        assert!(n.len > b"/data/adb".len());
+        assert_eq!(buf.get(n.len - 1), Some(&0), "the last byte must be NUL");
+        assert_eq!(
+            tree_tail_offset(b"/data/adb", n.text(&buf)),
+            Some(9),
+            "the management-tree prefix must still be recognised after truncation"
+        );
+        let mut strict = [0u8; super::MAX_NORM_PATH];
+        // SAFETY: same NUL-terminated input.
+        assert_eq!(
+            unsafe { super::normalize_path(c.as_ptr() as u64, &mut strict) },
+            None
+        );
+    }
+
+    #[test]
+    fn long_exact_dot_dot_unwinds_without_truncation_bypass() {
+        let pad = "a".repeat(300);
+        let text = format!("/{pad}/../../data/adb");
+        let norm = norm_of(&text);
+        assert_eq!(norm_text(&text), b"/data/adb");
+        assert_eq!(tree_tail_offset(b"/data/adb", &norm), Some(9));
+
+        let benign = format!("/tmp/{pad}/../foo");
+        assert_eq!(norm_text(&benign), b"/tmp/foo");
+    }
+
+    #[test]
+    fn nested_proc_root_prefixes_are_stripped_and_self_cannot_escape() {
+        use super::proc_state_is_someone_elses as deny;
+        let nested = "/proc/self/root/proc/self/root/proc/1/root/data/adb/ksu";
+        assert!(tail_of(nested).is_some());
+        assert!(super::is_su_target_path(&norm_of(
+            "/proc/self/root/proc/self/root/proc/1/root/system/bin/su"
+        )));
+        let deep = format!("{}/data/local/tmp/.pr_su", "/proc/self/root/".repeat(30));
+        assert!(super::is_real_backing_path(&norm_of(&deep)));
+        assert!(deny(b"/proc/self/root/proc/1/cmdline"));
+        assert!(!deny(b"/proc/self/root/proc/self/status"));
+    }
+
+    #[test]
+    fn the_view_path_is_rebuilt_from_the_normalized_tail() {
+        let norm = norm_of("/proc/self/root/data//adb/./phaseroot/policy.json");
+        // A failure here yields empty inputs, which the assertion below reports.
+        let tail = tree_tail_offset(b"/data/adb", &norm).unwrap_or(0);
+        let mut out = [0u8; 200];
+        let n = build_view_path_from_tail(b"/data/local/tmp/.pr_sve_view", &norm, tail, &mut out)
+            .unwrap_or(0);
+        assert_eq!(
+            core::str::from_utf8(out.get(..n.saturating_sub(1)).unwrap_or_default())
+                .unwrap_or_default(),
+            "/data/local/tmp/.pr_sve_view/phaseroot/policy.json"
+        );
+    }
+
+    #[test]
+    fn normalized_su_backing_and_confined_paths_resist_aliases() {
+        use super::{
+            is_confined_tool_path, is_raw_fb_path, is_real_backing_path, is_su_target_path,
+            is_sve_backing_path,
+        };
+        for alias in [
+            "/system/bin//su",
+            "/system/bin/./su",
+            "/system/xbin/../bin/su",
+            "/proc/self/root/system/bin/su",
+            "/proc/thread-self/root/product/bin/su",
+            "/proc/1234/root/vendor/bin//su",
+        ] {
+            let norm = norm_of(alias);
+            assert!(is_su_target_path(&norm), "must match su alias: {alias}");
+        }
+        assert!(!is_su_target_path(&norm_of("/system/bin/sux")));
+        assert!(!is_su_target_path(&norm_of("/proc/1/rootx/system/bin/su")));
+
+        assert!(is_real_backing_path(&norm_of(
+            "/proc/1234/root/data/local/tmp//.pr_su"
+        )));
+        assert!(is_sve_backing_path(&norm_of("/data/local/tmp/./.pr_sve")));
+
+        assert!(is_confined_tool_path(&norm_of("/system/bin//dumpsys")));
+        assert!(is_confined_tool_path(&norm_of("/system/bin//screencap")));
+        assert!(!is_confined_tool_path(&norm_of(
+            "/system/bin/app_process64"
+        )));
+        assert!(is_confined_tool_path(&norm_of(
+            "/proc/self/root/system_ext/bin/./cmd"
+        )));
+        assert!(!is_confined_tool_path(&norm_of("/system/bin/dumpsysx")));
+
+        assert!(is_raw_fb_path(&norm_of("/dev/graphics//fb0")));
+        assert!(is_raw_fb_path(&norm_of("/proc/self/root/dev/fb0")));
+        assert!(!is_raw_fb_path(&norm_of("/dev/null")));
+
+        assert!(super::is_kgsl_global_telemetry_path(&norm_of(
+            "/sys/class/kgsl/kgsl-3d0/gpubusy"
+        )));
+        assert!(super::is_kgsl_global_telemetry_path(&norm_of(
+            "/sys/devices/platform/soc/3d00000.qcom,kgsl-3d0/kgsl/kgsl-3d0/gpubusy"
+        )));
+        assert!(super::is_kgsl_global_telemetry_path(&norm_of(
+            "/proc/self/root/sys/class/kgsl/kgsl-3d0/gpubusy"
+        )));
+        assert!(!super::is_kgsl_global_telemetry_path(&norm_of(
+            "/dev/kgsl-3d0"
+        )));
+        assert!(!super::is_kgsl_global_telemetry_path(&norm_of(
+            "/sys/class/kgsl/kgsl-3d0/gpuclk"
+        )));
+    }
+}

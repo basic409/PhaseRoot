@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# 只在交叉编译内核载荷时追加这些标志；host 侧工具链不受影响。
+#
+# ## 为什么**不能**用 `-C relocation-model=pic`（全量审查 F1）
+#
+# PIC 模型下 Rust 代码对全局符号的取址走 GOT。实测 `libkernel_stub.a` 含
+# `R_AARCH64_ADR_GOT_PAGE` + `R_AARCH64_LD64_GOT_LO12_NC`（指向 `__patch_config`），
+# `link.ld` 把 `*(.got .got.plt)` 并进 `.data`，链接后 `.data[0x1008]` 写着一个
+# **链接期绝对地址 `0x390`**。运行期没有加载器重定位 GOT 项，命中路径第一次
+# `validate()` 就会用 `x19 = 0x390` 去访存——EL1 访问用户地址段，PAN 触发
+# Permission Fault。
+#
+# 「`stub.elf` 重定位计数为 0」这条断言**对位置无关性没有证明力**：静态链接会
+# 消化掉全部重定位，GOT 项照样存在。真正的判据是「`.data`/`.rodata` 里不能有
+# 落在 `[0, blob_len)` 的 8 字节字」（见 CI 的 `payload` job）。
+#
+# 裸镜像用默认的 static 模型即可：载荷内部的引用本来就是 PC 相对的
+# （跳板用 `adrp`+`add`，被 LLD 松弛成 `nop; adr`）。
+#
+# ## 为什么用 `-softfloat` 目标（全量审查 F17）
+#
+# 握手状态机一旦真正链接进来，`.text` 涨到约 7.5 KiB 且带上 38 条 FP/SIMD 指令
+# （`config_snapshot` 清栈缓冲用 `movi v0.2d`/`stp q0,q0`、`hmac_sha256`、SHA-2 压缩）。
+# EL1 使用 NEON 必须先 `kernel_neon_begin()`，否则被打断任务的 `q0` 等寄存器被静默改写。
+# 换 `aarch64-unknown-none-softfloat` 后 FP/SIMD 归零。
+#
+# 注意 `x18` 仍剩 10 处非跳板用法——stable 上没有可靠的保留手段（`-C target-feature=+reserve-x18`
+# 被 rustc 1.100 降级为警告并实际忽略）。当前靠跳板显式 save/restore 兜底；
+# 彻底解决需要 pinned nightly + `-Zfixed-x18`，或在进 `stub_hit` 前屏蔽 IRQ。
+
+# 禁止 LLVM 生成 AArch64 跳转表（`br xN`）：Android 15 GKI 启用了
+# `CONFIG_ARM64_BTI_KERNEL=y`，没有 `-Z branch-protection=bti` 的跳转表目标
+# 缺少 `bti j` 着陆垫，一旦分支数达到 4 个生成 `br x9`/`br x10` 就会在真机上
+# 直接触发 BTI Fatal Exception。提高阈值至 1024 保证全部 `match` 编译为直接条件分支。
+[target.aarch64-unknown-none]
+rustflags = [
+    "-C", "panic=abort",
+    "-C", "llvm-args=-aarch64-min-jump-table-entries=1024",
+    "-C", "llvm-args=-min-jump-table-entries=1024",
+]
+
+[target.aarch64-unknown-none-softfloat]
+rustflags = [
+    "-C", "panic=abort",
+    "-C", "llvm-args=-aarch64-min-jump-table-entries=1024",
+    "-C", "llvm-args=-min-jump-table-entries=1024",
+]
+
+[alias]
+lint = "clippy --workspace --all-targets -- -D warnings"
+fmt-all = "fmt --all"

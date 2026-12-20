@@ -1,0 +1,1203 @@
+// SPDX-License-Identifier: GPL-2.0-only
+package com.phaseroot.manager.ui.screens.modules
+
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.itemsIndexed as gridItemsIndexed
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Code
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Extension
+import androidx.compose.material.icons.rounded.Inventory2
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.phaseroot.manager.ui.components.PhaseRootPullToRefreshBox
+import com.phaseroot.manager.ui.components.PhaseRootSegmentedControl
+import com.phaseroot.manager.ui.components.PhaseRootSnackbarHost
+import com.phaseroot.manager.ui.components.PhaseRootSwitch
+import com.phaseroot.manager.ui.components.ShimmerCard
+import com.phaseroot.manager.ui.components.StaggeredEntrance
+import com.phaseroot.manager.ui.components.TerminalSheet
+import com.phaseroot.manager.ui.components.horizontalShake
+import com.phaseroot.manager.ui.components.pressScale
+import com.phaseroot.manager.ui.motion.LocalReducedMotion
+import com.phaseroot.manager.ui.motion.LocalTabVisible
+import com.phaseroot.manager.ui.motion.MotionSpecs
+import com.phaseroot.manager.ui.theme.PhaseRootMonoStyle
+import com.phaseroot.manager.ui.theme.PhaseRootThemeTokens
+import kotlinx.coroutines.delay
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ModulesScreen(
+    viewModel: ModulesViewModel,
+    isExpandedWidth: Boolean = false,
+    onOpenWebUi: ((com.phaseroot.manager.data.model.L0Module) -> Unit)? = null,
+    modifier: Modifier = Modifier,
+) {
+    val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val colors = PhaseRootThemeTokens.colors
+    val reducedMotion = LocalReducedMotion.current
+    val snackbarHostState = remember { SnackbarHostState() }
+    val zipPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) viewModel.previewZip(uri)
+    }
+
+    var entranceSettled by rememberSaveable { mutableStateOf(false) }
+    var selectedFilter by rememberSaveable { mutableStateOf(ModuleFilter.ALL) }
+    var webUiModule by remember { mutableStateOf<com.phaseroot.manager.data.model.L0Module?>(null) }
+    val listState = rememberLazyListState()
+    val gridState = rememberLazyGridState()
+    LaunchedEffect(state.isLoading) {
+        if (!state.isLoading && !entranceSettled) {
+            delay(420L)
+            entranceSettled = true
+        }
+    }
+    var prevFilter by remember { mutableStateOf(selectedFilter) }
+    LaunchedEffect(selectedFilter) {
+        if (prevFilter != selectedFilter) {
+            prevFilter = selectedFilter
+            if (reducedMotion) {
+                listState.scrollToItem(0)
+                gridState.scrollToItem(0)
+            } else {
+                listState.animateScrollToItem(0)
+                gridState.animateScrollToItem(0)
+            }
+        }
+    }
+
+    LaunchedEffect(state.snackbarMessage) {
+        val msg = state.snackbarMessage ?: return@LaunchedEffect
+        snackbarHostState.showSnackbar(msg)
+        viewModel.clearSnackbar()
+    }
+
+    Scaffold(
+        modifier = modifier.fillMaxSize(),
+        containerColor = colors.surface0,
+        snackbarHost = {
+            PhaseRootSnackbarHost(
+                hostState = snackbarHostState,
+                isExpandedWidth = isExpandedWidth,
+            )
+        },
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 14.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "模块",
+                    style = MaterialTheme.typography.headlineSmall,
+                    color = colors.textPrimary,
+                )
+                Button(
+                    onClick = { zipPicker.launch(arrayOf("application/zip", "application/octet-stream")) },
+                    enabled = !state.isInspectingZip,
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+                    modifier = Modifier
+                        .height(44.dp)
+                        .pressScale(enabled = !state.isInspectingZip),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = colors.primary,
+                        contentColor = colors.onPrimary,
+                        disabledContainerColor = colors.surface2,
+                        disabledContentColor = colors.statusMuted,
+                    ),
+                ) {
+                    Crossfade(
+                        targetState = state.isInspectingZip,
+                        animationSpec = tween(
+                            if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else MotionSpecs.BUTTON_CROSSFADE_MS,
+                        ),
+                        label = "zip_import_crossfade",
+                    ) { inspecting ->
+                        if (inspecting) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = colors.onPrimary,
+                            )
+                        } else {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Add,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(17.dp),
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(text = "安装模块", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (state.items.isNotEmpty()) {
+                val (allCount, enabledCount, runningCount) = remember(state.items) {
+                    Triple(
+                        state.items.size,
+                        state.items.count { it.module.enabled },
+                        state.items.count { it.module.running },
+                    )
+                }
+                PhaseRootSegmentedControl(
+                    options = listOf(
+                        "全部 $allCount",
+                        "已启用 $enabledCount",
+                        "运行中 $runningCount",
+                    ),
+                    selectedIndex = selectedFilter.ordinal,
+                    onSelect = { selectedFilter = ModuleFilter.entries[it] },
+                    modifier = Modifier.padding(horizontal = 16.dp),
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+            }
+
+            val contentPhase = when {
+                state.isLoading && state.items.isEmpty() -> "loading"
+                state.errorMessage != null -> "error"
+                state.items.isEmpty() -> "empty"
+                else -> "list"
+            }
+            AnimatedContent(
+                targetState = contentPhase,
+                transitionSpec = {
+                    if (reducedMotion) {
+                        fadeIn(tween(MotionSpecs.REDUCED_FADE_MS)) togetherWith
+                            fadeOut(tween(MotionSpecs.REDUCED_FADE_MS))
+                    } else {
+                        (fadeIn(MotionSpecs.standardTween(200)) +
+                            scaleIn(MotionSpecs.standardTween(200), initialScale = 0.985f)) togetherWith
+                            fadeOut(MotionSpecs.standardTween(130))
+                    }
+                },
+                label = "modules_content_phase",
+            ) { phase ->
+                when (phase) {
+                    "loading" -> {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(horizontal = 16.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            repeat(3) {
+                                ShimmerCard(showAvatar = false, lineCount = 3)
+                            }
+                        }
+                    }
+                    "error" -> {
+                        ModulesMessageCard(
+                            title = "模块列表没拉下来",
+                            description = state.errorMessage ?: "",
+                            ctaLabel = "再试一次",
+                            onCtaClick = viewModel::refresh,
+                        )
+                    }
+                    "empty" -> {
+                        ModulesMessageCard(
+                            title = "还没有安装模块",
+                            description = "点右上角选个 ZIP 包就能装，或者把模块放进目录后下拉刷新。",
+                            ctaLabel = "刷新一下",
+                            onCtaClick = viewModel::refresh,
+                        )
+                    }
+                    else -> {
+                        val filteredItems = remember(state.items, selectedFilter) {
+                            when (selectedFilter) {
+                                ModuleFilter.ALL -> state.items
+                                ModuleFilter.ENABLED -> state.items.filter { it.module.enabled }
+                                ModuleFilter.RUNNING -> state.items.filter { it.module.running }
+                            }
+                        }
+                        val bottomSpace = if (isExpandedWidth) 28.dp else 108.dp
+                        PhaseRootPullToRefreshBox(
+                            isRefreshing = state.isRefreshing,
+                            onRefresh = viewModel::refresh,
+                            modifier = Modifier.fillMaxSize(),
+                        ) {
+                            if (filteredItems.isEmpty()) {
+                                ModulesMessageCard(
+                                    title = "这个分类下还没有模块",
+                                    description = "切回「全部」就能看到已安装的所有模块。",
+                                    ctaLabel = "看全部",
+                                    onCtaClick = { selectedFilter = ModuleFilter.ALL },
+                                )
+                            } else if (isExpandedWidth) {
+                                LazyVerticalGrid(
+                                    state = gridState,
+                                    columns = GridCells.Fixed(2),
+                                    modifier = Modifier.fillMaxSize(),
+                                    contentPadding = PaddingValues(
+                                        start = 16.dp,
+                                        end = 16.dp,
+                                        top = 2.dp,
+                                        bottom = bottomSpace,
+                                    ),
+                                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                                ) {
+                                    gridItemsIndexed(
+                                        items = filteredItems,
+                                        key = { _, item -> item.module.id },
+                                    ) { index, item ->
+                                        StaggeredEntrance(
+                                            index = index,
+                                            animate = !entranceSettled,
+                                            modifier = if (reducedMotion) {
+                                                Modifier
+                                            } else {
+                                                Modifier.animateItem(
+                                                    fadeInSpec = MotionSpecs.ListItemFadeIn,
+                                                    placementSpec = MotionSpecs.ListReorderSpring,
+                                                    fadeOutSpec = MotionSpecs.ListItemFadeOut,
+                                                )
+                                            },
+                                        ) {
+                                            ModuleCard(
+                                                item = item,
+                                                allowRemoval = state.removalAvailable && !state.removalInProgress,
+                                                onToggle = { enabled -> viewModel.toggleModule(item, enabled) },
+                                                onRun = { viewModel.runModule(item) },
+                                                onStop = { viewModel.stopModule(item) },
+                                                onLogs = { viewModel.viewLogs(item) },
+                                                onWebUi = {
+                                                    if (onOpenWebUi != null) {
+                                                        onOpenWebUi(item.module)
+                                                    } else {
+                                                        webUiModule = item.module
+                                                    }
+                                                },
+                                                onRemove = { viewModel.requestRemoval(item) },
+                                            )
+                                        }
+                                    }
+                                }
+                            } else {
+                                LazyColumn(
+                                    state = listState,
+                                    modifier = Modifier.fillMaxSize(),
+                                    contentPadding = PaddingValues(
+                                        start = 16.dp,
+                                        end = 16.dp,
+                                        top = 2.dp,
+                                        bottom = bottomSpace,
+                                    ),
+                                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                                ) {
+                                    itemsIndexed(
+                                        items = filteredItems,
+                                        key = { _, item -> item.module.id },
+                                    ) { index, item ->
+                                        StaggeredEntrance(
+                                            index = index,
+                                            animate = !entranceSettled,
+                                            modifier = if (reducedMotion) {
+                                                Modifier
+                                            } else {
+                                                Modifier.animateItem(
+                                                    fadeInSpec = MotionSpecs.ListItemFadeIn,
+                                                    placementSpec = MotionSpecs.ListReorderSpring,
+                                                    fadeOutSpec = MotionSpecs.ListItemFadeOut,
+                                                )
+                                            },
+                                        ) {
+                                            ModuleCard(
+                                                item = item,
+                                                allowRemoval = state.removalAvailable && !state.removalInProgress,
+                                                onToggle = { enabled -> viewModel.toggleModule(item, enabled) },
+                                                onRun = { viewModel.runModule(item) },
+                                                onStop = { viewModel.stopModule(item) },
+                                                onLogs = { viewModel.viewLogs(item) },
+                                                onWebUi = {
+                                                    if (onOpenWebUi != null) {
+                                                        onOpenWebUi(item.module)
+                                                    } else {
+                                                        webUiModule = item.module
+                                                    }
+                                                },
+                                                onRemove = { viewModel.requestRemoval(item) },
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    state.terminalOutput?.let { output ->
+        TerminalSheet(
+            data = output,
+            onDismiss = viewModel::dismissTerminal,
+        )
+    }
+
+    webUiModule?.let { mod ->
+        ModuleWebUiDialog(
+            module = mod,
+            onStageWebroot = { dest -> viewModel.stageModuleWebroot(mod.id, dest) },
+            onExecShell = { cmd -> viewModel.execModuleShell(mod.id, cmd) },
+            onDismiss = { webUiModule = null },
+        )
+    }
+
+    state.pendingRemoval?.let { selected ->
+        AlertDialog(
+            onDismissRequest = viewModel::dismissRemoval,
+            containerColor = colors.surface1,
+            shape = RoundedCornerShape(24.dp),
+            titleContentColor = colors.textPrimary,
+            textContentColor = colors.textSecondary,
+            title = { Text("卸载这个模块？", style = MaterialTheme.typography.titleMedium) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "${selected.name}（${selected.id}）",
+                        style = PhaseRootMonoStyle,
+                        color = colors.textPrimary,
+                    )
+                    Text(
+                        text = "会删除模块本体和它的私有数据，如果有卸载脚本也会一并执行；你存好的原 ZIP 包不受影响。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textSecondary,
+                    )
+                    state.removalError?.let {
+                        Text(it, style = MaterialTheme.typography.bodySmall, color = colors.statusDanger)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = viewModel::confirmRemoval,
+                    enabled = !state.removalInProgress && state.removalAvailable,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = colors.statusDanger,
+                        contentColor = Color.White,
+                    ),
+                ) {
+                    Crossfade(
+                        targetState = state.removalInProgress,
+                        animationSpec = tween(
+                            if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else MotionSpecs.BUTTON_CROSSFADE_MS,
+                        ),
+                        label = "module_remove_crossfade",
+                    ) { removing ->
+                        if (removing) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = Color.White,
+                            )
+                        } else {
+                            Text("确认卸载")
+                        }
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = viewModel::dismissRemoval, enabled = !state.removalInProgress) {
+                    Text("取消", color = colors.textSecondary)
+                }
+            },
+        )
+    }
+
+    state.zipPreview?.let { selected ->
+        val preview = selected.metadata
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = viewModel::dismissZipPreview,
+            sheetState = sheetState,
+            containerColor = colors.surface1,
+            contentColor = colors.textPrimary,
+            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .then(if (reducedMotion) Modifier else Modifier.animateContentSize(MotionSpecs.SheetContentSpring))
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp)
+                    .navigationBarsPadding()
+                    .padding(bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = preview.name,
+                            style = MaterialTheme.typography.titleMedium,
+                            color = colors.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = "${preview.id} · v${preview.version}" + (preview.versionCode?.let { " ($it)" } ?: ""),
+                            style = PhaseRootMonoStyle,
+                            color = colors.textSecondary,
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    val compatColor = if (preview.installable) colors.statusActive else colors.statusDanger
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = compatColor.copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, compatColor.copy(alpha = 0.35f)),
+                    ) {
+                        Text(
+                            text = if (preview.installable) "可安装" else "不兼容",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = compatColor,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        )
+                    }
+                }
+
+                Text(
+                    text = "请确认模块来源可信。安装后可手动运行，包内的启动脚本也可能在开机时执行。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.textSecondary,
+                )
+
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = colors.surface2,
+                    border = BorderStroke(1.dp, colors.outlineSubtle),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        ModuleMetaRow("类型", preview.moduleType.toString())
+                        if (preview.requires.isNotEmpty()) {
+                            ModuleMetaRow("能力要求", preview.requires.joinToString(", "))
+                        }
+                        ModuleMetaRow("兼容结论", preview.compatNote)
+                        preview.author?.takeIf { it.isNotEmpty() }?.let {
+                            ModuleMetaRow("作者", it)
+                        }
+                        preview.description?.takeIf { it.isNotEmpty() }?.let {
+                            HorizontalDivider(color = colors.outlineSubtle, thickness = 1.dp)
+                            Text(text = it, style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
+                        }
+                    }
+                }
+
+                state.packageError?.let { err ->
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(colors.statusDanger.copy(alpha = 0.14f))
+                            .padding(12.dp),
+                    ) {
+                        Text(text = err, style = MaterialTheme.typography.bodySmall, color = colors.statusDanger)
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = viewModel::dismissZipPreview,
+                        enabled = !state.isInspectingZip,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .pressScale(enabled = !state.isInspectingZip),
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, colors.outlineSubtle),
+                    ) {
+                        Text("取消")
+                    }
+                    Button(
+                        onClick = viewModel::installPreviewedZip,
+                        enabled = !state.isInspectingZip && preview.installable,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .pressScale(enabled = !state.isInspectingZip && preview.installable),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = colors.primary,
+                            contentColor = colors.onPrimary,
+                            disabledContainerColor = colors.surface2,
+                            disabledContentColor = colors.statusMuted,
+                        ),
+                    ) {
+                        Text(if (preview.installable) "安装模块" else "不可安装")
+                    }
+                }
+            }
+        }
+    }
+
+    if (state.isPackageLibraryOpen) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = viewModel::closePackageLibrary,
+            sheetState = sheetState,
+            containerColor = colors.surface1,
+            contentColor = colors.textPrimary,
+            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp)
+                    .navigationBarsPadding()
+                    .padding(bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column {
+                        Text(
+                            text = "已保存的模块包",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = colors.textPrimary,
+                        )
+                        Text(
+                            text = "本地离线副本，可随时重新安装",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.textSecondary,
+                        )
+                    }
+                    Text(
+                        text = "${state.savedPackages.size} 个",
+                        style = PhaseRootMonoStyle,
+                        color = colors.textSecondary,
+                    )
+                }
+
+                state.packageError?.let { err ->
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(colors.statusDanger.copy(alpha = 0.14f))
+                            .padding(12.dp),
+                    ) {
+                        Text(text = err, style = MaterialTheme.typography.bodySmall, color = colors.statusDanger)
+                    }
+                }
+
+                if (state.savedPackages.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(colors.surface2)
+                            .padding(24.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "尚未保存任何模块包",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.textSecondary,
+                        )
+                    }
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        for (item in state.savedPackages) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .background(colors.surface2)
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = item.metadata?.name ?: "模块包损坏",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = colors.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Spacer(modifier = Modifier.height(2.dp))
+                                    Text(
+                                        text = item.metadata?.let { "${it.id} · ${it.version}" } ?: item.sha256.take(12),
+                                        style = PhaseRootMonoStyle,
+                                        color = colors.textSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Button(
+                                    onClick = { viewModel.installSavedPackage(item.sha256) },
+                                    enabled = item.metadata != null && !state.isInspectingZip,
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                                    modifier = Modifier
+                                        .height(40.dp)
+                                        .pressScale(enabled = item.metadata != null && !state.isInspectingZip),
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = colors.primary,
+                                        contentColor = colors.onPrimary,
+                                    ),
+                                ) {
+                                    Text("安装", style = MaterialTheme.typography.labelMedium)
+                                }
+                                Spacer(modifier = Modifier.width(4.dp))
+                                IconButton(
+                                    onClick = { viewModel.removeSavedPackage(item.sha256) },
+                                    enabled = !state.isInspectingZip,
+                                    modifier = Modifier.size(44.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.DeleteOutline,
+                                        contentDescription = "移除副本",
+                                        tint = colors.statusDanger,
+                                        modifier = Modifier.size(19.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ModuleCard(
+    item: ModuleItemUi,
+    allowRemoval: Boolean,
+    onToggle: (Boolean) -> Unit,
+    onRun: () -> Unit,
+    onStop: () -> Unit,
+    onLogs: () -> Unit,
+    onWebUi: () -> Unit = {},
+    onRemove: () -> Unit,
+) {
+    val colors = PhaseRootThemeTokens.colors
+    val reducedMotion = LocalReducedMotion.current
+    val mod = item.module
+
+    val borderColorState = animateColorAsState(
+        targetValue = when {
+            mod.running -> colors.statusActive.copy(alpha = 0.42f)
+            mod.enabled -> colors.outlineSubtle
+            else -> colors.outlineSubtle.copy(alpha = 0.7f)
+        },
+        animationSpec = tween(if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else MotionSpecs.STATUS_COLOR_MS),
+        label = "module_border_color",
+    )
+
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalShake(item.shakeCount)
+            .drawWithContent {
+                drawContent()
+                val strokePx = 1.dp.toPx()
+                val r = 22.dp.toPx()
+                drawRoundRect(
+                    color = borderColorState.value,
+                    cornerRadius = CornerRadius(r, r),
+                    style = Stroke(width = strokePx),
+                )
+            },
+        shape = RoundedCornerShape(22.dp),
+        color = colors.surface1,
+        tonalElevation = 0.dp,
+        shadowElevation = 0.dp,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(18.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.Top,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = mod.name,
+                            style = MaterialTheme.typography.titleMedium,
+                            color = colors.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        Text(
+                            text = "v${mod.version}",
+                            style = PhaseRootMonoStyle,
+                            color = colors.statusMuted,
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = "${mod.author} · ${mod.id}",
+                        style = PhaseRootMonoStyle,
+                        color = colors.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Spacer(modifier = Modifier.width(10.dp))
+                PhaseRootSwitch(
+                    checked = mod.enabled,
+                    enabled = mod.unsupportedRequirement == null && !item.isRemoving && !item.isRunning,
+                    onCheckedChange = onToggle,
+                    contentDescriptionText = "启用或禁用模块 ${mod.name}",
+                )
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            Text(
+                text = mod.description,
+                style = MaterialTheme.typography.bodyMedium,
+                color = colors.textSecondary,
+            )
+
+            mod.unsupportedRequirement?.let { requirement ->
+                Spacer(modifier = Modifier.height(6.dp))
+                Text("运行时不支持 $requirement", style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
+            }
+
+            AnimatedVisibility(
+                visible = item.runEvidence != null,
+                enter = fadeIn(MotionSpecs.standardTween(160)) + expandVertically(),
+                exit = fadeOut(MotionSpecs.standardTween(120)) + shrinkVertically(),
+            ) {
+                item.runEvidence?.let { evidence ->
+                    Column {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(evidence.label, style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+            HorizontalDivider(color = colors.outlineSubtle, thickness = 1.dp)
+            Spacer(modifier = Modifier.height(12.dp))
+
+            // Footer metadata + compact right-aligned tactile Run pill
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                FlowRow(
+                    modifier = Modifier.weight(1f),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = colors.surface2,
+                    ) {
+                        Text(
+                            text = mod.capsHex,
+                            style = PhaseRootMonoStyle,
+                            color = colors.textPrimary,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        )
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = colors.surface2,
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Code,
+                                contentDescription = null,
+                                tint = colors.textSecondary,
+                                modifier = Modifier.size(13.dp),
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = mod.entry,
+                                style = PhaseRootMonoStyle,
+                                color = colors.textSecondary,
+                            )
+                        }
+                    }
+                    if (mod.isDaemon) {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (mod.running) colors.statusActive.copy(alpha = 0.14f) else colors.surface2,
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                if (mod.running) {
+                                    LivePulseDot(
+                                        color = colors.statusActive,
+                                        reducedMotion = reducedMotion,
+                                    )
+                                }
+                                Text(
+                                    text = if (mod.running) "PID ${mod.pid ?: "?"}" else if (mod.autostart) "守护 · 自启" else "守护",
+                                    style = PhaseRootMonoStyle,
+                                    color = if (mod.running) colors.statusActive else colors.textSecondary,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.width(6.dp))
+
+                if (allowRemoval || item.isRemoving) {
+                    IconButton(
+                        onClick = onRemove,
+                        enabled = allowRemoval && item.canRemove(),
+                        modifier = Modifier
+                            .size(44.dp)
+                            .pressScale(enabled = allowRemoval && item.canRemove()),
+                    ) {
+                        if (item.isRemoving) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = colors.statusDanger,
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.DeleteOutline,
+                                contentDescription = "卸载模块 ${mod.name}",
+                                tint = if (allowRemoval && item.canRemove()) colors.statusDanger else colors.statusMuted,
+                                modifier = Modifier.size(19.dp),
+                            )
+                        }
+                    }
+                }
+
+                if (mod.hasWebroot) {
+                    TextButton(
+                        onClick = onWebUi,
+                        modifier = Modifier.pressScale(),
+                    ) {
+                        Text("WebUI", style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+                IconButton(
+                    onClick = onLogs,
+                    modifier = Modifier
+                        .size(44.dp)
+                        .pressScale(),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Description,
+                        contentDescription = "查看模块日志",
+                        tint = colors.textSecondary,
+                        modifier = Modifier.size(19.dp),
+                    )
+                }
+
+                Spacer(modifier = Modifier.width(4.dp))
+
+                val isStopAction = mod.isDaemon && mod.running
+                val canPress = !item.isRemoving && !item.isRunning && (isStopAction || mod.enabled)
+                val btnContainerColor by animateColorAsState(
+                    targetValue = if (isStopAction) colors.statusDanger else colors.primary,
+                    animationSpec = tween(if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else 180),
+                    label = "mod_btn_bg",
+                )
+                val btnContentColor by animateColorAsState(
+                    targetValue = if (isStopAction) Color.White else colors.onPrimary,
+                    animationSpec = tween(if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else 180),
+                    label = "mod_btn_fg",
+                )
+                Button(
+                    onClick = { if (isStopAction) onStop() else onRun() },
+                    enabled = canPress,
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 0.dp),
+                    modifier = Modifier
+                        .height(44.dp)
+                        .pressScale(enabled = canPress),
+                    shape = RoundedCornerShape(22.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = btnContainerColor,
+                        contentColor = btnContentColor,
+                        disabledContainerColor = colors.surface2,
+                        disabledContentColor = colors.statusMuted,
+                    ),
+                ) {
+                    Crossfade(
+                        targetState = item.isRunning,
+                        animationSpec = tween(
+                            if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else MotionSpecs.BUTTON_CROSSFADE_MS,
+                        ),
+                        label = "mod_run_crossfade",
+                    ) { running ->
+                        if (running) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(15.dp),
+                                strokeWidth = 2.dp,
+                                color = if (isStopAction) Color.White else colors.onPrimary,
+                            )
+                        } else {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    imageVector = if (isStopAction) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = when {
+                                        isStopAction -> "停止"
+                                        mod.isDaemon && mod.enabled -> "启动"
+                                        mod.enabled -> "运行"
+                                        else -> "已禁用"
+                                    },
+                                    style = MaterialTheme.typography.labelMedium,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ModuleMetaRow(
+    label: String,
+    value: String,
+) {
+    val colors = PhaseRootThemeTokens.colors
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.Top,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = colors.textSecondary,
+        )
+        Spacer(modifier = Modifier.width(12.dp))
+        Text(
+            text = value,
+            style = PhaseRootMonoStyle,
+            color = colors.textPrimary,
+        )
+    }
+}
+
+@Composable
+private fun LivePulseDot(
+    color: Color,
+    reducedMotion: Boolean,
+) {
+    val tabVisible = LocalTabVisible.current
+    val alphaState = if (!reducedMotion && tabVisible) {
+        val infinite = rememberInfiniteTransition(label = "daemon_pulse_dot")
+        infinite.animateFloat(
+            initialValue = 0.35f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1000, easing = MotionSpecs.EaseInOut),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "daemon_dot_alpha",
+        )
+    } else {
+        null
+    }
+    Box(
+        modifier = Modifier
+            .size(6.dp)
+            .graphicsLayer {
+                alpha = alphaState?.value ?: 1f
+            }
+            .clip(CircleShape)
+            .background(color),
+    )
+}
+
+private enum class ModuleFilter(val label: String) {
+    ALL("全部"),
+    ENABLED("已启用"),
+    RUNNING("运行中"),
+}
+
+@Composable
+private fun ModulesMessageCard(
+    title: String,
+    description: String,
+    ctaLabel: String,
+    onCtaClick: () -> Unit,
+) {
+    val colors = PhaseRootThemeTokens.colors
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp),
+        shape = RoundedCornerShape(22.dp),
+        color = colors.surface1,
+        border = BorderStroke(1.dp, colors.outlineSubtle),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Extension,
+                contentDescription = null,
+                tint = colors.statusMuted,
+                modifier = Modifier.size(32.dp),
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium,
+                color = colors.textPrimary,
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = description,
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.textSecondary,
+            )
+            Spacer(modifier = Modifier.height(16.dp))
+            Button(
+                onClick = onCtaClick,
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = colors.primary,
+                    contentColor = colors.onPrimary,
+                ),
+                modifier = Modifier
+                    .height(44.dp)
+                    .pressScale(),
+            ) {
+                Text(text = ctaLabel)
+            }
+        }
+    }
+}

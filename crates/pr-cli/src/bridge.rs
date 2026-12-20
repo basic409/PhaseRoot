@@ -1,0 +1,581 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Authenticated loopback JSON-line TCP bridge for PhaseRoot Manager UI.
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::Read;
+use std::io::Write;
+use std::net::{TcpListener, TcpStream};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use crate::sha256::{ct_eq, hmac_sha256};
+
+use crate::client::{current_uid, PhaseRootSession, Secrets};
+use crate::modules::{
+    list_foreign_modules, list_modules, module_runtime, read_module_logs, run_module,
+    set_module_enabled, stop_module, DEFAULT_MODULES_DIR, FOREIGN_MODULES_DIR,
+};
+use crate::policy::{load_rules, DEFAULT_POLICY_PATH};
+use crate::verify::{hex_decode, sha256_file};
+
+pub const BRIDGE_API_VERSION: u32 = 1;
+
+pub fn sign_request(token: &[u8], id: &str, ts: u64, cmd: &str, params_raw: &str) -> [u8; 32] {
+    let msg = format!("{id}:{ts}:{cmd}:{params_raw}");
+    hmac_sha256(token, &[msg.as_bytes()])
+}
+
+pub fn verify_request_sig(
+    token: &[u8],
+    id: &str,
+    ts: u64,
+    cmd: &str,
+    params_raw: &str,
+    sig_hex: &str,
+) -> bool {
+    let Ok(sig_bytes) = hex_decode(sig_hex) else {
+        return false;
+    };
+    if sig_bytes.len() != 32 {
+        return false;
+    }
+    let expected = sign_request(token, id, ts, cmd, params_raw);
+    let mut got = [0u8; 32];
+    got.copy_from_slice(&sig_bytes);
+    ct_eq(&expected, &got)
+}
+
+fn extract_raw_params(line: &str) -> String {
+    let Some(pos) = line.find("\"params\"") else {
+        return "{}".to_string();
+    };
+    let rest = line[pos + 8..].trim_start();
+    let Some(rest) = rest.strip_prefix(':') else {
+        return "{}".to_string();
+    };
+    let rest = rest.trim_start();
+    if !rest.starts_with('{') {
+        return "{}".to_string();
+    }
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
+    for (i, b) in rest.as_bytes().iter().enumerate() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if *b == b'\\' {
+                esc = true;
+            } else if *b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match *b {
+            b'"' => in_str = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return rest[..=i].to_string();
+                }
+            }
+            _ => {}
+        }
+    }
+    "{}".to_string()
+}
+
+fn json_err(id: &str, code: &str, msg: &str) -> String {
+    format!(
+        "{{\"id\":\"{}\",\"ok\":false,\"code\":\"{}\",\"error\":\"{}\"}}",
+        crate::policy::json_escape(id),
+        crate::policy::json_escape(code),
+        crate::policy::json_escape(msg)
+    )
+}
+
+#[derive(Default)]
+struct ReplayGuard {
+    seen: HashMap<String, u64>,
+    high_water: u64,
+    // Requests accepted by a previous process may carry timestamps 30 s in the future.
+    previous_window_end: Option<u64>,
+}
+
+impl ReplayGuard {
+    fn accept(&mut self, id: &str, ts: u64, now: u64) -> bool {
+        if self.previous_window_end.is_some_and(|end| ts <= end)
+            || now < self.high_water
+            || ts.abs_diff(now) > 30
+            || id.is_empty()
+            || id.len() > 128
+            || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return false;
+        }
+        self.high_water = now;
+        self.seen.retain(|_, until| *until >= now);
+        if self.seen.len() >= 4096 || self.seen.contains_key(id) {
+            return false;
+        }
+        self.seen.insert(id.into(), ts.saturating_add(30));
+        true
+    }
+}
+
+fn handle_line(secrets: &Secrets, token: &[u8], line: &str, guard: &mut ReplayGuard) -> String {
+    let id = crate::policy::extract_str(line, "id").unwrap_or_default();
+    let ts = crate::policy::extract_u64(line, "ts").unwrap_or(0);
+    let cmd = match crate::policy::extract_str(line, "cmd") {
+        Some(c) => c,
+        None => return json_err(&id, "EINVAL", "missing cmd"),
+    };
+    let sig = match crate::policy::extract_str(line, "sig") {
+        Some(s) => s,
+        None => return json_err(&id, "EACCES", "missing sig"),
+    };
+    let params_raw = extract_raw_params(line);
+    if !verify_request_sig(token, &id, ts, &cmd, &params_raw, &sig) {
+        return json_err(&id, "EACCES", "invalid signature");
+    }
+
+    if !guard.accept(&id, ts, crate::policy::now_unix()) {
+        return json_err(&id, "EACCES", "expired or duplicate request");
+    }
+
+    let policy_path = Path::new(DEFAULT_POLICY_PATH);
+    let mod_dir = Path::new(DEFAULT_MODULES_DIR);
+
+    match cmd.as_str() {
+        "status" => {
+            let Ok(sess) = PhaseRootSession::open(secrets) else {
+                return json_err(&id, "EPERM", "kernel handshake failed");
+            };
+            if sess.elevate().is_err() {
+                return json_err(&id, "EPERM", "elevate failed");
+            }
+            let boot_b = sha256_file("/dev/block/by-name/boot_b").unwrap_or_default();
+            let init_boot_b = sha256_file("/dev/block/by-name/init_boot_b").unwrap_or_default();
+            let enforce = fs::read_to_string("/sys/fs/selinux/enforce")
+                .map(|s| {
+                    if s.trim() == "1" {
+                        "Enforcing"
+                    } else {
+                        "Permissive"
+                    }
+                })
+                .unwrap_or("Unknown");
+            let ksu_active = fs::read_to_string("/proc/modules")
+                .map(|m| m.contains("kernelsu"))
+                .unwrap_or(false);
+            let policy_count = load_rules(policy_path).map(|v| v.len()).unwrap_or(0);
+            let module_count = list_modules(mod_dir).map(|v| v.len()).unwrap_or(0);
+            let _ = sess.revert();
+            format!(
+                "{{\"id\":\"{}\",\"ok\":true,\"api_version\":{},\"kernel_active\":true,\"selinux_mode\":\"{}\",\"kernelsu_active\":{},\"entry_id\":{},\"boot_b_sha256\":\"{}\",\"init_boot_b_sha256\":\"{}\",\"policy_count\":{},\"module_count\":{}}}",
+                crate::policy::json_escape(&id),
+                BRIDGE_API_VERSION,
+                enforce,
+                ksu_active,
+                secrets.entry_id,
+                boot_b,
+                init_boot_b,
+                policy_count,
+                module_count
+            )
+        }
+        "self_test" => {
+            let uid_before = current_uid();
+            let ctx_before = fs::read_to_string("/proc/self/attr/current")
+                .unwrap_or_default()
+                .trim_end_matches('\0')
+                .trim()
+                .to_string();
+            let Ok(sess) = PhaseRootSession::open(secrets) else {
+                return json_err(&id, "EPERM", "handshake failed");
+            };
+            if sess.elevate().is_err() {
+                return json_err(&id, "EPERM", "elevate failed");
+            }
+            let uid_elevated = current_uid();
+            let ctx_elevated = fs::read_to_string("/proc/self/attr/current")
+                .unwrap_or_default()
+                .trim_end_matches('\0')
+                .trim()
+                .to_string();
+            let cap_eff = fs::read_to_string("/proc/self/status")
+                .unwrap_or_default()
+                .lines()
+                .find_map(|l| l.strip_prefix("CapEff:").map(|v| v.trim().to_string()))
+                .unwrap_or_default();
+            let _ = sess.revert();
+            let uid_reverted = current_uid();
+            let ctx_reverted = fs::read_to_string("/proc/self/attr/current")
+                .unwrap_or_default()
+                .trim_end_matches('\0')
+                .trim()
+                .to_string();
+            format!(
+                "{{\"id\":\"{}\",\"ok\":true,\"uid_before\":{},\"ctx_before\":\"{}\",\"uid_elevated\":{},\"ctx_elevated\":\"{}\",\"cap_eff\":\"{}\",\"uid_reverted\":{},\"ctx_reverted\":\"{}\"}}",
+                crate::policy::json_escape(&id),
+                uid_before,
+                crate::policy::json_escape(&ctx_before),
+                uid_elevated,
+                crate::policy::json_escape(&ctx_elevated),
+                crate::policy::json_escape(&cap_eff),
+                uid_reverted,
+                crate::policy::json_escape(&ctx_reverted)
+            )
+        }
+        "policy_list" => {
+            let Ok(sess) = PhaseRootSession::open(secrets) else {
+                return json_err(&id, "EPERM", "handshake failed");
+            };
+            if sess.elevate().is_err() {
+                return json_err(&id, "EPERM", "elevate failed");
+            }
+            let rules = load_rules(policy_path);
+            let _ = sess.revert();
+            match rules {
+                Ok(list) => {
+                    let items: Vec<String> = list.iter().map(|r| r.to_json()).collect();
+                    format!(
+                        "{{\"id\":\"{}\",\"ok\":true,\"rules\":[{}]}}",
+                        crate::policy::json_escape(&id),
+                        items.join(",")
+                    )
+                }
+                Err(e) => json_err(&id, "EIO", &e),
+            }
+        }
+        // Bridge write path is disabled: it does not enforce the same policy/ledger
+        // transactions and verification invariants as the direct kernel channel.
+        "policy_set" | "policy_remove" => json_err(
+            &id,
+            "ENOTSUP",
+            "bridge write path is disabled; use the direct kernel channel",
+        ),
+        "exec" => json_err(
+            &id,
+            "EPERM",
+            "TCP bridge cannot verify application identity",
+        ),
+        "mod_list" => {
+            let Ok(sess) = PhaseRootSession::open(secrets) else {
+                return json_err(&id, "EPERM", "handshake failed");
+            };
+            if sess.elevate().is_err() {
+                return json_err(&id, "EPERM", "elevate failed");
+            }
+            let mods = list_modules(mod_dir);
+            let _ = sess.revert();
+            match mods {
+                Ok(list) => {
+                    let items: Vec<String> = list
+                        .iter()
+                        .map(|m| m.to_json_with_runtime(&module_runtime(mod_dir, &m.id)))
+                        .collect();
+                    format!(
+                        "{{\"id\":\"{}\",\"ok\":true,\"modules\":[{}]}}",
+                        crate::policy::json_escape(&id),
+                        items.join(",")
+                    )
+                }
+                Err(e) => json_err(&id, "EIO", &e),
+            }
+        }
+        "mod_foreign_list" => {
+            let Ok(sess) = PhaseRootSession::open(secrets) else {
+                return json_err(&id, "EPERM", "handshake failed");
+            };
+            if sess.elevate().is_err() {
+                return json_err(&id, "EPERM", "elevate failed");
+            }
+            let report = list_foreign_modules(&[Path::new(FOREIGN_MODULES_DIR), mod_dir]);
+            let _ = sess.revert();
+            match report {
+                Ok(items) => format!(
+                    "{{\"id\":\"{}\",\"ok\":true,\"modules\":[{}]}}",
+                    crate::policy::json_escape(&id),
+                    items
+                        .iter()
+                        .map(|item| item.to_json())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ),
+                Err(error) => json_err(&id, "EIO", &error),
+            }
+        }
+        "mod_toggle" => {
+            let Some(mod_id) = crate::policy::extract_str(&params_raw, "id") else {
+                return json_err(&id, "EINVAL", "missing params.id");
+            };
+            let enabled = crate::policy::extract_bool(&params_raw, "enabled").unwrap_or(true);
+            let Ok(sess) = PhaseRootSession::open(secrets) else {
+                return json_err(&id, "EPERM", "handshake failed");
+            };
+            if sess.elevate().is_err() {
+                return json_err(&id, "EPERM", "elevate failed");
+            }
+            let res = set_module_enabled(mod_dir, &mod_id, enabled);
+            let _ = sess.revert();
+            match res {
+                Ok(()) => format!(
+                    "{{\"id\":\"{}\",\"ok\":true,\"module_id\":\"{}\",\"enabled\":{}}}",
+                    crate::policy::json_escape(&id),
+                    crate::policy::json_escape(&mod_id),
+                    enabled
+                ),
+                Err(e) => json_err(&id, "ENOENT", &e),
+            }
+        }
+        "mod_run" | "mod_start" => {
+            let Some(mod_id) = crate::policy::extract_str(&params_raw, "id") else {
+                return json_err(&id, "EINVAL", "missing params.id");
+            };
+            let Ok(sess) = PhaseRootSession::open(secrets) else {
+                return json_err(&id, "EPERM", "handshake failed");
+            };
+            if sess.elevate().is_err() {
+                return json_err(&id, "EPERM", "elevate failed");
+            }
+            let res = run_module(secrets, mod_dir, &mod_id);
+            let _ = sess.revert();
+            match res {
+                Ok((exit_code, stdout, stderr)) => format!(
+                    "{{\"id\":\"{}\",\"ok\":true,\"module_id\":\"{}\",\"exit_code\":{},\"stdout\":\"{}\",\"stderr\":\"{}\"}}",
+                    crate::policy::json_escape(&id),
+                    crate::policy::json_escape(&mod_id),
+                    exit_code,
+                    crate::policy::json_escape(&stdout),
+                    crate::policy::json_escape(&stderr)
+                ),
+                Err(e) => json_err(&id, "EIO", &e),
+            }
+        }
+        "mod_stop" => {
+            let Some(mod_id) = crate::policy::extract_str(&params_raw, "id") else {
+                return json_err(&id, "EINVAL", "missing params.id");
+            };
+            let Ok(sess) = PhaseRootSession::open(secrets) else {
+                return json_err(&id, "EPERM", "handshake failed");
+            };
+            if sess.elevate().is_err() {
+                return json_err(&id, "EPERM", "elevate failed");
+            }
+            let res = stop_module(mod_dir, &mod_id);
+            let _ = sess.revert();
+            match res {
+                Ok(stopped) => format!(
+                    "{{\"id\":\"{}\",\"ok\":true,\"module_id\":\"{}\",\"stopped\":{}}}",
+                    crate::policy::json_escape(&id),
+                    crate::policy::json_escape(&mod_id),
+                    stopped
+                ),
+                Err(e) => json_err(&id, "EIO", &e),
+            }
+        }
+        "mod_logs" => {
+            let Some(mod_id) = crate::policy::extract_str(&params_raw, "id") else {
+                return json_err(&id, "EINVAL", "missing params.id");
+            };
+            let Ok(sess) = PhaseRootSession::open(secrets) else {
+                return json_err(&id, "EPERM", "handshake failed");
+            };
+            if sess.elevate().is_err() {
+                return json_err(&id, "EPERM", "elevate failed");
+            }
+            let (stdout, stderr) = read_module_logs(mod_dir, &mod_id, 32 * 1024);
+            let _ = sess.revert();
+            format!(
+                "{{\"id\":\"{}\",\"ok\":true,\"module_id\":\"{}\",\"stdout\":\"{}\",\"stderr\":\"{}\"}}",
+                crate::policy::json_escape(&id),
+                crate::policy::json_escape(&mod_id),
+                crate::policy::json_escape(&stdout),
+                crate::policy::json_escape(&stderr)
+            )
+        }
+        "boot_hide" => json_err(
+            &id,
+            "ENOTSUP",
+            "boot-hide is disabled to preserve the device-reported boot state",
+        ),
+        "revoke_all" => {
+            let Ok(sess) = PhaseRootSession::open(secrets) else {
+                return json_err(&id, "EPERM", "handshake failed");
+            };
+            match sess.revoke_all() {
+                Ok(()) => format!(
+                    "{{\"id\":\"{}\",\"ok\":true}}",
+                    crate::policy::json_escape(&id)
+                ),
+                Err(e) => json_err(&id, "EPERM", &format!("RevokeAll failed: {e}")),
+            }
+        }
+        _ => json_err(&id, "ENOSYS", &format!("unknown cmd: {cmd}")),
+    }
+}
+
+// Manager opens one connection per request. Bound both frame bytes and total read time.
+fn handle_client(secrets: &Secrets, token: &[u8], mut stream: TcpStream, guard: &mut ReplayGuard) {
+    const LIMIT: usize = 65536;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut bytes = Vec::new();
+    let mut buf = [0; 4096];
+    loop {
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            return;
+        };
+        if stream.set_read_timeout(Some(left)).is_err() {
+            return;
+        }
+        let Ok(n) = stream.read(&mut buf) else { return };
+        if n == 0 {
+            return;
+        }
+        let end = buf[..n].iter().position(|&b| b == b'\n');
+        let count = end.unwrap_or(n);
+        if bytes.len() + count > LIMIT {
+            return;
+        }
+        bytes.extend_from_slice(&buf[..count]);
+        if end.is_some() {
+            break;
+        }
+    }
+    let Ok(line) = std::str::from_utf8(&bytes) else {
+        return;
+    };
+    let resp = handle_line(secrets, token, line.trim(), guard);
+    if stream
+        .set_write_timeout(Some(Duration::from_secs(3)))
+        .is_ok()
+    {
+        let _ = writeln!(stream, "{resp}");
+    }
+}
+
+/// Only a loopback address may be served: the bridge is a local control channel, not a network service.
+fn loopback_socket(host: &str, port: u16) -> Result<std::net::SocketAddr, String> {
+    let ip: std::net::IpAddr = host.parse().map_err(|_| "loopback IP required")?;
+    if !ip.is_loopback() {
+        return Err("loopback IP required".into());
+    }
+    Ok(std::net::SocketAddr::new(ip, port))
+}
+
+pub fn serve_bridge(
+    secrets_path: &Path,
+    host: &str,
+    port: u16,
+    token_hex: &str,
+) -> Result<(), String> {
+    let secrets = Secrets::from_file(secrets_path)?;
+    let token = hex_decode(token_hex)?;
+    if token.len() != 32 {
+        return Err("bridge requires a 32-byte token".into());
+    }
+    let addr = loopback_socket(host, port)?;
+    let listener = TcpListener::bind(addr).map_err(|e| format!("bind {addr}: {e}"))?;
+    println!("PR_BRIDGE_LISTENING {addr}");
+    let mut guard = ReplayGuard {
+        previous_window_end: Some(crate::policy::now_unix().saturating_add(30)),
+        ..Default::default()
+    };
+    for conn in listener.incoming() {
+        match conn {
+            Ok(stream) => handle_client(&secrets, &token, stream, &mut guard),
+            Err(e) => eprintln!("accept error: {e}"),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::verify::hex_encode;
+
+    #[test]
+    fn authenticated_legacy_boot_hide_is_rejected() {
+        let token = [0x42; 32];
+        let secrets = Secrets {
+            entry_id: 0,
+            fast_fail_key: 0,
+            verify_key: [0; 32],
+        };
+        let id = "legacy-boot-hide";
+        let ts = crate::policy::now_unix();
+        let sig = hex_encode(&sign_request(&token, id, ts, "boot_hide", "{}"));
+        let request =
+            format!(r#"{{"id":"{id}","ts":{ts},"cmd":"boot_hide","params":{{}},"sig":"{sig}"}}"#);
+
+        assert_eq!(
+            handle_line(&secrets, &token, &request, &mut ReplayGuard::default()),
+            json_err(
+                id,
+                "ENOTSUP",
+                "boot-hide is disabled to preserve the device-reported boot state",
+            )
+        );
+    }
+
+    #[test]
+    fn rejects_expired_future_duplicate_and_clock_rollback() {
+        let mut g = ReplayGuard::default();
+        assert!(!g.accept("old", 69, 100));
+        assert!(!g.accept("future", 131, 100));
+        assert!(g.accept("first", 130, 100));
+        assert!(!g.accept("first", 130, 160));
+        assert!(!g.accept("next", 100, 100));
+    }
+
+    #[test]
+    fn only_loopback_addresses_are_accepted() {
+        assert!(super::loopback_socket("127.0.0.1", 47821).is_ok());
+        assert!(super::loopback_socket("::1", 47821).is_ok());
+        assert!(super::loopback_socket("0.0.0.0", 47821).is_err());
+        assert!(super::loopback_socket("192.168.1.5", 47821).is_err());
+        assert!(super::loopback_socket("example.com", 47821).is_err());
+    }
+
+    #[test]
+    fn signature_binds_ts_cmd_and_params() {
+        let token = [0x42; 32];
+        let secrets = Secrets {
+            entry_id: 0,
+            fast_fail_key: 0,
+            verify_key: [0; 32],
+        };
+        let id = "bind-fields";
+        let ts = crate::policy::now_unix();
+        let sig = hex_encode(&sign_request(&token, id, ts, "status", "{}"));
+        // Same signature, tampered timestamp / command / params: every one must be rejected.
+        for body in [
+            format!(
+                r#"{{"id":"{id}","ts":{},"cmd":"status","params":{{}},"sig":"{sig}"}}"#,
+                ts + 1
+            ),
+            format!(r#"{{"id":"{id}","ts":{ts},"cmd":"doctor","params":{{}},"sig":"{sig}"}}"#),
+            format!(r#"{{"id":"{id}","ts":{ts},"cmd":"status","params":{{"x":1}},"sig":"{sig}"}}"#),
+        ] {
+            let resp = handle_line(&secrets, &token, &body, &mut ReplayGuard::default());
+            assert!(
+                resp.contains("invalid signature"),
+                "tampered request must be rejected, got {resp}"
+            );
+        }
+    }
+
+    #[test]
+    fn new_process_rejects_pre_restart_window() {
+        let mut g = ReplayGuard {
+            previous_window_end: Some(130),
+            ..Default::default()
+        };
+        assert!(!g.accept("signed-before-restart", 130, 130));
+        assert!(g.accept("fresh", 131, 131));
+    }
+}

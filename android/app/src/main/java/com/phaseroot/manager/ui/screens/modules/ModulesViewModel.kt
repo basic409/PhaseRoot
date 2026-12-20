@@ -1,0 +1,435 @@
+// SPDX-License-Identifier: GPL-2.0-only
+package com.phaseroot.manager.ui.screens.modules
+
+import android.content.Context
+import android.net.Uri
+import androidx.compose.runtime.Immutable
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.phaseroot.manager.data.model.BridgeResult
+import com.phaseroot.manager.data.model.L0Module
+import com.phaseroot.manager.data.model.ModulePackageLibrary
+import com.phaseroot.manager.data.model.ModulePackagePreview
+import com.phaseroot.manager.data.model.ModuleRunEvidence
+import com.phaseroot.manager.data.model.SavedModulePackage
+import com.phaseroot.manager.data.model.moduleRunEvidence
+import com.phaseroot.manager.data.model.reconcileModuleEvidence
+import com.phaseroot.manager.data.repo.PhaseRootRepository
+import com.phaseroot.manager.ui.components.TerminalOutputData
+import java.io.File
+import java.io.IOException
+import java.io.InputStream
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+@Immutable
+data class ModuleItemUi(
+    val module: L0Module,
+    val isRunning: Boolean = false,
+    val isRemoving: Boolean = false,
+    val shakeCount: Int = 0,
+    val runEvidence: ModuleRunEvidence? = null,
+)
+
+@Immutable
+data class ModulesUiState(
+    val isLoading: Boolean = true,
+    val isRefreshing: Boolean = false,
+    val items: List<ModuleItemUi> = emptyList(),
+    val errorMessage: String? = null,
+    val snackbarMessage: String? = null,
+    val terminalOutput: TerminalOutputData? = null,
+    val isInspectingZip: Boolean = false,
+    val packageError: String? = null,
+    val zipPreview: ModulePackagePreview? = null,
+    val savedPackages: List<SavedModulePackage> = emptyList(),
+    val isPackageLibraryOpen: Boolean = false,
+    val pendingRemoval: L0Module? = null,
+    val removalAvailable: Boolean = false,
+    val removalError: String? = null,
+    val removalInProgress: Boolean = false,
+)
+
+internal fun ModuleItemUi.canRemove(): Boolean = !isRunning && !isRemoving && !module.running
+
+internal fun ModulesUiState.removalTarget(): ModuleItemUi? {
+    val selected = pendingRemoval ?: return null
+    return items.firstOrNull {
+        it.module.id == selected.id && it.module.version == selected.version && it.canRemove()
+    }
+}
+
+class ModulesViewModel(
+    private val repository: PhaseRootRepository,
+    context: Context,
+) : ViewModel() {
+
+    private val app = context.applicationContext
+    private val packageLibrary = ModulePackageLibrary(File(app.noBackupFilesDir, "module-packages"), app.cacheDir)
+    private var pendingZip: Uri? = null
+    private var refreshGeneration = 0L
+    private val _uiState = MutableStateFlow(ModulesUiState())
+    val uiState: StateFlow<ModulesUiState> = _uiState.asStateFlow()
+
+    init {
+        viewModelScope.launch {
+            repository.bridgeConfig.collectLatest {
+                refresh()
+            }
+        }
+    }
+
+    fun previewZip(uri: Uri) = packageAction("无法读取 ZIP，请检查文件是否完整") {
+        val preview = withContext(Dispatchers.IO) { openZip(uri).use(packageLibrary::preview) }
+        pendingZip = uri
+        _uiState.update { it.copy(zipPreview = preview) }
+    }
+
+    fun savePreviewedZip() {
+        val uri = pendingZip ?: return
+        val preview = _uiState.value.zipPreview ?: return
+        packageAction("无法保存模块包") {
+            withContext(Dispatchers.IO) {
+                openZip(uri).use { input -> packageLibrary.save(input, preview.sha256) }
+            }
+            pendingZip = null
+            _uiState.update { it.copy(zipPreview = null, snackbarMessage = "模块包已保存") }
+        }
+    }
+
+    fun installPreviewedZip() {
+        val uri = pendingZip ?: return
+        val preview = _uiState.value.zipPreview ?: return
+        packageAction("无法读取或解压模块包") {
+            val result = withContext(Dispatchers.IO) {
+                openZip(uri).use { packageLibrary.save(it, preview.sha256) }
+                installPackage(preview.sha256)
+            }
+            if (result is BridgeResult.Success) {
+                pendingZip = null
+                _uiState.update { it.copy(zipPreview = null) }
+            }
+            showInstallationResult(result)
+        }
+    }
+
+    fun installSavedPackage(sha256: String) = packageAction("无法读取或解压模块包") {
+        showInstallationResult(withContext(Dispatchers.IO) { installPackage(sha256) })
+    }
+
+    private suspend fun installPackage(sha256: String): BridgeResult<String> =
+        packageLibrary.withInstallDirectory(sha256) { source, _ -> repository.installModule(source) }
+
+    private fun showInstallationResult(result: BridgeResult<String>) {
+        when (result) {
+            is BridgeResult.Success -> {
+                _uiState.update {
+                    it.copy(isPackageLibraryOpen = false, snackbarMessage = "已安装 ${result.data}，可在模块列表运行")
+                }
+                refresh()
+            }
+            is BridgeResult.Error -> showPackageError(result.message)
+        }
+    }
+
+    fun dismissZipPreview() {
+        if (_uiState.value.isInspectingZip) return
+        pendingZip = null
+        _uiState.update { it.copy(zipPreview = null) }
+    }
+
+    fun openPackageLibrary() = packageAction("无法读取已保存的模块包") {
+        val packages = withContext(Dispatchers.IO) { packageLibrary.list() }
+        _uiState.update { it.copy(isPackageLibraryOpen = true, savedPackages = packages) }
+    }
+
+    fun closePackageLibrary() {
+        if (_uiState.value.isInspectingZip) return
+        _uiState.update { it.copy(isPackageLibraryOpen = false) }
+    }
+
+    fun removeSavedPackage(sha256: String) = packageAction("无法删除模块包") {
+        withContext(Dispatchers.IO) { packageLibrary.remove(sha256) }
+        _uiState.update { state ->
+            state.copy(savedPackages = state.savedPackages.filterNot { it.sha256 == sha256 })
+        }
+    }
+
+    private fun openZip(uri: Uri): InputStream = app.contentResolver.openInputStream(uri)
+        ?: throw IOException("无法打开所选文件")
+
+    private fun showPackageError(message: String) {
+        _uiState.update {
+            if (it.zipPreview != null || it.isPackageLibraryOpen) it.copy(packageError = message)
+            else it.copy(snackbarMessage = message)
+        }
+    }
+
+    private fun packageAction(ioMessage: String, action: suspend () -> Unit) {
+        if (_uiState.value.isInspectingZip) return
+        _uiState.update { it.copy(isInspectingZip = true, packageError = null) }
+        viewModelScope.launch {
+            try {
+                action()
+            } catch (error: IllegalArgumentException) {
+                showPackageError(error.message ?: "模块包无效")
+            } catch (_: IOException) {
+                showPackageError(ioMessage)
+            } catch (_: SecurityException) {
+                showPackageError("无法访问模块包")
+            } finally {
+                _uiState.update { it.copy(isInspectingZip = false) }
+            }
+        }
+    }
+
+    fun refresh() {
+        val generation = ++refreshGeneration
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isLoading = it.items.isEmpty(),
+                    isRefreshing = it.items.isNotEmpty(),
+                    errorMessage = null,
+                )
+            }
+            try {
+                val res = repository.getModuleList()
+                if (generation != refreshGeneration) return@launch
+                when (res) {
+                    is BridgeResult.Success -> {
+                        _uiState.update { state ->
+                            val existing = state.items.associateBy { it.module.id }
+                            state.copy(
+                                isLoading = false,
+                                isRefreshing = false,
+                                removalAvailable = !repository.isMockMode(),
+                                items = res.data.map { mod ->
+                                    val previous = existing[mod.id]?.takeIf { it.module.version == mod.version }
+                                    ModuleItemUi(
+                                        module = mod,
+                                        isRunning = previous?.isRunning ?: false,
+                                        isRemoving = previous?.isRemoving ?: false,
+                                        shakeCount = previous?.shakeCount ?: 0,
+                                        runEvidence = if (repository.isMockMode()) {
+                                            ModuleRunEvidence.SIMULATED
+                                        } else {
+                                            reconcileModuleEvidence(
+                                                previous?.runEvidence?.takeUnless { it == ModuleRunEvidence.SIMULATED },
+                                                mod.isDaemon, mod.running,
+                                            )
+                                        },
+                                    )
+                                },
+                                errorMessage = null,
+                            )
+                        }
+                    }
+                    is BridgeResult.Error -> {
+                        _uiState.update {
+                            it.copy(
+                                isLoading = false,
+                                isRefreshing = false,
+                                errorMessage = res.message,
+                            )
+                        }
+                    }
+                }
+            } finally {
+                if (generation == refreshGeneration) {
+                    _uiState.update { it.copy(isLoading = false, isRefreshing = false) }
+                }
+            }
+        }
+    }
+
+    fun toggleModule(item: ModuleItemUi, newEnabled: Boolean) {
+        val current = _uiState.value.items.firstOrNull { it.module.id == item.module.id } ?: return
+        if (current.isRemoving || current.isRunning) return
+        val id = item.module.id
+        updateModule(id) { it.copy(module = it.module.copy(enabled = newEnabled)) }
+        viewModelScope.launch {
+            when (val res = repository.toggleModule(id, newEnabled)) {
+                is BridgeResult.Success -> {
+                    updateModule(id) { it.copy(module = it.module.copy(enabled = res.data)) }
+                }
+                is BridgeResult.Error -> {
+                    updateModule(id) {
+                        it.copy(
+                            module = it.module.copy(enabled = item.module.enabled),
+                            shakeCount = it.shakeCount + 1,
+                        )
+                    }
+                    _uiState.update { it.copy(snackbarMessage = res.message) }
+                }
+            }
+        }
+    }
+
+    fun runModule(item: ModuleItemUi) {
+        val current = _uiState.value.items.firstOrNull { it.module.id == item.module.id } ?: return
+        if (!current.module.enabled || current.isRunning || current.isRemoving) return
+        val id = item.module.id
+        val simulated = repository.isMockMode()
+        updateModule(id) { it.copy(isRunning = true) }
+        viewModelScope.launch {
+            when (val res = repository.runModule(id)) {
+                is BridgeResult.Success -> {
+                    val evidence = moduleRunEvidence(res.data.exitCode, item.module.isDaemon, simulated)
+                    updateModule(id) { it.copy(isRunning = false, runEvidence = evidence) }
+                    if (item.module.isDaemon && res.data.exitCode == 0) {
+                        refresh()
+                    } else {
+                        _uiState.update {
+                            it.copy(
+                                terminalOutput = TerminalOutputData(
+                                    title = item.module.name,
+                                    subtitle = "${item.module.id} · ${evidence.label}",
+                                    exitCode = res.data.exitCode,
+                                    stdout = res.data.stdout,
+                                    stderr = res.data.stderr,
+                                ),
+                            )
+                        }
+                    }
+                }
+                is BridgeResult.Error -> {
+                    updateModule(id) {
+                        it.copy(
+                            isRunning = false,
+                            shakeCount = it.shakeCount + 1,
+                            runEvidence = if (simulated) ModuleRunEvidence.SIMULATED else ModuleRunEvidence.FAILED,
+                        )
+                    }
+                    _uiState.update { it.copy(snackbarMessage = res.message) }
+                }
+            }
+        }
+    }
+
+    fun stopModule(item: ModuleItemUi) {
+        val current = _uiState.value.items.firstOrNull { it.module.id == item.module.id } ?: return
+        if (current.isRunning || current.isRemoving) return
+        val id = item.module.id
+        updateModule(id) { it.copy(isRunning = true) }
+        viewModelScope.launch {
+            when (val res = repository.stopModule(id)) {
+                is BridgeResult.Success -> {
+                    updateModule(id) { it.copy(isRunning = false) }
+                    refresh()
+                }
+                is BridgeResult.Error -> {
+                    updateModule(id) {
+                        it.copy(
+                            isRunning = false,
+                            shakeCount = it.shakeCount + 1,
+                        )
+                    }
+                    _uiState.update { it.copy(snackbarMessage = res.message) }
+                }
+            }
+        }
+    }
+
+    fun requestRemoval(item: ModuleItemUi) {
+        val state = _uiState.value
+        if (!state.removalAvailable || state.pendingRemoval != null || state.removalInProgress) return
+        val current = state.items.firstOrNull { it.module.id == item.module.id } ?: return
+        if (!current.canRemove()) return
+        _uiState.update { it.copy(pendingRemoval = current.module, removalError = null) }
+    }
+
+    fun dismissRemoval() {
+        if (_uiState.value.removalInProgress) return
+        _uiState.update { it.copy(pendingRemoval = null, removalError = null) }
+    }
+
+    fun confirmRemoval() {
+        val state = _uiState.value
+        val selected = state.pendingRemoval ?: return
+        if (!state.removalAvailable || state.removalInProgress || repository.isMockMode()) return
+        if (state.removalTarget() == null) {
+            _uiState.update { it.copy(removalError = "模块状态已变化，请关闭并重新选择") }
+            return
+        }
+        val id = selected.id
+        updateModule(id) { it.copy(isRemoving = true) }
+        _uiState.update { it.copy(removalError = null, removalInProgress = true) }
+        viewModelScope.launch {
+            try {
+                when (val result = repository.removeModule(id)) {
+                    is BridgeResult.Success -> {
+                        _uiState.update {
+                            it.copy(
+                                pendingRemoval = null,
+                                items = it.items.filterNot { item -> item.module.id == id },
+                                snackbarMessage = "已卸载 ${selected.name}",
+                            )
+                        }
+                        refresh()
+                    }
+                    is BridgeResult.Error -> {
+                        _uiState.update { it.copy(removalError = result.message) }
+                    }
+                }
+            } finally {
+                updateModule(id) { it.copy(isRemoving = false) }
+                _uiState.update { it.copy(removalInProgress = false) }
+            }
+        }
+    }
+
+    fun viewLogs(item: ModuleItemUi) {
+        val id = item.module.id
+        viewModelScope.launch {
+            when (val res = repository.getModuleLogs(id)) {
+                is BridgeResult.Success -> {
+                    _uiState.update {
+                        it.copy(
+                            terminalOutput = TerminalOutputData(
+                                title = "${item.module.name} · 日志",
+                                subtitle = "${item.module.id} · ${item.module.mode}",
+                                exitCode = null,
+                                stdout = res.data.stdout.ifBlank { "(暂无标准输出)" },
+                                stderr = res.data.stderr,
+                            ),
+                        )
+                    }
+                }
+                is BridgeResult.Error -> {
+                    _uiState.update { it.copy(snackbarMessage = res.message) }
+                }
+            }
+        }
+    }
+
+    fun dismissTerminal() {
+        _uiState.update { it.copy(terminalOutput = null) }
+    }
+
+    fun repositoryHandle(): PhaseRootRepository = repository
+
+    suspend fun stageModuleWebroot(moduleId: String, destDir: File) =
+        repository.stageModuleWebroot(moduleId, destDir)
+
+    suspend fun execModuleShell(moduleId: String, command: String) =
+        repository.execModuleShell(moduleId, command)
+
+    fun clearSnackbar() {
+        _uiState.update { it.copy(snackbarMessage = null) }
+    }
+
+    private fun updateModule(id: String, transform: (ModuleItemUi) -> ModuleItemUi) {
+        _uiState.update { state ->
+            state.copy(
+                items = state.items.map { if (it.module.id == id) transform(it) else it },
+            )
+        }
+    }
+}

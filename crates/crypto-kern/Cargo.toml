@@ -1,0 +1,17 @@
+[package]
+name = "crypto-kern"
+description = "PhaseRoot 内核侧密码原语：HKDF-SHA256 / HMAC-SHA256 / 常量时间比较（no_std，零 alloc）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "GPL-2.0-only"
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+hkdf = { workspace = true }
+hmac = { workspace = true }
+sha2 = { workspace = true }
+subtle = { workspace = true }
+zeroize = { workspace = true }

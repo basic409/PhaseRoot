@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: GPL-2.0-only
+package com.phaseroot.manager.ui.screens.settings
+
+import androidx.compose.runtime.Immutable
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.phaseroot.manager.data.model.AppPreferences
+import com.phaseroot.manager.data.model.BootPropStatus
+import com.phaseroot.manager.data.model.BridgeResult
+import com.phaseroot.manager.data.model.SveStatus
+import com.phaseroot.manager.data.model.ThemeMode
+import com.phaseroot.manager.data.repo.PhaseRootRepository
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+@Immutable
+data class SettingsUiState(
+    val appPreferences: AppPreferences = AppPreferences(),
+    val sveStatus: SveStatus = SveStatus(),
+    val isSveBusy: Boolean = false,
+    val bootPropStatus: BootPropStatus = BootPropStatus(),
+    val isPropBusy: Boolean = false,
+    val snackbarMessage: String? = null,
+)
+
+class SettingsViewModel(
+    private val repository: PhaseRootRepository,
+) : ViewModel() {
+
+    private val _uiState = MutableStateFlow(
+        SettingsUiState(
+            appPreferences = repository.appPreferences.value,
+        )
+    )
+    val uiState: StateFlow<SettingsUiState> = _uiState.asStateFlow()
+
+    init {
+        viewModelScope.launch {
+            repository.appPreferences.collect { prefs ->
+                _uiState.update { it.copy(appPreferences = prefs) }
+            }
+        }
+        viewModelScope.launch {
+            repository.bridgeConfig.collectLatest {
+                coroutineScope {
+                    launch { repository.getSveStatus() }
+                    launch {
+                        when (val res = repository.getBootPropStatus()) {
+                            is BridgeResult.Success -> _uiState.update { it.copy(bootPropStatus = res.data) }
+                            is BridgeResult.Error -> Unit
+                        }
+                    }
+                }
+            }
+        }
+        viewModelScope.launch {
+            repository.sveStatus.collect { status ->
+                _uiState.update { it.copy(sveStatus = status) }
+            }
+        }
+    }
+
+    fun refreshSveStatus() {
+        viewModelScope.launch {
+            repository.getSveStatus()
+        }
+    }
+
+    fun refreshBootPropStatus() {
+        viewModelScope.launch {
+            when (val res = repository.getBootPropStatus()) {
+                is BridgeResult.Success -> _uiState.update { it.copy(bootPropStatus = res.data) }
+                is BridgeResult.Error -> Unit
+            }
+        }
+    }
+
+    fun setBootPropHardened(enable: Boolean) {
+        if (_uiState.value.isPropBusy) return
+        _uiState.update { it.copy(isPropBusy = true) }
+        viewModelScope.launch {
+            when (val res = repository.setBootPropHardened(enable)) {
+                is BridgeResult.Success -> _uiState.update {
+                    it.copy(
+                        isPropBusy = false,
+                        bootPropStatus = res.data,
+                        snackbarMessage = when {
+                            !enable -> "已关闭 Bootloader 属性隐藏持久化（重启后恢复）"
+                            res.data.hardened -> "Bootloader 属性隐藏已生效"
+                            else -> "部分引导属性还没隐蔽到位，可以查看日志排查"
+                        },
+                    )
+                }
+                is BridgeResult.Error -> _uiState.update {
+                    it.copy(isPropBusy = false, snackbarMessage = res.message)
+                }
+            }
+        }
+    }
+
+    fun setSveEnabled(enabled: Boolean) {
+        if (_uiState.value.isSveBusy) return
+        _uiState.update { it.copy(isSveBusy = true) }
+        viewModelScope.launch {
+            when (val res = repository.setSveEnabled(enabled)) {
+                is BridgeResult.Success -> {
+                    val msg = if (res.data.enabled) {
+                        "SVE 已开启"
+                    } else {
+                        "SVE 已关闭"
+                    }
+                    _uiState.update {
+                        it.copy(
+                            isSveBusy = false,
+                            sveStatus = res.data,
+                            snackbarMessage = msg,
+                        )
+                    }
+                }
+                is BridgeResult.Error -> {
+                    _uiState.update {
+                        it.copy(
+                            isSveBusy = false,
+                            snackbarMessage = res.message.ifBlank { "切换 SVE 失败" },
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun setThemeMode(mode: ThemeMode) = repository.setThemeMode(mode)
+
+    fun setReducedMotion(enabled: Boolean) = repository.setReducedMotion(enabled)
+
+    fun clearSnackbar() {
+        _uiState.update { it.copy(snackbarMessage = null) }
+    }
+}

@@ -1,0 +1,9 @@
+id=effect-demo
+name=文件效果示例
+version=1.0.0
+versionCode=1
+author=PhaseRoot
+description=将可验证的示例结果写入模块工作目录
+entry=run.sh
+mode=oneshot
+autostart=false

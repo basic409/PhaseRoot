@@ -1,0 +1,24 @@
+[package]
+name = "pr-daemon"
+description = "PhaseRoot 授权守护进程：持有私钥、应答一次性挑战、不落地"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "GPL-2.0-only"
+
+[dependencies]
+pr-keys = { path = "../pr-keys" }
+shared-abi = { workspace = true }
+sha2 = { workspace = true }
+hmac = { workspace = true }
+zeroize = { workspace = true }
+getrandom = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[[bin]]
+name = "pr-daemon"
+path = "src/main.rs"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

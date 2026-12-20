@@ -1,0 +1,17 @@
+[package]
+name = "crypto-host"
+description = "PhaseRoot 安装期密钥派生：Argon2id + HKDF-SHA256（std），主密钥只存在于进程内存"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "GPL-2.0-only"
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+shared-abi = { workspace = true }
+hkdf = { workspace = true }
+sha2 = { workspace = true }
+zeroize = { workspace = true }
+argon2 = { version = "0.5", features = ["std"] }

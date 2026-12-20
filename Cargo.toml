@@ -1,0 +1,52 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/shared-abi",
+    "crates/crypto-kern",
+    "crates/crypto-host",
+    "crates/patch-engine",
+    "crates/kernel-stub",
+    "crates/pr-cli",
+    "crates/pr-keys",
+    "crates/pr-daemon",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+repository = "https://github.com/basic049/PhaseRoot"
+keywords = ["android", "kernel", "aarch64", "gki"]
+categories = ["embedded", "cryptography"]
+
+[workspace.dependencies]
+shared-abi = { path = "crates/shared-abi" }
+
+# 常量时间比较 / 密钥清零：内核与用户态共用
+#
+# 注：`sha2` 0.10 与 `hmac` 0.12 **都没有** `zeroize` feature（前者只有
+# asm/oid/std 等，后者只有 reset/std），所以无法在依赖层让摘要中间状态自动清零。
+# 密钥清零由 `crypto-host` 的 `#[derive(ZeroizeOnDrop)]` 与 `Zeroizing<[u8; 32]>`
+# 承担；若后续升级到提供该 feature 的版本，再在这里开启。
+subtle = { version = "2.6", default-features = false }
+zeroize = { version = "1.8", default-features = false, features = ["derive"] }
+sha2 = { version = "0.10", default-features = false }
+hmac = { version = "0.12", default-features = false }
+hkdf = { version = "0.12", default-features = false }
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+overflow-checks = false
+
+[profile.dev]
+panic = "abort"
+
+# 主机侧工具处理的是不受信任的镜像输入，索引/长度算出错必须炸出来而不是静默回绕。
+[profile.release.package.patch-engine]
+overflow-checks = true
+
+[profile.release.package.crypto-host]
+overflow-checks = true

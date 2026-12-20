@@ -1,0 +1,73 @@
+# 构建产物
+/target/
+**/*.rs.bk
+**/build/
+/android/.gradle/
+/android/.kotlin/
+/android/local.properties
+
+# 设备与镜像产物（体积大、含设备信息）
+*.img
+*.bin
+*.lz4
+*.gz
+*.apk
+*.aab
+!/tests/fixtures/*.bin
+# The Manager bundles this stub blob as an APK asset and unpacks it at runtime (BootPatchEngine
+# copyAsset("patch/stub.bin")). It is a required source file, not a build product, so a bare *.bin
+# ignore would drop it from any clone and break on-device boot patching.
+!/android/app/src/main/assets/patch/stub.bin
+
+# 密钥与配置：绝不入库
+*.key
+*.pem
+secrets/
+master.key
+patch_config.bin
+test-secrets.bin
+
+# 运行与实验产物
+/out/
+/tmp/
+/phaseroot-work/
+/.session_dump.jsonl
+*.log
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+__pycache__/
+*.pyc
+
+# Android 签名材料
+*.jks
+keystore/
+
+# 本地测试软件、实验探针与内部审查记录（不入开源库）
+/img/
+/review/
+/android/sutest/
+/android/svetest/
+/android/parasite/
+/crates/pr-cli/src/bin/
+/tools/pr_smoke.c
+/module/teesim/NEEDS-AND-QUESTIONS.md
+
+# 本地临时/测试/截图 OCR 脚本
+/scripts/ocr_long_screenshot.py
+/scripts/screenshot_to_table.py
+/scripts/split_long_screenshot.py
+/scripts/check_mt_package_service.py
+/scripts/ab-baseline.sh
+/scripts/acceptance-suite.sh
+/scripts/regression-suite.sh
+/scripts/stealth-check.sh
+/scripts/duck-selfcheck.sh
+/scripts/kernel-layout.py
+/scripts/client_enrollment.py
+/scripts/test_client_enrollment.py
+/scripts/verify_*.py
+/scripts/verify_*.kt

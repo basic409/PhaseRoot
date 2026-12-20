@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: GPL-2.0-only
+package com.phaseroot.manager.ui.screens.modules
+
+import java.io.File
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ModuleWebUiSecurityTest {
+
+    @Test
+    fun trustedOriginRejectsLookalikesSchemesPortsAndUserInfo() {
+        assertTrue(isTrustedWebUiUrlString("https://mui.kernelsu.org/index.html"))
+        assertTrue(isTrustedWebUiUrlString("https://mui.kernelsu.org:443/assets/app.js"))
+
+        assertFalse(isTrustedWebUiUrlString("https://mui.kernelsu.org.attacker/index.html"))
+        assertFalse(isTrustedWebUiUrlString("https://mui.kernelsu.org@attacker.com/index.html"))
+        assertFalse(isTrustedWebUiUrlString("http://mui.kernelsu.org/index.html"))
+        assertFalse(isTrustedWebUiUrlString("https://mui.kernelsu.org:8443/index.html"))
+        assertFalse(isTrustedWebUiUrlString("javascript:alert(1)"))
+        assertFalse(isTrustedWebUiUrlString("file:///etc/passwd"))
+        assertFalse(isTrustedWebUiUrlString(""))
+        assertFalse(isTrustedWebUiUrlString(null))
+    }
+
+    @Test
+    fun directoryContainmentRejectsSiblingPrefixAndTraversal() {
+        val base = createTempDir(prefix = "pr-webui-test-")
+        try {
+            val root = File(base, "foo").apply { mkdirs() }
+            val sibling = File(base, "foobar").apply { mkdirs() }
+            val index = File(root, "index.html").apply { writeText("ok") }
+            val secret = File(sibling, "secret.txt").apply { writeText("secret") }
+
+            assertTrue(isPathContainedIn(root.canonicalFile, index.canonicalFile))
+            assertFalse(isPathContainedIn(root.canonicalFile, secret.canonicalFile))
+
+            assertNotNull(resolveSafeWebUiAsset(root, "/index.html"))
+            assertNotNull(resolveSafeWebUiAsset(root, "/"))
+            assertNull(resolveSafeWebUiAsset(root, "/../foobar/secret.txt"))
+            assertNull(resolveSafeWebUiAsset(root, "/..\\foobar\\secret.txt"))
+        } finally {
+            base.deleteRecursively()
+        }
+    }
+}
