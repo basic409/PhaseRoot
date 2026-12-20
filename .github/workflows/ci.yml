@@ -153,10 +153,10 @@ jobs:
           # 全量审查 F1：`relocation-model=pic` 让 `__patch_config` 的取址走 GOT，
           # 链接后 `.data[0x1008]` 写着绝对地址 `0x390`——命中路径第一次
           # `validate()` 就会用 `x19 = 0x390` 访存，EL1 访问用户地址段触发 PAN。
-          GOT=$("$READOBJ" -r "$LIB" | grep -c 'GOT' || true)
+          GOT=$("$READOBJ" -r "../$LIB" | grep -c 'GOT' || true)
           test "$GOT" -eq 0 || {
             echo "静态库含 GOT 重定位（载荷不是位置无关的）:"
-            "$READOBJ" -r "$LIB" | grep 'GOT'
+            "$READOBJ" -r "../$LIB" | grep 'GOT'
             exit 1
           }
           "$OBJCOPY" -O binary stub.elf stub.bin
@@ -199,12 +199,12 @@ jobs:
           # 覆盖三类漏报：单寄存器存取、成对存取（ldp/stp q0, q0）、以及 NEON 向量
           # 运算（movi v0.2d / dup / eor v0.16b 等）。LLVM 清大结构体时最容易发
           # 出 `movi v0.2d, #0` + `stp q0, q0, [...]`，只匹配 ldr/str 会漏。
-          HITS=$(grep -Ec '\b(fmov|fadd|fmul|fdiv|fcmp|movi|dup|ldr[ \t]+[qdsh][0-9]+|str[ \t]+[qdsh][0-9]+|(ldp|stp)[ \t]+[qdsh][0-9]+|\bv[0-9]+\.)' dis.txt || true)
+          HITS=$(grep -Ec '\b(fmov|fadd|fmul|fdiv|fcmp|movi|dup|ldr[[:space:]]+[qdsh][0-9]+|str[[:space:]]+[qdsh][0-9]+|(ldp|stp)[[:space:]]+[qdsh][0-9]+|\bv[0-9]+\.)' dis.txt || true)
           test "$HITS" -eq 0 || { echo "发现 FP/SIMD 指令 $HITS 条"; exit 1; }
           PAC=$(grep -Ec '\b(paciasp|autiasp)\b' dis.txt || true)
           test "$PAC" -eq 0 || { echo "发现 paciasp/autiasp 指令 $PAC 条"; exit 1; }
-          grep -qiE 'mrs[ \t]+x[0-9]+,[ \t]*daif' dis.txt || { echo "缺少 mrs daif"; exit 1; }
-          grep -qiE 'msr[ \t]+daif,' dis.txt || { echo "缺少 msr daif"; exit 1; }
+          grep -qiE 'mrs[[:space:]]+x[0-9]+,[[:space:]]*daif' dis.txt || { echo "缺少 mrs daif"; exit 1; }
+          grep -qiE 'msr[[:space:]]+daif,' dis.txt || { echo "缺少 msr daif"; exit 1; }
           # x18 是影子栈指针（SCS）。跳板显式 save/restore 保证返回内核上下文时
           # 复原，但 `stub_hit` 执行期间若来中断，中断路径的 SCS 序言会往被 LLVM
           # 改写的 x18 上压返回地址。
@@ -213,8 +213,8 @@ jobs:
           # LLVM 必然分配 x18（实测 44 处），stable rustc 没有可靠的保留手段
           # （`-C target-feature=+reserve-x18` 被降级为警告并实际忽略）。
           # 彻底解决需要 pinned nightly + `-Zfixed-x18`，或在进 `stub_hit` 前屏蔽 IRQ。
-          grep -qE 'stp[ \t]+x10, x18' dis.txt || { echo "跳板缺少 x18 保存"; exit 1; }
-          grep -qE 'ldp[ \t]+x10, x18' dis.txt || { echo "跳板缺少 x18 恢复"; exit 1; }
+          grep -qE 'stp[[:space:]]+x10, x18' dis.txt || { echo "跳板缺少 x18 保存"; exit 1; }
+          grep -qE 'ldp[[:space:]]+x10, x18' dis.txt || { echo "跳板缺少 x18 恢复"; exit 1; }
           X18=$(grep -Ec '\b[xw]18\b' dis.txt || true)
           echo "x18 出现 $X18 处（跳板 save/restore 2 处 + LLVM 分配 $((X18 - 2)) 处）"
 
