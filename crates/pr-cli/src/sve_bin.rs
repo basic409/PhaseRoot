@@ -1036,6 +1036,25 @@ fn run_direct(argv: &[String]) -> i32 {
     }
 }
 
+/// Direct tool dispatch when the kernel transparently redirects a system observation binary
+/// (`/system/bin/dumpsys`, `/system/bin/screencap`) to this unprivileged entry.
+///
+/// Ordinary unprivileged apps on stock Android 15 cannot inspect other windows via direct
+/// `/system/bin/dumpsys` (they receive `Can't find service: <svc>`) and direct `/system/bin/screencap`
+/// fails with no stdout. Returning fake `Window #...` output here would expose the hook and invert
+/// isolation verdicts, so direct redirects mirror stock failure behavior while decoy `su -c`
+/// invocations keep their self-consistent simulated environment.
+fn direct_redirect_response(base0: &str, args: &[String]) -> Option<(String, i32)> {
+    match base0 {
+        "dumpsys" => {
+            let svc = args.first().map(String::as_str).unwrap_or("");
+            Some((format!("Can't find service: {svc}"), 0))
+        }
+        "screencap" => Some((String::new(), 1)),
+        _ => None,
+    }
+}
+
 fn main() -> ExitCode {
     let all_args: Vec<String> = std::env::args().collect();
     let argv0 = all_args.first().map(String::as_str).unwrap_or("");
@@ -1061,6 +1080,12 @@ fn main() -> ExitCode {
             | "groups"
             | "getprop"
     ) {
+        if let Some((ans, rc)) = direct_redirect_response(base0, &args) {
+            if !ans.is_empty() {
+                println!("{ans}");
+            }
+            return ExitCode::from(u8::try_from(rc.clamp(0, 255)).unwrap_or(1));
+        }
         let full_cmd = if args.is_empty() {
             base0.to_string()
         } else {
@@ -1128,8 +1153,8 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::{
-        caller_identity, encode_solid_black_png, fake_dumpsys_window, fake_id, is_wrapper_comm,
-        note_line, probe_answer, status_code,
+        caller_identity, direct_redirect_response, encode_solid_black_png, fake_dumpsys_window,
+        fake_id, is_wrapper_comm, note_line, probe_answer, status_code,
     };
 
     #[test]
@@ -1181,6 +1206,24 @@ mod tests {
         assert!(!id.contains('\0'), "fake_id must not contain NUL: {id:?}");
         assert!(id.contains("uid=0(root)"), "{id}");
         assert!(id.contains("context="), "{id}");
+    }
+
+    #[test]
+    fn direct_redirect_hides_windows_and_screencap() {
+        let dump =
+            direct_redirect_response("dumpsys", &["window".to_string(), "windows".to_string()])
+                .expect("direct dumpsys must be handled");
+        assert_eq!(dump.0, "Can't find service: window");
+        assert_eq!(dump.1, 0);
+        assert!(!dump.0.contains("Window #"));
+
+        let sc = direct_redirect_response("screencap", &["-p".to_string()])
+            .expect("direct screencap must be handled");
+        assert!(sc.0.is_empty());
+        assert_eq!(sc.1, 1);
+
+        assert!(direct_redirect_response("settings", &["get".to_string()]).is_none());
+        assert!(direct_redirect_response("su", &["-c".to_string()]).is_none());
     }
 
     #[test]

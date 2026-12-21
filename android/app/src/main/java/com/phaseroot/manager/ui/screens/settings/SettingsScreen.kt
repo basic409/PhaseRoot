@@ -5,19 +5,21 @@ import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -72,6 +74,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
     viewModel: SettingsViewModel,
@@ -187,7 +190,7 @@ fun SettingsScreen(
                     SettingsGroup(title = "实验性功能") {
                         SettingToggleRow(
                             title = "SVE",
-                            subtitle = "为指定未授权应用启用 SVE 主体隔离（KGSL / 观测工具 / 跨应用隐私通道）；开启后可在「授权」页按应用单独配置。",
+                            subtitle = "为指定未授权应用提供独立视图与隐私隔离，开启后可在「授权」页按应用配置。",
                             checked = state.sveStatus.enabled,
                             isBusy = state.isSveBusy,
                             onCheckedChange = {
@@ -207,12 +210,9 @@ fun SettingsScreen(
                             animationSpec = tween(if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else 180),
                             label = "sve_status_color",
                         )
-                        AnimatedContent(
+                        Crossfade(
                             targetState = statusText,
-                            transitionSpec = {
-                                fadeIn(MotionSpecs.standardTween(160)) togetherWith
-                                    fadeOut(MotionSpecs.standardTween(110))
-                            },
+                            animationSpec = tween(if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else 200),
                             label = "sve_status_text",
                         ) { text ->
                             Text(
@@ -230,13 +230,13 @@ fun SettingsScreen(
                     SettingsGroup(title = "环境隐藏") {
                         val bootPropSubtitle = when {
                             state.bootPropStatus.persisted && state.bootPropStatus.hardened ->
-                                "已生效 · flash.locked=${state.bootPropStatus.flashLocked} / verified=${state.bootPropStatus.verifiedBootState}"
+                                "已生效 · 引导状态已对齐"
                             state.bootPropStatus.persisted && !state.bootPropStatus.hardened ->
                                 "已开启持久化，但部分属性尚未生效，可点击重试"
                             state.bootPropStatus.hardened ->
-                                "本次开机仍有效 · 已关闭持久化，重启后恢复原值"
+                                "本次运行有效 · 重启后恢复默认"
                             else ->
-                                "原地覆写 ro.boot.flash.locked、verifiedbootstate 与 vbmeta，绕过常规解锁状态检测"
+                                "保持系统引导状态属性一致，降低环境检测干扰。"
                         }
                         SettingToggleRow(
                             title = "Bootloader 属性隐藏",
@@ -253,9 +253,9 @@ fun SettingsScreen(
 
             item(key = "client_enrollment") {
                 StaggeredEntrance(index = 3, animate = !entranceSettled) {
-                    SettingsGroup(title = "客户端公钥（v2）") {
+                    SettingsGroup(title = "客户端公钥") {
                         Text(
-                            "导出本机登记用的公钥文件，多次导出内容保持一致。",
+                            "导出本机公钥文件，用于设备登记。",
                             style = MaterialTheme.typography.bodySmall,
                             color = colors.textSecondary,
                         )
@@ -279,7 +279,7 @@ fun SettingsScreen(
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = "L1 无感内核提权 · Module ABI v2 · SVE",
+                            text = "无感内核权限管理 · 模块环境 · 隔离视图",
                             style = MaterialTheme.typography.bodySmall,
                             color = colors.textSecondary,
                         )
@@ -292,7 +292,10 @@ fun SettingsScreen(
                         Spacer(modifier = Modifier.height(10.dp))
                         HorizontalDivider(color = colors.outlineSubtle, thickness = 1.dp)
                         Spacer(modifier = Modifier.height(6.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
                             TextButton(
                                 onClick = viewModel::checkForUpdates,
                                 enabled = !state.isCheckingUpdate,
@@ -395,9 +398,7 @@ private fun SettingsGroup(
             modifier = Modifier.padding(start = 6.dp, bottom = 8.dp),
         )
         Surface(
-            modifier = Modifier
-                .fillMaxWidth()
-                .then(if (reducedMotion) Modifier else Modifier.animateContentSize(MotionSpecs.SheetContentSpring)),
+            modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(22.dp),
             color = colors.surface1,
             border = BorderStroke(1.dp, rimBrush),
@@ -415,6 +416,7 @@ private fun SettingsGroup(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SettingToggleRow(
     title: String,
@@ -424,15 +426,23 @@ private fun SettingToggleRow(
     onCheckedChange: (Boolean) -> Unit,
 ) {
     val colors = PhaseRootThemeTokens.colors
+    val reducedMotion = LocalReducedMotion.current
     val haptic = LocalHapticFeedback.current
+    val interactionSource = remember { MutableInteractionSource() }
+    val isPressed by interactionSource.collectIsPressedAsState()
+    val pressBg by animateColorAsState(
+        targetValue = if (isPressed && !isBusy) colors.surface2.copy(alpha = 0.7f) else androidx.compose.ui.graphics.Color.Transparent,
+        animationSpec = tween(if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else 140),
+        label = "setting_row_press_bg",
+    )
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .pressScale(enabled = !isBusy, pressedScale = 0.985f)
             .clip(RoundedCornerShape(12.dp))
+            .background(pressBg)
             .clickable(
                 enabled = !isBusy,
-                interactionSource = remember { MutableInteractionSource() },
+                interactionSource = interactionSource,
                 indication = null,
             ) {
                 val next = !checked
@@ -456,8 +466,8 @@ private fun SettingToggleRow(
                 )
                 AnimatedVisibility(
                     visible = isBusy,
-                    enter = fadeIn(MotionSpecs.standardTween(140)),
-                    exit = fadeOut(MotionSpecs.standardTween(110)),
+                    enter = fadeIn(MotionSpecs.standardTween(180)),
+                    exit = fadeOut(MotionSpecs.fastExitTween(150)),
                 ) {
                     CircularProgressIndicator(
                         modifier = Modifier.size(13.dp),
@@ -467,12 +477,9 @@ private fun SettingToggleRow(
                 }
             }
             Spacer(modifier = Modifier.height(2.dp))
-            AnimatedContent(
+            Crossfade(
                 targetState = subtitle,
-                transitionSpec = {
-                    fadeIn(MotionSpecs.standardTween(160)) togetherWith
-                        fadeOut(MotionSpecs.standardTween(110))
-                },
+                animationSpec = tween(if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else 200),
                 label = "setting_row_subtitle",
             ) { text ->
                 Text(

@@ -4,6 +4,7 @@ package com.phaseroot.manager.ui.screens.superuser
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
+import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -24,6 +25,8 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -439,8 +442,14 @@ fun SuperuserScreen(
                                         targetState = state.selectedForSheet,
                                         contentKey = { it?.key },
                                         transitionSpec = {
-                                            fadeIn(MotionSpecs.standardTween(180)) togetherWith
-                                                fadeOut(MotionSpecs.standardTween(140))
+                                            if (reducedMotion) {
+                                                fadeIn(tween(MotionSpecs.REDUCED_FADE_MS)) togetherWith
+                                                    fadeOut(tween(MotionSpecs.REDUCED_FADE_MS))
+                                            } else {
+                                                (fadeIn(MotionSpecs.standardTween(220)) +
+                                                    scaleIn(MotionSpecs.standardTween(220), initialScale = 0.985f)) togetherWith
+                                                    fadeOut(MotionSpecs.fastExitTween(160)) using SizeTransform(clip = false)
+                                            }
                                         },
                                         label = "tablet_cap_inspector",
                                     ) { selected ->
@@ -455,7 +464,7 @@ fun SuperuserScreen(
                                                 onCapsChanged = { mask -> viewModel.updateCapabilitiesImmediate(selected, mask) },
                                                 onSave = { allowed, mask -> viewModel.saveCapabilities(selected, allowed, mask) },
                                                 onRemove = { viewModel.removePolicy(selected) },
-                                                modifier = Modifier.padding(20.dp),
+                                                modifier = Modifier.fillMaxSize().padding(20.dp),
                                             )
                                         } else {
                                             Box(
@@ -609,9 +618,15 @@ private fun SuperuserGroupedRow(
     }
 
     val activeTint = colors.statusActive
+    val interactionSource = remember { MutableInteractionSource() }
+    val isPressed by interactionSource.collectIsPressedAsState()
     val rowBg by animateColorAsState(
-        targetValue = if (isSelected) colors.surface2 else colors.surface1,
-        animationSpec = tween(if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else 160),
+        targetValue = when {
+            isPressed -> colors.surface2
+            isSelected -> colors.surface2
+            else -> colors.surface1
+        },
+        animationSpec = tween(if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else 140),
         label = "superuser_row_bg",
     )
 
@@ -619,7 +634,6 @@ private fun SuperuserGroupedRow(
         modifier = Modifier
             .fillMaxWidth()
             .horizontalShake(item.shakeCount)
-            .pressScale(pressedScale = 0.988f)
             .clip(shape)
             .background(rowBg)
             .drawBehind {
@@ -636,7 +650,11 @@ private fun SuperuserGroupedRow(
                     )
                 }
             }
-            .clickable(onClick = onClick),
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onClick,
+            ),
     ) {
         Row(
             modifier = Modifier

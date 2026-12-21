@@ -18,7 +18,7 @@ sealed class DirectRootChannel {
 
     /** PhaseRoot kernel is already active and credentials are derived from the current session key. */
     data class PhaseRootKernel(val key64Hex: String) : DirectRootChannel() {
-        override val label: String = "PhaseRoot 内核直连（一键复用当前密钥）"
+        override val label: String = "PhaseRoot 内核直连"
     }
 
     /** External root manager (`su`) is present (KernelSU / Magisk / APatch). */

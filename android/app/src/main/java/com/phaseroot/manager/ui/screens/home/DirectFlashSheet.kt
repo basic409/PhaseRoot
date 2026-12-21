@@ -81,6 +81,7 @@ import com.phaseroot.manager.ui.theme.PhaseRootThemeTokens
 import com.phaseroot.manager.util.BootInspectState
 import com.phaseroot.manager.util.InitBootCheckState
 import com.phaseroot.manager.util.KernelUpdateState
+import kotlinx.coroutines.launch
 
 private data class PipelineStage(
     val index: Int,
@@ -167,21 +168,6 @@ fun DirectFlashSheet(
                 .padding(bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            // Custom precision drag handle
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 2.dp, bottom = 2.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(width = 36.dp, height = 4.dp)
-                        .clip(CircleShape)
-                        .background(colors.outlineSubtle),
-                )
-            }
-
             // A. Precision Header
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -309,9 +295,9 @@ fun DirectFlashSheet(
                                 )
                                 Text(
                                     text = if (state.isProbingBootSlot) {
-                                        "正在探测 PhaseRoot 内核 / KernelSU / Magisk 通道…"
+                                        "正在检测刷入通道…"
                                     } else {
-                                        "未检测到可用 Root 通道。请先连接口令，或确认设备已具备 Root 环境。"
+                                        "未检测到可用通道，请先完成连接或授予权限。"
                                     },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = colors.textSecondary,
@@ -638,9 +624,9 @@ fun DirectFlashSheet(
                 val stages = listOf(
                     PipelineStage(1, "分区预检与保护", "校验 boot / init_boot 状态并锁定原厂备份"),
                     PipelineStage(2, "提取活动分区镜像", "读取当前 $slotLabel 作为源镜像与回滚快照"),
-                    PipelineStage(3, "注入内核载荷与签名", "离线推导偏移并写入密封 PatchConfig"),
-                    PipelineStage(4, "写入分区并回读校验", "落盘同步并逐字节校验 SHA-256"),
-                    PipelineStage(5, "还原 init_boot 与同步组件", "清理 KernelSU 残留并同步用户态工具"),
+                    PipelineStage(3, "写入内核组件与配置", "写入内核组件与配置信息"),
+                    PipelineStage(4, "写入分区并完成完整性校验", "写入目标分区并完成完整性校验"),
+                    PipelineStage(5, "整理启动镜像与同步组件", "清理旧残留并同步用户态工具"),
                 )
                 // Map backend step 1..7 onto 1..5 intuitive stages
                 val currentStage = when {
@@ -783,7 +769,7 @@ fun DirectFlashSheet(
             AnimatedVisibility(
                 visible = state.directFlashDone && !state.isDirectFlashing,
                 enter = fadeIn(MotionSpecs.standardTween(180)) + expandVertically(MotionSpecs.drawerTween(210)),
-                exit = fadeOut(MotionSpecs.fastExitTween()) + shrinkVertically(MotionSpecs.fastExitTween(MotionSpecs.EXIT_SHRINK_MS)),
+                exit = fadeOut(MotionSpecs.fastExitTween()) + shrinkVertically(MotionSpecs.drawerTween(MotionSpecs.EXIT_SHRINK_MS)),
             ) {
                 Surface(
                     shape = RoundedCornerShape(18.dp),
@@ -876,7 +862,7 @@ fun DirectFlashSheet(
             AnimatedVisibility(
                 visible = showRecoveryCard,
                 enter = fadeIn(MotionSpecs.standardTween(160)) + expandVertically(MotionSpecs.drawerTween(180)),
-                exit = fadeOut(MotionSpecs.fastExitTween()) + shrinkVertically(MotionSpecs.fastExitTween(MotionSpecs.EXIT_SHRINK_MS)),
+                exit = fadeOut(MotionSpecs.fastExitTween()) + shrinkVertically(MotionSpecs.drawerTween(MotionSpecs.EXIT_SHRINK_MS)),
             ) {
                 val manual = state.directFlashNeedsManualRecovery
                 val cardTint = if (manual) colors.statusDanger else colors.statusDegraded
@@ -1028,7 +1014,7 @@ fun DirectFlashSheet(
                         }
                     } else if (!state.patchSecretsReady && state.patchKeyFileName == null) {
                         Text(
-                            text = "需先输入口令或关联密钥文件后才能修补并刷入。",
+                            text = "需先完成连接或关联凭据文件后才能修补并刷入。",
                             style = MaterialTheme.typography.bodySmall,
                             color = colors.textSecondary,
                         )
@@ -1065,7 +1051,7 @@ fun DirectFlashSheet(
             AnimatedVisibility(
                 visible = showRestoreConfirm && slotInfo?.hasStockBackup == true && !state.isDirectFlashing,
                 enter = fadeIn(MotionSpecs.standardTween(140)) + expandVertically(MotionSpecs.drawerTween(160)),
-                exit = fadeOut(MotionSpecs.fastExitTween()) + shrinkVertically(MotionSpecs.fastExitTween(MotionSpecs.EXIT_SHRINK_MS)),
+                exit = fadeOut(MotionSpecs.fastExitTween()) + shrinkVertically(MotionSpecs.drawerTween(MotionSpecs.EXIT_SHRINK_MS)),
             ) {
                 Surface(
                     shape = RoundedCornerShape(14.dp),

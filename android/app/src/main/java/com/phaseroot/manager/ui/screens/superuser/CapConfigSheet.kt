@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 package com.phaseroot.manager.ui.screens.superuser
 
-import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
@@ -14,9 +12,6 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkVertically
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -156,13 +151,7 @@ fun CapConfigContent(
         }
     }
 
-    val bodyModifier = if (reducedMotion) {
-        Modifier.fillMaxWidth()
-    } else {
-        Modifier
-            .fillMaxWidth()
-            .animateContentSize(MotionSpecs.SheetContentSpring)
-    }
+    val bodyModifier = Modifier.fillMaxWidth()
 
     Column(
         modifier = bodyModifier
@@ -238,14 +227,11 @@ fun CapConfigContent(
                         isBusy -> "正在更新 SVE..."
                         allowed -> "已授予 Root 的应用不适用 SVE"
                         !sveGlobalEnabled -> "请先在「设置」中开启 SVE 总开关"
-                        else -> "开启后对该应用启用 SVE 主体隔离"
+                        else -> "为该应用启用独立视图与跨应用隐私隔离"
                     }
-                    AnimatedContent(
+                    Crossfade(
                         targetState = sveHint,
-                        transitionSpec = {
-                            fadeIn(MotionSpecs.standardTween(160)) togetherWith
-                                fadeOut(MotionSpecs.standardTween(110))
-                        },
+                        animationSpec = tween(if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else 200),
                         label = "sve_hint_anim",
                     ) { hint ->
                         Text(
@@ -257,7 +243,8 @@ fun CapConfigContent(
                     AnimatedVisibility(
                         visible = !sveMessage.isNullOrBlank(),
                         enter = fadeIn(MotionSpecs.standardTween(160)) + expandVertically(),
-                        exit = fadeOut(MotionSpecs.standardTween(120)) + shrinkVertically(),
+                        exit = fadeOut(MotionSpecs.fastExitTween()) +
+                    shrinkVertically(MotionSpecs.drawerTween(MotionSpecs.EXIT_SHRINK_MS)),
                     ) {
                         Column {
                             Spacer(modifier = Modifier.height(2.dp))
@@ -301,14 +288,9 @@ fun CapConfigContent(
                     style = MaterialTheme.typography.labelMedium,
                     color = colors.textSecondary,
                 )
-                AnimatedContent(
+                Crossfade(
                     targetState = "0x${capsMask.toString(16)} · ${CapabilityCatalog.presetLabel(capsMask)}",
-                    transitionSpec = {
-                        (fadeIn(MotionSpecs.standardTween(160)) +
-                            slideInVertically(MotionSpecs.standardTween(180)) { it / 4 }) togetherWith
-                            (fadeOut(MotionSpecs.standardTween(110)) +
-                                slideOutVertically(MotionSpecs.standardTween(120)) { -it / 4 })
-                    },
+                    animationSpec = tween(if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else 200),
                     label = "caps_mask_text",
                 ) { maskLabel ->
                     Text(
@@ -351,7 +333,7 @@ fun CapConfigContent(
             if (!CapabilityCatalog.RESTRICTED_PRESETS_ENABLED) {
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
-                    text = "受限预设与单项开关当前仅作预览，执行侧暂未生效；保存时默认授予完整 Root 能力。",
+                    text = "当前默认授予完整权限，自定义预设将在后续版本开放。",
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.textSecondary,
                 )
@@ -403,13 +385,13 @@ fun CapConfigContent(
                     fadeIn(tween(MotionSpecs.REDUCED_FADE_MS))
                 } else {
                     fadeIn(MotionSpecs.standardTween(200)) +
-                        expandVertically(MotionSpecs.drawerTween(260))
+                        expandVertically(MotionSpecs.drawerTween(240))
                 },
                 exit = if (reducedMotion) {
                     fadeOut(tween(MotionSpecs.REDUCED_FADE_MS))
                 } else {
-                    fadeOut(MotionSpecs.standardTween(130)) +
-                        shrinkVertically(MotionSpecs.drawerTween(200))
+                    fadeOut(MotionSpecs.fastExitTween()) +
+                        shrinkVertically(MotionSpecs.drawerTween(MotionSpecs.EXIT_SHRINK_MS))
                 },
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -491,7 +473,8 @@ fun CapConfigContent(
             AnimatedVisibility(
                 visible = !canSync,
                 enter = fadeIn(MotionSpecs.standardTween(160)) + expandVertically(),
-                exit = fadeOut(MotionSpecs.standardTween(120)) + shrinkVertically(),
+                exit = fadeOut(MotionSpecs.fastExitTween()) +
+                    shrinkVertically(MotionSpecs.drawerTween(MotionSpecs.EXIT_SHRINK_MS)),
             ) {
                 Column {
                     Text(
@@ -638,7 +621,7 @@ fun CapConfigContent(
             Spacer(modifier = Modifier.height(10.dp))
 
             Text(
-                text = "这里展示的是已保存的策略，实际权限以目标进程运行时的结果为准。",
+                text = "权限修改会自动同步至内核，无需手动保存。",
                 style = MaterialTheme.typography.bodySmall,
                 color = colors.textSecondary,
             )
@@ -647,7 +630,7 @@ fun CapConfigContent(
             AnimatedVisibility(
                 visible = item.hasPolicyRecord && !allowed,
                 enter = fadeIn(MotionSpecs.standardTween(200)) + expandVertically(MotionSpecs.drawerTween(240)),
-                exit = fadeOut(MotionSpecs.standardTween(130)) + shrinkVertically(MotionSpecs.drawerTween(180)),
+                exit = fadeOut(MotionSpecs.fastExitTween()) + shrinkVertically(MotionSpecs.drawerTween(MotionSpecs.EXIT_SHRINK_MS)),
             ) {
                 Column {
                     Spacer(modifier = Modifier.height(12.dp))

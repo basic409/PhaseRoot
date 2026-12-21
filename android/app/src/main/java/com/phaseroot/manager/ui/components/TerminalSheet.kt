@@ -53,6 +53,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -67,6 +68,7 @@ import com.phaseroot.manager.ui.motion.MotionSpecs
 import com.phaseroot.manager.ui.theme.PhaseRootMonoStyle
 import com.phaseroot.manager.ui.theme.PhaseRootThemeTokens
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 data class TerminalOutputData(
     val title: String,
@@ -87,6 +89,12 @@ fun TerminalSheet(
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val scope = rememberCoroutineScope()
+    val dismissWithAnimation: () -> Unit = {
+        scope.launch { sheetState.hide() }.invokeOnCompletion {
+            if (!sheetState.isVisible) onDismiss()
+        }
+    }
     var copied by remember { mutableStateOf(false) }
     var wrapLines by remember { mutableStateOf(true) }
 
@@ -318,7 +326,7 @@ fun TerminalSheet(
                 }
 
                 Button(
-                    onClick = onDismiss,
+                    onClick = dismissWithAnimation,
                     modifier = Modifier
                         .weight(1f)
                         .height(48.dp)

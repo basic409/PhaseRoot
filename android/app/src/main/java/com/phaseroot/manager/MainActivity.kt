@@ -34,6 +34,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -183,12 +184,11 @@ private fun PhaseRootRootShell(container: AppContainer) {
     val reducedMotion = LocalReducedMotion.current
     val density = LocalDensity.current
     val slideOffsetPx = with(density) { MotionSpecs.TabSlideOffset.roundToPx() }
-    val bottomScrimBrush = remember(colors.surface0) {
+    val bottomFadeBrush = remember(colors.surface0) {
         Brush.verticalGradient(
             colors = listOf(
                 Color.Transparent,
-                colors.surface0.copy(alpha = 0.88f),
-                colors.surface0,
+                colors.surface0.copy(alpha = 0.55f),
             )
         )
     }
@@ -252,13 +252,13 @@ private fun PhaseRootRootShell(container: AppContainer) {
                     )
                 }
 
-                // Soft bottom fade scrim so scrolling content melts cleanly behind the floating dock
+                // Subtle bottom edge fade only below the floating dock; content remains visible under the capsule.
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
-                        .height(110.dp)
-                        .background(bottomScrimBrush),
+                        .height(20.dp)
+                        .background(bottomFadeBrush),
                 )
 
                 FloatingCapsuleDock(
@@ -267,7 +267,7 @@ private fun PhaseRootRootShell(container: AppContainer) {
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .navigationBarsPadding()
-                        .padding(horizontal = 18.dp, vertical = 12.dp),
+                        .padding(horizontal = 24.dp, vertical = 14.dp),
                 )
             }
         }
@@ -352,16 +352,16 @@ private fun AnimatedTabContent(
                                 alpha = p.coerceIn(0f, 1f)
                                 if (!reducedMotion) {
                                     translationX = (1f - p) * transitionDirection * slideOffsetPx
-                                    val s = 0.985f + 0.015f * p
+                                    val s = 0.99f + 0.01f * p
                                     scaleX = s
                                     scaleY = s
                                 }
                             }
                             isOutgoing -> {
-                                alpha = (1f - p * 1.4f).coerceIn(0f, 1f)
+                                alpha = (1f - p * 1.15f).coerceIn(0f, 1f)
                                 if (!reducedMotion) {
                                     translationX = -p * transitionDirection * (slideOffsetPx * 0.45f)
-                                    val s = 1f - 0.015f * p
+                                    val s = 1f - 0.01f * p
                                     scaleX = s
                                     scaleY = s
                                 }
@@ -427,24 +427,33 @@ private fun FloatingCapsuleDock(
     val tabs = PhaseRootTab.entries
 
     val dockRimBrush = remember(colors.isDark) {
-        Brush.horizontalGradient(
+        Brush.verticalGradient(
             colors = listOf(
-                Color.Transparent,
-                Color.White.copy(alpha = if (colors.isDark) 0.14f else 0.72f),
-                Color.Transparent,
+                Color.White.copy(alpha = if (colors.isDark) 0.16f else 0.92f),
+                colors.outlineSubtle.copy(alpha = if (colors.isDark) 0.50f else 0.72f),
             ),
         )
     }
+    val dockSurface = if (colors.isDark) Color(0xE818181E) else Color(0xEEFFFFFF)
+    val dockShadow = if (colors.isDark) Color.Black.copy(alpha = 0.58f) else Color.Black.copy(alpha = 0.20f)
 
     Surface(
         modifier = modifier
+            .widthIn(max = 368.dp)
             .fillMaxWidth()
-            .height(58.dp),
-        shape = RoundedCornerShape(29.dp),
-        color = colors.surface1,
-        border = BorderStroke(1.dp, colors.outlineSubtle),
+            .height(62.dp)
+            .graphicsLayer {
+                this.shadowElevation = 20.dp.toPx()
+                this.shape = RoundedCornerShape(31.dp)
+                this.clip = false
+                this.ambientShadowColor = dockShadow
+                this.spotShadowColor = dockShadow
+            },
+        shape = RoundedCornerShape(31.dp),
+        color = dockSurface,
+        border = BorderStroke(1.dp, dockRimBrush),
         tonalElevation = 0.dp,
-        shadowElevation = if (colors.isDark) 0.dp else 4.dp,
+        shadowElevation = 0.dp,
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
             // Subtle top-rim specular bevel for floating hardware-dock depth
@@ -482,15 +491,14 @@ private fun FloatingCapsuleDock(
                         val currentPx = pillOffsetPxState.value
                         translationX = currentPx
                         if (!reducedMotion && itemWidthPx > 1f) {
-                            // ui-pro Pattern g: subtle velocity stretch + height squash during flight
                             val dist = (kotlin.math.abs(targetOffsetPx - currentPx) / itemWidthPx).coerceIn(0f, 1.5f)
-                            val stretch = 1f + dist * 0.11f
-                            val squash = 1f - dist * 0.08f
+                            val stretch = 1f + dist * 0.05f
+                            val squash = 1f - dist * 0.04f
                             scaleX = stretch
                             scaleY = squash
                         }
                     }
-                    .clip(RoundedCornerShape(25.dp))
+                    .clip(RoundedCornerShape(26.dp))
                     .background(colors.primary),
             )
 

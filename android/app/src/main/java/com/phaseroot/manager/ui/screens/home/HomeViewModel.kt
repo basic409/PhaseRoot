@@ -523,12 +523,12 @@ class HomeViewModel(
         if (state.isDirectFlashing) return
         val channel = activeDirectChannel
         if (channel == null) {
-            _uiState.update { it.copy(snackbarMessage = "未检测到可用的 Root 刷写通道（KernelSU/Magisk su 或 PhaseRoot 内核）") }
+            _uiState.update { it.copy(snackbarMessage = "未检测到可用的刷入通道，请先完成连接或授予 Root 权限") }
             return
         }
         val secretsRaw = repository.kernelSecretsRaw()
         if (secretsRaw == null) {
-            _uiState.update { it.copy(snackbarMessage = "请先在「口令连接」中输入 v1 口令并连接，派生当前密钥") }
+            _uiState.update { it.copy(snackbarMessage = "请先在「口令连接」中输入访问口令并连接") }
             return
         }
         val entryId = (secretsRaw[0].toInt() and 0xFF) or ((secretsRaw[1].toInt() and 0xFF) shl 8)
@@ -612,7 +612,7 @@ class HomeViewModel(
         if (state.isDirectFlashing) return
         val channel = activeDirectChannel
         if (channel == null) {
-            _uiState.update { it.copy(snackbarMessage = "未检测到可用的 Root 刷写通道") }
+            _uiState.update { it.copy(snackbarMessage = "未检测到可用的刷入通道") }
             return
         }
         viewModelScope.launch {

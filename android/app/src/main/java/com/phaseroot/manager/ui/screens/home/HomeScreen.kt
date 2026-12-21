@@ -175,13 +175,14 @@ fun HomeScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 15.dp),
+                    .padding(horizontal = 18.dp, vertical = 14.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Row(
+                    modifier = Modifier.weight(1f),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Surface(
                         shape = RoundedCornerShape(12.dp),
@@ -199,21 +200,12 @@ fun HomeScreen(
                         text = "PhaseRoot",
                         style = MaterialTheme.typography.headlineSmall,
                         color = colors.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = colors.surface1,
-                        border = BorderStroke(1.dp, colors.outlineSubtle),
-                    ) {
-                        Text(
-                            text = "v${BuildConfig.VERSION_NAME}",
-                            style = PhaseRootMonoStyle,
-                            color = colors.textSecondary,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                        )
-                    }
                 }
 
+                Spacer(modifier = Modifier.width(8.dp))
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -254,12 +246,14 @@ fun HomeScreen(
                                 },
                                 contentDescription = null,
                                 tint = if (hasKernelUpdate) colors.statusDegraded else colors.textPrimary,
-                                modifier = Modifier.size(14.dp),
+                                modifier = Modifier.size(15.dp),
                             )
                             Text(
                                 text = directLabel,
                                 style = MaterialTheme.typography.labelMedium,
                                 color = if (hasKernelUpdate) colors.statusDegraded else colors.textPrimary,
+                                maxLines = 1,
+                                softWrap = false,
                             )
                         }
                     }
@@ -574,10 +568,10 @@ private fun HeroKernelCard(
     }
 
     val subtitleText = when {
-        status != null && status.kernelActive -> "点击输入口令，或直接修补并刷入 ${status.bootPartitionName}"
-        status != null -> "点击输入口令，或先修补镜像并直接刷入 ${status.bootPartitionName}"
+        status != null && status.kernelActive -> "已接入 ${status.bootPartitionName} · 点击管理连接与镜像"
+        status != null -> "等待连接 · 点击配置口令或修补镜像"
         state.errorMessage != null -> state.errorMessage
-        else -> "点击输入口令连接，或直接修补并刷入镜像"
+        else -> "点击配置访问口令或修补镜像"
     }
 
     val borderColorState = animateColorAsState(
@@ -736,7 +730,7 @@ private fun HeroKernelCard(
                                         modifier = Modifier.pressScale(),
                                     ) {
                                         Text(
-                                            text = "内核镜像可更新 · v${BuildConfig.VERSION_NAME}",
+                                            text = "有内核更新",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = colors.statusDegraded,
                                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
@@ -745,7 +739,7 @@ private fun HeroKernelCard(
                                 }
                                 KernelUpdateState.UP_TO_DATE -> {
                                     StatusBadge(
-                                        label = "镜像已同步 · v${BuildConfig.VERSION_NAME}",
+                                        label = "内核已同步",
                                         tint = colors.statusActive,
                                     )
                                 }
@@ -811,7 +805,7 @@ private fun HeroKernelCard(
                                 fadeOut(tween(MotionSpecs.REDUCED_FADE_MS))
                             } else {
                                 fadeOut(MotionSpecs.fastExitTween()) +
-                                    shrinkVertically(MotionSpecs.fastExitTween(MotionSpecs.EXIT_SHRINK_MS))
+                                    shrinkVertically(MotionSpecs.drawerTween(MotionSpecs.EXIT_SHRINK_MS))
                             },
                         ) {
                             Column(
@@ -1032,16 +1026,32 @@ private fun DeviceTelemetryCard(
                     style = MaterialTheme.typography.titleMedium,
                     color = colors.textPrimary,
                 )
-                Surface(
-                    shape = RoundedCornerShape(6.dp),
-                    color = colors.surface2,
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Text(
-                        text = telemetry.abi,
-                        style = PhaseRootMonoStyle,
-                        color = colors.textSecondary,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                    )
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = colors.surface2,
+                    ) {
+                        Text(
+                            text = "v${BuildConfig.VERSION_NAME}",
+                            style = PhaseRootMonoStyle,
+                            color = colors.textSecondary,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                        )
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = colors.surface2,
+                    ) {
+                        Text(
+                            text = telemetry.abi,
+                            style = PhaseRootMonoStyle,
+                            color = colors.textSecondary,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                        )
+                    }
                 }
             }
 

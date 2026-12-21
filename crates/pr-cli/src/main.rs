@@ -969,16 +969,34 @@ fn cmd_sve(args: &[String]) -> CmdResult {
             }
             desired_uids.sort_unstable();
             desired_uids.dedup();
+            let mut privacy_ok = true;
+            let mut privacy_error: Option<String> = None;
             for &uid in &desired_uids {
                 let _ = subject_txn::commit(&tree_spec, uid, true, || {
                     runtime_subject_table(session, subject_txn::TABLE_TREE, uid, true)
                 });
                 if uid >= 10000 {
-                    let _ = privacy::apply(uid, &dir.to_string_lossy());
+                    if let Err(e) = privacy::apply(uid, &dir.to_string_lossy()) {
+                        privacy_ok = false;
+                        privacy_error = Some(format!("uid {uid}: {e}"));
+                        eprintln!("warn: sve enable privacy apply failed for uid {uid}: {e}");
+                    }
                 }
             }
             let _ = std::fs::remove_file(&paused_path);
-            println!("{}", sve_list_json(&dir, Some(session))?);
+            let base = sve_list_json(&dir, Some(session))?;
+            let full = if let Some(prefix) = base.strip_suffix('}') {
+                match &privacy_error {
+                    Some(err) => format!(
+                        "{prefix},\"privacy_ok\":{privacy_ok},\"privacy_error\":\"{}\"}}",
+                        crate::policy::json_escape(err)
+                    ),
+                    None => format!("{prefix},\"privacy_ok\":{privacy_ok}}}"),
+                }
+            } else {
+                base
+            };
+            println!("{full}");
             Ok(())
         }),
         Some("disable") => with_sve_session(args, true, |sess| {
@@ -990,10 +1008,14 @@ fn cmd_sve(args: &[String]) -> CmdResult {
             if !tree_uids.is_empty() {
                 let paused_body: String = tree_uids.iter().map(|u| format!("{u}\n")).collect();
                 safe_fs::write_private_atomic(&dir.join("sve.paused.uids"), paused_body.as_bytes())?;
+            } else {
+                let _ = std::fs::remove_file(dir.join("sve.paused.uids"));
             }
             sve::set_global_enabled(&dir, false)?;
             let mut revoked_runtime = 0usize;
             let mut unconfirmed: Vec<String> = Vec::new();
+            let mut privacy_ok = true;
+            let mut privacy_error: Option<String> = None;
             for &uid in &tree_uids {
                 match subject_txn::commit(&tree_spec, uid, false, || {
                     runtime_subject_table(session, subject_txn::TABLE_TREE, uid, false)
@@ -1003,7 +1025,11 @@ fn cmd_sve(args: &[String]) -> CmdResult {
                     Err(e) => unconfirmed.push(format!("tree_deny:{uid}:{}", e.message())),
                 }
                 if uid >= 10000 {
-                    let _ = privacy::revert(uid, &dir.to_string_lossy());
+                    if let Err(e) = privacy::revert(uid, &dir.to_string_lossy()) {
+                        privacy_ok = false;
+                        privacy_error = Some(format!("uid {uid}: {e}"));
+                        eprintln!("warn: sve disable privacy revert failed for uid {uid}: {e}");
+                    }
                 }
             }
             for &uid in &view_spec.list()? {
@@ -1017,7 +1043,15 @@ fn cmd_sve(args: &[String]) -> CmdResult {
             }
             let base = sve_list_json(&dir, Some(session))?;
             let full = if let Some(prefix) = base.strip_suffix('}') {
-                format!("{prefix},\"revoked_runtime\":{revoked_runtime}}}")
+                match &privacy_error {
+                    Some(err) => format!(
+                        "{prefix},\"revoked_runtime\":{revoked_runtime},\"privacy_ok\":{privacy_ok},\"privacy_error\":\"{}\"}}",
+                        crate::policy::json_escape(err)
+                    ),
+                    None => format!(
+                        "{prefix},\"revoked_runtime\":{revoked_runtime},\"privacy_ok\":{privacy_ok}}}"
+                    ),
+                }
             } else {
                 base
             };
@@ -1059,17 +1093,33 @@ fn cmd_sve(args: &[String]) -> CmdResult {
                 })
                 .map_err(|e| e.message())?
             };
+            let mut privacy_ok = true;
+            let mut privacy_error: Option<String> = None;
             if uid >= 10000 {
-                if on {
-                    let _ = privacy::apply(uid, &dir.to_string_lossy());
+                let res = if on {
+                    privacy::apply(uid, &dir.to_string_lossy())
                 } else {
-                    let _ = privacy::revert(uid, &dir.to_string_lossy());
+                    privacy::revert(uid, &dir.to_string_lossy())
+                };
+                if let Err(e) = res {
+                    privacy_ok = false;
+                    privacy_error = Some(format!("uid {uid}: {e}"));
+                    eprintln!("warn: sve {mode} privacy update failed for uid {uid}: {e}");
                 }
             }
-            println!(
-                "{{\"uid\":{uid},\"view\":{on},\"gen\":{},\"disk\":\"{}\",\"runtime\":\"{}\"}}",
-                out.gen, out.disk, out.runtime
-            );
+            match &privacy_error {
+                Some(err) => println!(
+                    "{{\"uid\":{uid},\"view\":{on},\"gen\":{},\"disk\":\"{}\",\"runtime\":\"{}\",\"privacy_ok\":{privacy_ok},\"privacy_error\":\"{}\"}}",
+                    out.gen,
+                    out.disk,
+                    out.runtime,
+                    crate::policy::json_escape(err)
+                ),
+                None => println!(
+                    "{{\"uid\":{uid},\"view\":{on},\"gen\":{},\"disk\":\"{}\",\"runtime\":\"{}\",\"privacy_ok\":{privacy_ok}}}",
+                    out.gen, out.disk, out.runtime
+                ),
+            }
             Ok(())
         }),
         Some("reconcile") => with_sve_session(args, true, |sess| {

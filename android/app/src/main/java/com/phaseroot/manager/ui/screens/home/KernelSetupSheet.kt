@@ -101,9 +101,9 @@ import com.phaseroot.manager.ui.motion.LocalReducedMotion
 import com.phaseroot.manager.ui.motion.MotionSpecs
 import com.phaseroot.manager.ui.theme.PhaseRootMonoStyle
 import com.phaseroot.manager.ui.theme.PhaseRootThemeTokens
+import com.phaseroot.manager.util.BootExportNaming
 import com.phaseroot.manager.util.BootImageMetadata
 import kotlinx.coroutines.launch
-import androidx.compose.runtime.rememberCoroutineScope
 
 enum class SetupSheetTab(val label: String) {
     CONNECT("口令连接"),
@@ -160,7 +160,7 @@ fun KernelSetupSheet(
     ) { uri -> if (uri != null) onPickExistingKeyFile(uri) }
 
     val exportBootPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.CreateDocument("application/octet-stream"),
+        contract = ActivityResultContracts.CreateDocument("*/*"),
     ) { uri -> if (uri != null) onExportPatchedImage(uri) }
 
     var reportMetadata by remember { mutableStateOf<BootImageMetadata?>(null) }
@@ -173,7 +173,7 @@ fun KernelSetupSheet(
     }
 
     val exportKeyPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.CreateDocument("application/octet-stream"),
+        contract = ActivityResultContracts.CreateDocument("*/*"),
     ) { uri -> if (uri != null) onExportKeyFile(uri) }
 
     ModalBottomSheet(
@@ -191,19 +191,6 @@ fun KernelSetupSheet(
                 .navigationBarsPadding()
                 .padding(bottom = 24.dp),
         ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 2.dp, bottom = 12.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(width = 36.dp, height = 4.dp)
-                        .clip(CircleShape)
-                        .background(colors.outlineSubtle),
-                )
-            }
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -227,7 +214,7 @@ fun KernelSetupSheet(
                         color = colors.textPrimary,
                     )
                     Text(
-                        text = "输入 v1 口令连接内核，或修补 boot.img",
+                        text = "配置访问口令，或离线修补 boot 镜像",
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.textSecondary,
                     )
@@ -273,15 +260,20 @@ fun KernelSetupSheet(
                         onPickBoot = { bootPicker.launch(arrayOf("*/*")) },
                         onPickExistingKey = { existingKeyPicker.launch(arrayOf("*/*")) },
                         onCreateKeyFile = onCreateKeyFileForPatch,
-                        onExportKeyFile = { exportKeyPicker.launch("phaseroot_key.bin") },
+                        onExportKeyFile = { exportKeyPicker.launch(BootExportNaming.buildKeyFileExportName()) },
                         onStartPatch = onStartOneClickPatch,
                         onExportReport = { metadata ->
                             reportMetadata = metadata
-                            exportReportPicker.launch("${metadata.displayName}.json")
+                            exportReportPicker.launch(
+                                BootExportNaming.buildInspectionReportExportName(metadata.displayName)
+                            )
                         },
                         onExportBoot = {
-                            val name = state.patchBootMeta?.displayName ?: "boot.img"
-                            exportBootPicker.launch("phaseroot_patched_$name")
+                            val name = BootExportNaming.buildPatchedBootExportName(
+                                sourceDisplayName = state.patchBootMeta?.displayName,
+                                artifactSha256 = state.patchArtifact?.sha256,
+                            )
+                            exportBootPicker.launch(name)
                         },
                         onFlashExistingArtifact = onFlashExistingArtifact,
                     )
@@ -313,8 +305,8 @@ private fun PrivateKeyConnectTab(
         PhaseRootInputField(
             value = state.rawKeyInput,
             onValueChange = onUpdateRawKey,
-            label = "v1 连接口令",
-            placeholder = "输入生成凭据文件时设置的口令",
+            label = "访问口令",
+            placeholder = "输入创建凭据文件时设置的口令",
             errorText = state.keyValidationError,
             modifier = Modifier.horizontalShake(shakeTrigger),
             visualTransformation = if (revealKey) {
@@ -397,7 +389,7 @@ private fun PrivateKeyConnectTab(
         AnimatedVisibility(
             visible = state.connectFeedback != null,
             enter = fadeIn(MotionSpecs.standardTween(160)) + expandVertically(MotionSpecs.drawerTween(190)),
-            exit = fadeOut(MotionSpecs.fastExitTween()) + shrinkVertically(MotionSpecs.fastExitTween(MotionSpecs.EXIT_SHRINK_MS)),
+            exit = fadeOut(MotionSpecs.fastExitTween()) + shrinkVertically(MotionSpecs.drawerTween(MotionSpecs.EXIT_SHRINK_MS)),
         ) {
             state.connectFeedback?.let { msg ->
                 val tint = if (state.connectFeedbackOk == true) colors.statusActive else colors.statusDanger
@@ -640,7 +632,7 @@ private fun BootPatchTab(
                         Spacer(modifier = Modifier.width(12.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = state.patchKeyFileName ?: if (state.patchSecretsReady) "当前已连接密钥（一键复用）" else "添加或创建密钥文件",
+                                text = state.patchKeyFileName ?: if (state.patchSecretsReady) "当前连接密钥" else "添加或创建密钥文件",
                                 style = MaterialTheme.typography.titleSmall,
                                 color = colors.textPrimary,
                                 maxLines = 1,
@@ -755,7 +747,7 @@ private fun BootPatchTab(
                                     newKeyInput = it
                                     copiedNewKey = false
                                 },
-                                label = "v1 连接口令",
+                                label = "访问口令",
                                 placeholder = "输入口令或点击随机生成",
                             )
                             Row(

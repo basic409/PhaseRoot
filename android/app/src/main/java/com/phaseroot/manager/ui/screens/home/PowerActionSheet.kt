@@ -66,6 +66,7 @@ import com.phaseroot.manager.ui.motion.MotionSpecs
 import com.phaseroot.manager.ui.theme.PhaseRootMonoStyle
 import com.phaseroot.manager.ui.theme.PhaseRootThemeTokens
 import com.phaseroot.manager.util.RebootMode
+import kotlinx.coroutines.launch
 
 /**
  * Flagship Power & Reboot Sheet — replaces legacy inline red confirmation buttons with a calm
@@ -115,21 +116,6 @@ fun PowerActionSheet(
                 .padding(bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            // Custom precision drag handle
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 2.dp, bottom = 4.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(width = 36.dp, height = 4.dp)
-                        .clip(CircleShape)
-                        .background(colors.outlineSubtle),
-                )
-            }
-
             // Header
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -378,7 +364,7 @@ fun PowerActionSheet(
                                 modifier = Modifier.size(18.dp),
                             )
                             Text(
-                                text = "未检测到可用 Root 通道，连接口令或授予 Root 后即可重启。",
+                                text = "未检测到可用权限，完成连接或授予 Root 后即可重启。",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = colors.textSecondary,
                                 modifier = Modifier.weight(1f),
@@ -521,7 +507,7 @@ fun PowerActionSheet(
                                         )
                                     }
                                     Text(
-                                        text = "重启前自动执行 sync 落盘，保护已写入分区数据",
+                                        text = "重启前会自动同步缓存，保障分区数据完整。",
                                         style = PhaseRootMonoStyle,
                                         color = colors.textSecondary,
                                     )
