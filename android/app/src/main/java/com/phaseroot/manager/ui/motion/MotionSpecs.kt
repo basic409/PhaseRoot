@@ -47,11 +47,11 @@ object MotionSpecs {
     )
     const val NAV_ICON_CROSSFADE_MS = 140
 
-    // 3. Tab page transition (snappy asymmetric exit ~60% of entrance)
-    const val TAB_FADE_IN_MS = 180
-    const val TAB_SLIDE_IN_MS = 210
-    const val TAB_FADE_OUT_MS = 110
-    const val TAB_SLIDE_OUT_MS = 130
+    // 3. Tab page transition (snappy asymmetric exit)
+    const val TAB_FADE_IN_MS = 150
+    const val TAB_SLIDE_IN_MS = 175
+    const val TAB_FADE_OUT_MS = 75
+    const val TAB_SLIDE_OUT_MS = 85
     val TabSlideOffset = 18.dp
 
     // 4. Superuser switch & grant-to-top reorder micro-interaction
@@ -64,8 +64,8 @@ object MotionSpecs {
         stiffness = 380f,
         visibilityThreshold = IntOffset.VisibilityThreshold,
     )
-    val ListItemFadeIn: FiniteAnimationSpec<Float> = tween(180, easing = EaseOut)
-    val ListItemFadeOut: FiniteAnimationSpec<Float> = tween(140, easing = EaseOut)
+    val ListItemFadeIn: FiniteAnimationSpec<Float> = tween(160, easing = EaseOut)
+    val ListItemFadeOut: FiniteAnimationSpec<Float> = tween(85, easing = EaseOut)
     const val ACCENT_BAR_MS = 200
     const val PROMOTE_GLOW_MS = 900
 
@@ -81,18 +81,23 @@ object MotionSpecs {
     // 7. Button loading Crossfade & BottomSheet content resize
     const val BUTTON_CROSSFADE_MS = 160
     val SheetContentSpring: SpringSpec<IntSize> = spring(
-        dampingRatio = 0.86f,
-        stiffness = 360f,
+        dampingRatio = 0.88f,
+        stiffness = 580f,
     )
 
     // 8. Shimmer skeleton
     const val SHIMMER_DURATION_MS = 1100
-    const val SHIMMER_CROSSFADE_MS = 200
+    const val SHIMMER_CROSSFADE_MS = 170
 
-    // 9. Reduced motion fallback
-    const val REDUCED_FADE_MS = 120
+    // 9. Reduced motion fallback & fast exit timings
+    const val REDUCED_FADE_MS = 80
+    const val EXIT_FADE_MS = 80
+    const val EXIT_SHRINK_MS = 100
 
     fun <T> standardTween(durationMillis: Int): TweenSpec<T> =
+        tween(durationMillis = durationMillis, easing = EaseOut)
+
+    fun <T> fastExitTween(durationMillis: Int = EXIT_FADE_MS): TweenSpec<T> =
         tween(durationMillis = durationMillis, easing = EaseOut)
 
     fun <T> drawerTween(durationMillis: Int): TweenSpec<T> =

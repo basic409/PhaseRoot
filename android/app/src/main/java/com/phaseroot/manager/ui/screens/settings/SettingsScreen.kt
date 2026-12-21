@@ -29,6 +29,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -293,9 +294,26 @@ fun SettingsScreen(
                         Spacer(modifier = Modifier.height(6.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                             TextButton(
+                                onClick = viewModel::checkForUpdates,
+                                enabled = !state.isCheckingUpdate,
+                                modifier = Modifier.pressScale(enabled = !state.isCheckingUpdate),
+                            ) {
+                                if (state.isCheckingUpdate) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(14.dp),
+                                        strokeWidth = 2.dp,
+                                        color = colors.primary,
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("检查中…")
+                                } else {
+                                    Text("检查更新")
+                                }
+                            }
+                            TextButton(
                                 onClick = {
                                     runCatching {
-                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/basic049/PhaseRoot")))
+                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/basic409/PhaseRoot")))
                                     }
                                 },
                                 modifier = Modifier.pressScale(),
@@ -305,12 +323,42 @@ fun SettingsScreen(
                             TextButton(
                                 onClick = {
                                     runCatching {
-                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/basic049/PhaseRoot/issues")))
+                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/basic409/PhaseRoot/issues")))
                                     }
                                 },
                                 modifier = Modifier.pressScale(),
                             ) {
                                 Text("问题反馈")
+                            }
+                        }
+                        state.updateCheckStatusText?.let { msg ->
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = msg,
+                                style = PhaseRootMonoStyle,
+                                color = colors.statusActive,
+                            )
+                        }
+                        state.updateCheckResult?.takeIf { it.hasUpdate }?.let { info ->
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                androidx.compose.material3.Button(
+                                    onClick = {
+                                        val target = info.apkDownloadUrl ?: info.htmlUrl
+                                        runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(target))) }
+                                    },
+                                    modifier = Modifier.pressScale(),
+                                ) {
+                                    Text("下载 ${info.tagName}")
+                                }
+                                TextButton(
+                                    onClick = {
+                                        runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(info.htmlUrl))) }
+                                    },
+                                    modifier = Modifier.pressScale(),
+                                ) {
+                                    Text("发布页")
+                                }
                             }
                         }
                     }

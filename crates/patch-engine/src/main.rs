@@ -44,6 +44,9 @@ fn main() -> ExitCode {
         "typehash" => cmd_typehash(rest),
         "initrc-apply" => cmd_initrc_apply(rest),
         "patch" => cmd_patch(rest),
+        "unpatch" => cmd_unpatch(rest),
+        "ksu-check" => cmd_ksu_check(rest),
+        "ksu-restore" => cmd_ksu_restore(rest),
         "emit-stub" => cmd_emit_stub(rest),
         other => {
             eprintln!("unknown subcommand: {other}");
@@ -80,7 +83,14 @@ fn usage() {
   patch-engine initrc-apply --secrets <cfg.bin> --source <vold.rc> --out <dir>
                         # host-side init.rc redirect artifacts (no flashing, no device access)
   patch-engine patch    <boot.img> --out <patched.img> [--entry <SYMBOL>] [--secrets <cfg.bin>] [--stub-dir <dir>]
+                        [--block-modules <NAMES>] [--force-repatch] [--save-unpatched <stock.img>]
                         # one shot: extract stub -> derive -> assemble -> inject
+  patch-engine unpatch  <patched.img> --out <restored.img> [--force-overwrite]
+                        # exact reversal of a patched boot.img back to stock kernel
+  patch-engine ksu-check <init_boot.img>
+                        # inspect init_boot/boot ramdisk for KernelSU patches (JSON output)
+  patch-engine ksu-restore <init_boot.img> --out <restored.img> [--force-overwrite]
+                        # strip KernelSU from ramdisk (restores init.real -> init, preserves AVBf)
   patch-engine inject  <boot.img> --stub <blob> --config <cfg.bin> --out <path> [--align {DEFAULT_ALIGN}]
   patch-engine emit-stub --lib <libkernel_stub.a> --link-script <link.ld> --out <dir>
                         # emit stub.elf + stub.bin (the Manager APK assets; regenerate when the payload changes)"
@@ -452,6 +462,7 @@ fn cmd_holes(args: &[String]) -> CmdResult {
             let kind = match hole.kind {
                 patch_engine::HoleKind::Text => "text",
                 patch_engine::HoleKind::RodataTail => "rodata-tail (boot-time ROX)",
+                patch_engine::HoleKind::TailAppend => "tail-append (boot-time ROX)",
             };
             println!(
                 "usable hole : 0x{:x} .. 0x{:x} [{}]",
@@ -508,36 +519,61 @@ fn cmd_typehash(args: &[String]) -> CmdResult {
     println!("text     : 0x{text_lo:x} .. 0x{text_hi:x}");
     println!();
 
-    for target in [
-        patch_engine::TypeHash::UnlockedIoctl,
-        patch_engine::TypeHash::Release,
-    ] {
-        let name = target.name();
-        // Path 2: 4 bytes immediately preceding same-signature reference function entries.
-        match patch_engine::typehash::hash_from_entries(plain, &ks, target) {
-            Ok(h) => {
-                let refs: Vec<&str> = target
-                    .reference_functions()
-                    .iter()
-                    .copied()
-                    .filter(|n| ks.value_of(n).is_some())
-                    .collect();
-                println!("{name}");
-                println!("  path 2 (4 bytes before entry): 0x{h:08x}  refs {refs:?}");
-                // Path 1: call-site immediate constants.
-                match patch_engine::typehash::hash_from_call_sites(plain, &ks, target) {
-                    Some((cs, count)) => {
-                        let mark = if cs == h { "ok match" } else { "MISMATCH" };
-                        println!(
-                            "  path 1 (call-site immediate): 0x{cs:08x}  {count} sites  {mark}"
-                        );
+    match patch_engine::detect_cfi_scheme(plain, &ks) {
+        Ok(patch_engine::CfiScheme::Kcfi {
+            unlocked_ioctl,
+            release,
+        }) => {
+            println!("CFI scheme: kCFI");
+            println!("  unlocked_ioctl = 0x{unlocked_ioctl:08x}");
+            println!("  release        = 0x{release:08x}");
+            for target in [
+                patch_engine::TypeHash::UnlockedIoctl,
+                patch_engine::TypeHash::Release,
+            ] {
+                let name = target.name();
+                match patch_engine::typehash::hash_from_entries(plain, &ks, target) {
+                    Ok(h) => {
+                        let refs: Vec<&str> = target
+                            .reference_functions()
+                            .iter()
+                            .copied()
+                            .filter(|n| ks.value_of(n).is_some())
+                            .collect();
+                        println!("{name}");
+                        println!("  path 2 (4 bytes before entry): 0x{h:08x}  refs {refs:?}");
+                        match patch_engine::typehash::hash_from_call_sites(plain, &ks, target) {
+                            Some((cs, count)) => {
+                                let mark = if cs == h { "ok match" } else { "MISMATCH" };
+                                println!(
+                                    "  path 1 (call-site immediate): 0x{cs:08x}  {count} sites  {mark}"
+                                );
+                            }
+                            None => {
+                                println!("  path 1 (call-site immediate): no call site found")
+                            }
+                        }
                     }
-                    None => println!("  path 1 (call-site immediate): no call site found"),
+                    Err(e) => println!("{name}: {e}"),
                 }
+                println!();
             }
-            Err(e) => println!("{name}: {e}"),
         }
-        println!();
+        Ok(patch_engine::CfiScheme::JumpTable {
+            slowpath_sym,
+            unlocked_ioctl,
+            release,
+        }) => {
+            println!("CFI scheme: LLVM Jump-Table ({slowpath_sym})");
+            println!("  unlocked_ioctl = 0x{unlocked_ioctl:016x}");
+            println!("  release        = 0x{release:016x}");
+        }
+        Ok(patch_engine::CfiScheme::None) => {
+            println!("CFI scheme: none");
+        }
+        Err(e) => {
+            println!("CFI scheme: error: {e}");
+        }
     }
     Ok(())
 }
@@ -695,6 +731,9 @@ fn cmd_patch(args: &[String]) -> CmdResult {
     let mut require_manager_kdf = false;
     let mut manifest_out: Option<&str> = None;
     let mut expect_input: Option<&str> = None;
+    let mut block_modules: Option<String> = None;
+    let mut payload_version: u16 = 0;
+    let mut save_unpatched: Option<&str> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -754,6 +793,25 @@ fn cmd_patch(args: &[String]) -> CmdResult {
                 manifest_out = Some(args.get(i + 1).ok_or("--manifest-out needs a value")?);
                 i += 2;
             }
+            "--block-modules" => {
+                block_modules = Some(
+                    args.get(i + 1)
+                        .ok_or("--block-modules needs a value")?
+                        .clone(),
+                );
+                i += 2;
+            }
+            "--save-unpatched" => {
+                save_unpatched = Some(args.get(i + 1).ok_or("--save-unpatched needs a value")?);
+                i += 2;
+            }
+            "--payload-version" => {
+                let raw = args.get(i + 1).ok_or("--payload-version needs a value")?;
+                payload_version = raw
+                    .parse::<u16>()
+                    .map_err(|_| format!("invalid --payload-version value: {raw}"))?;
+                i += 2;
+            }
             other if other.starts_with("--") => {
                 return Err(format!("unknown option: {other}").into())
             }
@@ -768,11 +826,17 @@ fn cmd_patch(args: &[String]) -> CmdResult {
     }
     let path = image_path.ok_or("missing image path")?;
     let out_path = out_path.ok_or("missing --out")?;
+    let block_modules =
+        block_modules.unwrap_or_else(|| patch_engine::DEFAULT_BLOCK_MODULES.to_string());
+    if !patch_engine::valid_block_modules(&block_modules) {
+        return Err("--block-modules must be at most 255 bytes and contain only letters, digits, '_' or '-'"
+            .into());
+    }
     // Default artifact paths relative to the workspace root.
     let lib = lib_path.unwrap_or("target/aarch64-unknown-none-softfloat/release/libkernel_stub.a");
     let link = link_script.unwrap_or("crates/kernel-stub/link.ld");
 
-    let data = std::fs::read(path)?;
+    let mut data = std::fs::read(path)?;
     // Release path requires the input to match the approved digest; reject on mismatch.
     if let Some(want) = expect_input {
         let got = sha256_hex(&data);
@@ -783,21 +847,51 @@ fn cmd_patch(args: &[String]) -> CmdResult {
             .into());
         }
     }
+    // Entry guard against double-patching: see `find_existing_patch`.
+    //
+    // When `--force-repatch` is enabled on an already-patched image, first cleanly unpatches the
+    // stock kernel (and optionally saves that clean stock image via `--save-unpatched`) before
+    // re-parsing `data` so step 6 sees a clean stock buffer rather than stale stub bytes.
+    {
+        let img_pre = BootImage::parse(&data)?;
+        let raw_pre = raw_kernel(&img_pre)?;
+        if let Some(at) = find_existing_patch(&raw_pre) {
+            if !force_repatch {
+                return Err(format!(
+                    "the input image is already patched (a valid PatchConfig at 0x{at:x}): use the original partition image;\
+                     to deliberately repatch in place add --force-repatch"
+                )
+                .into());
+            }
+            eprintln!("warning: the input image already contains a PatchConfig (0x{at:x}); unpatching and repatching because of --force-repatch");
+            let (clean_boot, rep) = patch_engine::unpatch_boot_image(&data)?;
+            eprintln!(
+                "      unpatched existing patch: cave 0x{:x}..0x{:x} ({} B), hooks restored {}, avc {}, rox {}",
+                rep.stub_rva,
+                rep.stub_rva + rep.cave_len,
+                rep.cave_len,
+                rep.hooks_restored,
+                rep.avc_restored,
+                rep.rox_reverted
+            );
+            if let Some(stock_path) = save_unpatched {
+                let stock_tmp = format!("{stock_path}.tmp-{}", std::process::id());
+                std::fs::write(&stock_tmp, &clean_boot)?;
+                std::fs::rename(&stock_tmp, stock_path)?;
+                println!(
+                    "saved unpatched stock image: {stock_path} ({} B)",
+                    clean_boot.len()
+                );
+            }
+            data = clean_boot;
+        } else if let Some(stock_path) = save_unpatched {
+            let _ = stock_path;
+            eprintln!("      note: input was not patched; skipping --save-unpatched");
+        }
+    }
     let img = BootImage::parse(&data)?;
     let plain_cow = raw_kernel(&img)?;
     let plain: &[u8] = &plain_cow;
-
-    // Entry guard against double-patching: see `find_existing_patch`.
-    if let Some(at) = find_existing_patch(plain) {
-        if !force_repatch {
-            return Err(format!(
-                "the input image is already patched (a valid PatchConfig at 0x{at:x}): use the original partition image;\
-                 to deliberately repatch in place add --force-repatch"
-            )
-            .into());
-        }
-        eprintln!("warning: the input image already contains a PatchConfig (0x{at:x}); continuing because of --force-repatch");
-    }
 
     // Read secrets first: its `entry_id` drives entry selection (step 4), so it must
     // precede entry screening. Explicit `--entry-id` overrides it.
@@ -852,9 +946,14 @@ fn cmd_patch(args: &[String]) -> CmdResult {
             patch_engine::build_blob(std::path::Path::new(lib), std::path::Path::new(link), &work)?
         }
     };
+    let stub_fp = {
+        use sha2::{Digest, Sha256};
+        let d = Sha256::digest(&blob);
+        u64::from_be_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]])
+    };
     let (slot0, slot1) = patch_engine::blob::find_replay_slot(&blob)?;
     println!(
-        "      blob {} B (unique config-slot signature, first instruction bti c, replay slots 0x{slot0:x}/0x{slot1:x})",
+        "      blob {} B (unique config-slot signature, first instruction bti c, replay slots 0x{slot0:x}/0x{slot1:x}, fp={stub_fp:016x})",
         blob.len()
     );
 
@@ -940,11 +1039,26 @@ fn cmd_patch(args: &[String]) -> CmdResult {
     } else {
         patch_engine::blob::binary_size(&work)?
     };
-    let hole = patch_engine::find_hole(plain, &ks, binary_size).map_err(|e| {
+    let stub_padded =
+        (binary_size + patch_engine::hole::PAGE - 1) & !(patch_engine::hole::PAGE - 1);
+    let stock_scratch = patch_engine::find_scratch(&ks, patch_engine::scratch::STATE_SIZE).ok();
+    let hole = if stock_scratch.is_some() {
+        patch_engine::find_hole(plain, &ks, binary_size)
+    } else {
+        patch_engine::hole::find_tail_append_hole(
+            plain,
+            &ks,
+            stub_padded + patch_engine::scratch::STATE_SIZE,
+        )
+        .ok_or(patch_engine::HoleError::TooSmall {
+            need: stub_padded + patch_engine::scratch::STATE_SIZE,
+            have: 0,
+        })
+    }
+    .map_err(|e| {
         format!(
             "no executable landing site: {e}.\n\
-             the tail append region has no kernel virtual mapping and no memblock reservation (full review F4),\n\
-             so an image with an entry patch must land in a code hole. Run `patch-engine holes` first to confirm."
+             run `patch-engine holes` first to confirm."
         )
     })?;
     println!(
@@ -955,6 +1069,7 @@ fn cmd_patch(args: &[String]) -> CmdResult {
         match hole.kind {
             patch_engine::HoleKind::Text => "text",
             patch_engine::HoleKind::RodataTail => "rodata-tail + boot-time ROX",
+            patch_engine::HoleKind::TailAppend => "tail-append + boot-time ROX",
         }
     );
 
@@ -977,35 +1092,6 @@ fn cmd_patch(args: &[String]) -> CmdResult {
         );
     }
 
-    // Type hashes: two-way cross-verified extraction, then patch callback entry placeholders.
-    let mut hashes = [0u32; 2];
-    for (i, target) in [
-        patch_engine::TypeHash::UnlockedIoctl,
-        patch_engine::TypeHash::Release,
-    ]
-    .iter()
-    .enumerate()
-    {
-        let h = patch_engine::extract_type_hash(plain, &ks, *target)
-            .map_err(|e| format!("type-hash extraction failed: {e}"))?;
-        hashes[i] = h;
-        println!("      {} hash = 0x{:08x}", target.name(), h);
-    }
-    patch_engine::blob::write_hash_slots(&mut blob, hashes[0], hashes[1])?;
-    let mut footprint = plain.len() as u64;
-    if let Some(h) = ImageHeader::parse(plain) {
-        footprint = footprint.max(h.image_size);
-    }
-    if let Some(p) = pe::parse(plain) {
-        footprint = footprint.max(p.size_of_image);
-    }
-    let hd = HookDescriptor {
-        entry_rva: hook.entry as u64,
-        displaced0: hook.displaced[0],
-        displaced1: hook.displaced[1],
-        resume_rva: hook.resume as u64,
-    };
-
     // 5b. Auxiliary hooks and stock replay trampolines (`avc_denied + 0x24` stateless allow + per-UID `su` path virtualization).
     let elf_path = match stub_dir {
         Some(dir) => std::path::Path::new(dir).join("stub.elf"),
@@ -1015,10 +1101,64 @@ fn cmd_patch(args: &[String]) -> CmdResult {
     let mcount = patch_engine::entry::read_mcount_table(plain, &ks);
     let mut extra_hooks: Vec<patch_engine::ExtraHookPatch> = Vec::new();
 
-    // (1) `avc_denied + 0x24`: this kernel has two shapes that must be handled separately.
-    //     Shape A: `+0x24 = mov w0,#-13`, `+0x28 = ret` (single-instruction takeover; stub returns directly).
-    //     Shape B: `+0x24` is a `b` (deny path merged elsewhere)—**skip this hook** and report
-    //     explicitly while keeping the primary hook intact, rather than failing the whole patch.
+    // CFI scheme: kCFI 32-bit hashes or LLVM Jump-Table CFI 64-bit IDs (Linux 5.10/5.15).
+    let cfi_scheme = patch_engine::detect_cfi_scheme(plain, &ks)
+        .map_err(|e| format!("CFI scheme detection failed: {e}"))?;
+    match cfi_scheme {
+        patch_engine::CfiScheme::Kcfi {
+            unlocked_ioctl,
+            release,
+        } => {
+            patch_engine::blob::write_hash_slots(&mut blob, unlocked_ioctl, release)?;
+            println!("      CFI scheme: kCFI (unlocked_ioctl=0x{unlocked_ioctl:08x}, release=0x{release:08x})");
+        }
+        patch_engine::CfiScheme::JumpTable {
+            slowpath_sym,
+            unlocked_ioctl,
+            release,
+        } => {
+            if hook_offs.cfi_allow_ids == 0
+                || hook_offs.stub_cfi_slowpath == 0
+                || hook_offs.orig_cfi_slowpath == 0
+            {
+                return Err("stub.elf lacks jump-table CFI hook symbols".into());
+            }
+            patch_engine::blob::write_cfi_allow_ids(
+                &mut blob,
+                hook_offs.cfi_allow_ids,
+                unlocked_ioctl,
+                release,
+            )?;
+            println!(
+                "      CFI scheme: LLVM Jump-Table ({slowpath_sym}, ioctl=0x{unlocked_ioctl:016x}, release=0x{release:016x})"
+            );
+        }
+        patch_engine::CfiScheme::None => {
+            println!("      CFI scheme: none");
+        }
+    }
+    let mut footprint = plain.len() as u64;
+    if let Some(h) = ImageHeader::parse(plain) {
+        footprint = footprint.max(h.image_size);
+    }
+    if let Some(p) = pe::parse(plain) {
+        footprint = footprint.max(p.size_of_image);
+    }
+    if hole.kind == patch_engine::HoleKind::TailAppend {
+        footprint = footprint.max(hole.end as u64);
+    }
+    let hd = HookDescriptor {
+        entry_rva: hook.entry as u64,
+        displaced0: hook.displaced[0],
+        displaced1: hook.displaced[1],
+        resume_rva: hook.resume as u64,
+    };
+
+    // (1) `avc_denied`: two kernel shapes.
+    //     Shape A (6.6, 8-arg): `+0 = tbnz w6,#0`, `+0x24 = mov w0,#-13`, `+0x28 = ret`
+    //       -> single-instruction `b __stub_avc_denied` at `avc_rva + 0x24`.
+    //     Shape B (5.10/5.15/6.1, 9-arg): `tbnz w7,#0` within the first 16 instructions
+    //       -> entry hook via `plan_hook` to `__stub_avc_denied_v61` + `__orig_avc_denied`.
     let avc_rva = ks
         .value_of("avc_denied")
         .ok_or("kallsyms has no avc_denied")? as usize;
@@ -1029,9 +1169,8 @@ fn cmd_patch(args: &[String]) -> CmdResult {
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     };
     let avc_head = rd_insn(avc_rva)?;
-    if avc_head != 0x3700_0126 {
-        eprintln!("      note: the avc_denied entry shape differs from the expected one (0x{avc_head:08x}); skipping this auxiliary hook");
-    } else {
+    let mut avc_hooked = false;
+    if avc_head == 0x3700_0126 {
         let at24 = rd_insn(avc_rva + 0x24)?;
         let at28 = rd_insn(avc_rva + 0x28)?;
         if at24 == 0x1280_0180 && at28 == 0xD65F_03C0 {
@@ -1046,11 +1185,82 @@ fn cmd_patch(args: &[String]) -> CmdResult {
                 expect: vec![0x1280_0180],
                 patch: vec![avc_b],
             });
-        } else {
-            // Shape B: deny path merged elsewhere; this engine does not rewrite across functions—report explicitly instead of silently skipping.
-            eprintln!("      note: avc_denied+0x24 has shape 0x{at24:08x}/0x{at28:08x} (not mov -13;ret); skipping this item");
-            eprintln!("            the main hook is unaffected; supporting this item needs extra branch replay in the stub");
+            avc_hooked = true;
         }
+    } else {
+        // Shape B: `tbnz w7, #0` (`(w & 0xFFF8_001F) == 0x3700_0007`) within first 16 insns.
+        let mut has_tbnz_w7 = false;
+        for i in 0..16usize {
+            if let Ok(w) = rd_insn(avc_rva + i * 4) {
+                if (w & 0xFFF8_001F) == 0x3700_0007 {
+                    has_tbnz_w7 = true;
+                    break;
+                }
+            }
+        }
+        if has_tbnz_w7 {
+            if hook_offs.stub_avc_denied_v61 == 0 || hook_offs.orig_avc_denied == 0 {
+                return Err("stub.elf lacks __stub_avc_denied_v61 / __orig_avc_denied".into());
+            }
+            let v =
+                patch_engine::entry::judge(plain, avc_rva, mcount.as_ref().map(|t| t.as_deref()));
+            let hp = patch_engine::plan_hook(
+                "avc_denied",
+                &v,
+                hole.start + hook_offs.stub_avc_denied_v61,
+                blob.len(),
+            )?;
+            patch_engine::write_orig_trampoline(
+                &mut blob,
+                hole.start,
+                hook_offs.orig_avc_denied,
+                hp.displaced,
+                hp.resume,
+            )?;
+            extra_hooks.push(patch_engine::ExtraHookPatch {
+                name: "avc_denied".to_string(),
+                at: hp.entry,
+                expect: hp.displaced.to_vec(),
+                patch: hp.insns.to_vec(),
+            });
+            avc_hooked = true;
+        }
+    }
+    if !avc_hooked {
+        return Err(format!(
+            "unsupported avc_denied shape (head=0x{avc_head:08x}): neither Shape A nor 9-arg Shape B matched"
+        )
+        .into());
+    }
+
+    // (1b) Jump-Table CFI slowpath hook (`__cfi_slowpath` on 5.10, `__cfi_slowpath_diag` on 5.15).
+    if let patch_engine::CfiScheme::JumpTable { slowpath_sym, .. } = cfi_scheme {
+        if hook_offs.stub_cfi_slowpath == 0 || hook_offs.orig_cfi_slowpath == 0 {
+            return Err("stub.elf lacks __stub_cfi_slowpath / __orig_cfi_slowpath".into());
+        }
+        let slow_rva =
+            ks.value_of(slowpath_sym)
+                .ok_or_else(|| format!("kallsyms has no {slowpath_sym}"))? as usize;
+        let v = patch_engine::entry::judge(plain, slow_rva, mcount.as_ref().map(|t| t.as_deref()));
+        let hp = patch_engine::plan_hook(
+            slowpath_sym,
+            &v,
+            hole.start + hook_offs.stub_cfi_slowpath,
+            blob.len(),
+        )?;
+        patch_engine::write_orig_trampoline(
+            &mut blob,
+            hole.start,
+            hook_offs.orig_cfi_slowpath,
+            hp.displaced,
+            hp.resume,
+        )?;
+        extra_hooks.push(patch_engine::ExtraHookPatch {
+            name: slowpath_sym.to_string(),
+            at: hp.entry,
+            expect: hp.displaced.to_vec(),
+            patch: hp.insns.to_vec(),
+        });
     }
 
     // (2) `filename_lookup` & `do_filp_open`: hijack after `entry::judge` verification and populate stock replay trampolines.
@@ -1083,9 +1293,6 @@ fn cmd_patch(args: &[String]) -> CmdResult {
             hook_offs.stub_mmap_pgoff,
             hook_offs.orig_mmap_pgoff,
         ),
-        // Audit note: **temporarily disabled** in this revision while investigating field reports
-        // of app sluggishness after Manager starts. Controlled via `PHASEROOT_DISABLE_AVC_HOOK=1`
-        // (enabled by default; caller decides during diagnosis; see build script).
     ] {
         if stub_off == 0 || orig_off == 0 {
             eprintln!(
@@ -1130,6 +1337,86 @@ fn cmd_patch(args: &[String]) -> CmdResult {
             patch: hp.insns.to_vec(),
         });
     }
+
+    // (3) Anti-root kernel module blacklist filter (`init_module` + `finit_module`).
+    if !block_modules.is_empty() {
+        if hook_offs.block_modules == 0 {
+            eprintln!(
+                "      note: the stub provides no __block_modules slot; module blacklist writing skipped"
+            );
+        } else {
+            match patch_engine::write_block_modules(
+                &mut blob,
+                hook_offs.block_modules,
+                &block_modules,
+            ) {
+                Ok(()) => {
+                    println!("      module blacklist: {block_modules}");
+                }
+                Err(e) => {
+                    return Err(format!("writing module blacklist failed: {e}").into());
+                }
+            }
+        }
+        for (sym_name, stub_off, orig_off, hooked_label) in [
+            (
+                "__arm64_sys_init_module",
+                hook_offs.stub_init_module,
+                hook_offs.orig_init_module,
+                "__stub_init_module",
+            ),
+            (
+                "__arm64_sys_finit_module",
+                hook_offs.stub_finit_module,
+                hook_offs.orig_finit_module,
+                "__stub_finit_module",
+            ),
+        ] {
+            if stub_off == 0 || orig_off == 0 {
+                eprintln!("      note: the stub lacks {hooked_label}; skipping module blacklist hook for {sym_name}");
+                continue;
+            }
+            let rva = match ks.value_of(sym_name) {
+                Some(v) => v as usize,
+                None => {
+                    eprintln!(
+                        "      note: kallsyms has no {sym_name}; skipping module blacklist hook"
+                    );
+                    continue;
+                }
+            };
+            let v = patch_engine::entry::judge(plain, rva, mcount.as_ref().map(|t| t.as_deref()));
+            let hp = match patch_engine::plan_hook(sym_name, &v, hole.start + stub_off, blob.len())
+            {
+                Ok(hp) => hp,
+                Err(e) => {
+                    eprintln!(
+                        "      note: {sym_name} cannot be hooked ({e}); skipping module blacklist hook"
+                    );
+                    continue;
+                }
+            };
+            if let Err(e) = patch_engine::write_orig_trampoline(
+                &mut blob,
+                hole.start,
+                orig_off,
+                hp.displaced,
+                hp.resume,
+            ) {
+                eprintln!("      note: writing the stock replay trampoline for {sym_name} failed ({e}); skipping");
+                continue;
+            }
+            extra_hooks.push(patch_engine::ExtraHookPatch {
+                name: sym_name.to_string(),
+                at: hp.entry,
+                expect: hp.displaced.to_vec(),
+                patch: hp.insns.to_vec(),
+            });
+        }
+    } else if hook_offs.block_modules != 0 {
+        let _ = patch_engine::write_block_modules(&mut blob, hook_offs.block_modules, "");
+        println!("      module blacklist: disabled (empty)");
+    }
     println!(
         "      auxiliary hooks ready: {} (avc_denied+0x24 candidate @0x{:x})",
         extra_hooks.len(),
@@ -1145,11 +1432,34 @@ fn cmd_patch(args: &[String]) -> CmdResult {
             rox_patches.len()
         );
         extra_hooks.extend(rox_patches);
+    } else if hole.kind == patch_engine::HoleKind::TailAppend {
+        let (slot, rox_patches) =
+            patch_engine::rox_map::plan_tail_rox_patches(plain, &ks, &hole, blob.len())?;
+        println!(
+            "      boot-time ROX mapping: tail trampoline @0x{:x}, {} patches (memblock_reserve + map_kernel_segment + ROX)",
+            slot,
+            rox_patches.len()
+        );
+        extra_hooks.extend(rox_patches);
     }
 
     // Writable region: landing spot for payload handshake state (the `.text` hole is RX-only).
-    let scratch = patch_engine::find_scratch(&ks, patch_engine::scratch::STATE_SIZE)
-        .map_err(|e| format!("no writable region: {e}"))?;
+    let scratch = match stock_scratch {
+        Some(s) => s,
+        None => {
+            if hole.kind != patch_engine::HoleKind::TailAppend
+                || hole.end < hole.start + stub_padded + patch_engine::scratch::STATE_SIZE
+            {
+                return Err(
+                    "no writable region: stock scratch missing and TailAppend too small".into(),
+                );
+            }
+            patch_engine::Scratch {
+                start: hole.start + stub_padded,
+                end: hole.end,
+            }
+        }
+    };
     let sd = ScratchDescriptor {
         scratch_rva: scratch.start as u64,
         scratch_size: scratch.len() as u64,
@@ -1164,7 +1474,12 @@ fn cmd_patch(args: &[String]) -> CmdResult {
 
     let mut cfg = PatchConfig::placeholder();
     patch_engine::assemble(&mut cfg, &ks, &derived, footprint, Some(&hd), Some(&sd))?;
-    cfg.set_anon_inode_getfd_hash(extract_anon_inode_getfd_hash(plain, &cfg));
+    let anon_hash = if matches!(cfi_scheme, patch_engine::CfiScheme::Kcfi { .. }) {
+        extract_anon_inode_getfd_hash(plain, &cfg)
+    } else {
+        0
+    };
+    cfg.set_anon_inode_getfd_hash(anon_hash);
     cfg.set_stub_rva(hole.start as u64);
     // Early-boot trigger target: the payload cannot spawn processes, but the kernel can run one
     // helper once the data partition is mounted.
@@ -1204,6 +1519,8 @@ fn cmd_patch(args: &[String]) -> CmdResult {
     } else {
         eprintln!("      note: kallsyms has no call_usermodehelper; the early-boot trigger is unavailable");
     }
+    cfg.set_stub_fingerprint(stub_fp);
+    cfg.set_payload_version(payload_version);
     cfg.seal();
 
     // Secret fields: merge the `secrets` read earlier (its `entry_id` already drove entry selection).
@@ -1239,7 +1556,47 @@ fn cmd_patch(args: &[String]) -> CmdResult {
     // 6. Inject.
     println!("[6/6] injecting ...");
     let comp = Compression::detect(img.kernel);
-    let out = if matches!(comp, Compression::Raw) {
+    let out = if hole.kind == patch_engine::HoleKind::TailAppend {
+        // TailAppend: extend the kernel image to `hole.start + align_up(blob.len(), PAGE)`,
+        // write the stub, update ImageHeader.image_size and PE SizeOfImage to `hole.end`,
+        // then apply hooks and rebuild the boot.img.
+        let mut patched_kernel = plain.to_vec();
+        let stub_padded =
+            (blob.len() + patch_engine::hole::PAGE - 1) & !(patch_engine::hole::PAGE - 1);
+        let needed_len = hole.start + stub_padded;
+        if patched_kernel.len() < needed_len {
+            patched_kernel.resize(needed_len, 0);
+        }
+        patch_engine::inject::patch_kernel_in_hole(
+            &mut patched_kernel,
+            &blob,
+            &cfg.to_bytes(),
+            &hook,
+            hole.start,
+            (binary_size, 0),
+        )?;
+        patch_engine::apply_extra_hooks(&mut patched_kernel, 0, &extra_hooks)?;
+        // Update ImageHeader.image_size (offset 0x10, u64 LE) and PE SizeOfImage.
+        if patched_kernel.len() >= 0x18 {
+            patched_kernel[0x10..0x18].copy_from_slice(&(hole.end as u64).to_le_bytes());
+        }
+        if let Some(p) = pe::parse(plain) {
+            let pe_off = p.size_of_image_offset;
+            if pe_off + 4 <= patched_kernel.len() {
+                patched_kernel[pe_off..pe_off + 4]
+                    .copy_from_slice(&(hole.end as u32).to_le_bytes());
+            }
+        }
+        let recompressed = if matches!(comp, Compression::Raw) {
+            patched_kernel
+        } else {
+            patch_engine::image::compress(&patched_kernel, comp)?
+        };
+        let rebuilt = img
+            .rebuild_to_size(&data, &recompressed, img.ramdisk, data.len())
+            .map_err(|e| format!("repacked tail-append image exceeds original partition: {e}"))?;
+        rebuilt
+    } else if matches!(comp, Compression::Raw) {
         let mut out = patch_engine::inject_into_hole(
             &img,
             &data,
@@ -1263,18 +1620,10 @@ fn cmd_patch(args: &[String]) -> CmdResult {
         )?;
         patch_engine::apply_extra_hooks(&mut patched_kernel, 0, &extra_hooks)?;
         let recompressed = patch_engine::image::compress(&patched_kernel, comp)?;
-        let rebuilt = img.rebuild(&data, &recompressed, img.ramdisk);
-        if rebuilt.len() > data.len() {
-            return Err(format!(
-                "repacked compressed image ({} B) exceeds original partition ({} B)",
-                rebuilt.len(),
-                data.len()
-            )
-            .into());
-        }
-        let mut padded = rebuilt;
-        padded.resize(data.len(), 0);
-        padded
+        let rebuilt = img
+            .rebuild_to_size(&data, &recompressed, img.ramdisk, data.len())
+            .map_err(|e| format!("repacked compressed image exceeds original partition: {e}"))?;
+        rebuilt
     };
 
     // Write out: temp file -> read-back verify -> atomic publish.
@@ -1338,6 +1687,8 @@ fn cmd_patch(args: &[String]) -> CmdResult {
         || final_cfg.entry_id != cfg.entry_id
         || final_cfg.fast_fail_key != cfg.fast_fail_key
         || final_cfg.verify_key != cfg.verify_key
+        || final_cfg.stub_fingerprint() != cfg.stub_fingerprint()
+        || final_cfg.payload_version() != cfg.payload_version()
     {
         return Err("post-patch verification failed: embedded PatchConfig mismatch".into());
     }
@@ -1446,6 +1797,134 @@ fn cmd_patch(args: &[String]) -> CmdResult {
         }
         println!("manifest     : {mpath}");
     }
+    Ok(())
+}
+
+fn cmd_unpatch(args: &[String]) -> CmdResult {
+    let mut image_path: Option<&str> = None;
+    let mut out_path: Option<&str> = None;
+    let mut force_overwrite = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" => {
+                out_path = Some(args.get(i + 1).ok_or("--out needs a value")?);
+                i += 2;
+            }
+            "--force-overwrite" => {
+                force_overwrite = true;
+                i += 1;
+            }
+            other if other.starts_with("--") => {
+                return Err(format!("unknown option: {other}").into());
+            }
+            other => {
+                if image_path.is_some() {
+                    return Err(format!("unexpected argument: {other}").into());
+                }
+                image_path = Some(other);
+                i += 1;
+            }
+        }
+    }
+    let path = image_path.ok_or("missing image path")?;
+    let out_path = out_path.ok_or("missing --out")?;
+    let data = std::fs::read(path)?;
+    let (restored, rep) = patch_engine::unpatch_boot_image(&data)?;
+    if std::path::Path::new(out_path).exists() && !force_overwrite {
+        return Err(format!(
+            "target already exists: {out_path} (add --force-overwrite to overwrite it)"
+        )
+        .into());
+    }
+    let tmp = format!("{out_path}.tmp-{}", std::process::id());
+    std::fs::write(&tmp, &restored)?;
+    std::fs::rename(&tmp, out_path)?;
+    println!("restored {out_path} ({} B)", restored.len());
+    println!(
+        "cave 0x{:x}..0x{:x} ({} B), is_text_cave={}, hooks_restored={}, avc_restored={}, rox_reverted={}",
+        rep.stub_rva,
+        rep.stub_rva + rep.cave_len,
+        rep.cave_len,
+        rep.is_text_cave,
+        rep.hooks_restored,
+        rep.avc_restored,
+        rep.rox_reverted
+    );
+    println!("input sha256    : {}", sha256_hex(&data));
+    println!("restored sha256 : {}", sha256_hex(&restored));
+    Ok(())
+}
+
+fn cmd_ksu_check(args: &[String]) -> CmdResult {
+    let path = exactly_one(args, "ksu-check")?;
+    let data = std::fs::read(path)?;
+    let rep = patch_engine::inspect_ksu_boot(&data)?;
+    let sha = rep.stock_sha1.as_deref().unwrap_or("");
+    println!(
+        "{{\"ksu_patched\":{},\"has_init_real\":{},\"stock_sha1\":\"{}\",\"compression\":\"{}\",\"ramdisk_bytes\":{}}}",
+        rep.ksu_patched,
+        rep.has_init_real,
+        sha,
+        rep.compression,
+        rep.ramdisk_bytes
+    );
+    Ok(())
+}
+
+fn cmd_ksu_restore(args: &[String]) -> CmdResult {
+    let mut image_path: Option<&str> = None;
+    let mut out_path: Option<&str> = None;
+    let mut force_overwrite = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" => {
+                out_path = Some(args.get(i + 1).ok_or("--out needs a value")?);
+                i += 2;
+            }
+            "--force-overwrite" => {
+                force_overwrite = true;
+                i += 1;
+            }
+            other if other.starts_with("--") => {
+                return Err(format!("unknown option: {other}").into());
+            }
+            other => {
+                if image_path.is_some() {
+                    return Err(format!("unexpected argument: {other}").into());
+                }
+                image_path = Some(other);
+                i += 1;
+            }
+        }
+    }
+    let path = image_path.ok_or("missing image path")?;
+    let out_path = out_path.ok_or("missing --out")?;
+    let data = std::fs::read(path)?;
+    let (restored, rep) = patch_engine::restore_ksu_boot(&data)?;
+    if std::path::Path::new(out_path).exists() && !force_overwrite {
+        return Err(format!(
+            "target already exists: {out_path} (add --force-overwrite to overwrite it)"
+        )
+        .into());
+    }
+    let tmp = format!("{out_path}.tmp-{}", std::process::id());
+    std::fs::write(&tmp, &restored)?;
+    std::fs::rename(&tmp, out_path)?;
+    let removed_json = rep
+        .removed
+        .iter()
+        .map(|n| format!("\"{}\"", n.replace('\\', "\\\\").replace('"', "\\\"")))
+        .collect::<Vec<_>>()
+        .join(",");
+    println!(
+        "{{\"restored\":true,\"bytes\":{},\"sha256\":\"{}\",\"restored_init_real\":{},\"removed\":[{}]}}",
+        rep.bytes,
+        sha256_hex(&restored),
+        rep.restored_init_real,
+        removed_json
+    );
     Ok(())
 }
 

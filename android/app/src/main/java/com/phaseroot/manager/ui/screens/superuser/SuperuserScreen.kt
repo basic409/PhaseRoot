@@ -61,7 +61,6 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -782,9 +781,10 @@ private fun AppIconBadge(
     val reducedMotion = LocalReducedMotion.current
     val iconSizePx = with(androidx.compose.ui.platform.LocalDensity.current) { 42.dp.roundToPx() }
     val cached = remember(packageName) { iconCache.getCached(packageName) }
-    val bitmap by produceState<ImageBitmap?>(initialValue = cached, key1 = packageName) {
-        if (value == null) {
-            value = iconCache.load(packageName, sizePx = iconSizePx)
+    var bitmap by remember(packageName) { mutableStateOf<ImageBitmap?>(cached) }
+    LaunchedEffect(packageName) {
+        if (bitmap == null) {
+            bitmap = iconCache.load(packageName, sizePx = iconSizePx)
         }
     }
 

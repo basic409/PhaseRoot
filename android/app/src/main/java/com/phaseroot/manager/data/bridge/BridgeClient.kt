@@ -117,12 +117,13 @@ class TcpBridgeClient(
                 selinuxMode = json.optString("selinux_mode", "Unknown"),
                 kernelsuActive = json.optBoolean("kernelsu_active", false),
                 entryId = json.optInt("entry_id", 0),
-                bootBSha256 = json.optString("boot_b_sha256", ""),
-                initBootBSha256 = json.optString("init_boot_b_sha256", ""),
+                bootBSha256 = json.optString("boot_sha256", "").ifEmpty { json.optString("boot_b_sha256", "") },
+                initBootBSha256 = json.optString("init_boot_sha256", "").ifEmpty { json.optString("init_boot_b_sha256", "") },
                 policyCount = json.optInt("policy_count", 0),
                 moduleCount = json.optInt("module_count", 0),
             daemonReady = false,
             daemonPid = null,
+                slotSuffix = json.optString("slot_suffix", ""),
             )
         }
 

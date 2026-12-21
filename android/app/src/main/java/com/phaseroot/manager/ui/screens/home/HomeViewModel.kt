@@ -13,9 +13,17 @@ import com.phaseroot.manager.data.model.KernelStatus
 import com.phaseroot.manager.data.model.MigrationReport
 import com.phaseroot.manager.data.model.SelfTestResult
 import com.phaseroot.manager.data.repo.PhaseRootRepository
+import com.phaseroot.manager.util.BootDirectFlasher
 import com.phaseroot.manager.util.BootImageMetadata
 import com.phaseroot.manager.util.BootPatchEngine
+import com.phaseroot.manager.util.BootSlotInfo
+import com.phaseroot.manager.util.DirectRootChannel
+import com.phaseroot.manager.util.AppUpdateInfo
+import com.phaseroot.manager.util.GitHubUpdateChecker
+import com.phaseroot.manager.util.RebootMode
+import com.phaseroot.manager.util.UpdateCheckResult
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -61,7 +69,6 @@ data class DeviceTelemetry(
 data class HomeUiState(
     val isLoading: Boolean = true,
     val isRefreshing: Boolean = false,
-    val isMockMode: Boolean = false,
     val status: KernelStatus? = null,
     val enabledModuleCount: Int? = null,
     val errorCode: String? = null,
@@ -101,19 +108,58 @@ data class HomeUiState(
     /** Set on the first successful connection when an earlier root manager left files behind. */
     val migration: MigrationReport? = null,
     val isCleaningMigration: Boolean = false,
+    // Direct boot flash + KernelSU init_boot detection state
+    val showDirectFlashSheet: Boolean = false,
+    val isProbingBootSlot: Boolean = false,
+    val directRootChannelLabel: String? = null,
+    val directRootAvailable: Boolean = false,
+    val bootSlotInfo: BootSlotInfo? = null,
+    val isDirectFlashing: Boolean = false,
+    val directFlashDone: Boolean = false,
+    val directFlashStep: Int = 0,
+    val directFlashTotalSteps: Int = 5,
+    val directFlashStageTitle: String = "",
+    val directFlashError: String? = null,
+    val directFlashVerifiedSha256: String? = null,
+    val directFlashFlashedPartition: String? = null,
+    val directFlashBackupPath: String? = null,
+    val directFlashInitBootRestored: Boolean = false,
+    val directFlashInitBootMethod: String? = null,
+    val directFlashLogs: List<String> = emptyList(),
+    val directFlashRollbackAttempted: Boolean = false,
+    val directFlashRollbackSucceeded: Boolean = false,
+    val directFlashRollbackSummary: String? = null,
+    val directFlashNeedsManualRecovery: Boolean = false,
+    val directFlashRecoveryCommands: List<String> = emptyList(),
+    val confirmRebootPending: Boolean = false,
+    val confirmRestorePending: Boolean = false,
+    val restoringStockBoot: Boolean = false,
+    // Power & reboot sheet state
+    val showPowerSheet: Boolean = false,
+    val powerSheetPostFlash: Boolean = false,
+    val selectedRebootMode: RebootMode = RebootMode.NORMAL,
+    val isRebooting: Boolean = false,
+    // GitHub release update check
+    val appUpdateInfo: AppUpdateInfo? = null,
+    val appUpdateDismissed: Boolean = false,
 )
 
 class HomeViewModel(
     private val repository: PhaseRootRepository,
     private val patchEngine: BootPatchEngine,
     private val appContext: Context,
+    private val directFlasher: BootDirectFlasher = BootDirectFlasher(appContext),
 ) : ViewModel() {
 
     private var migrationChecked = false
     private var lastDaemonAutoStartMs = 0L
+    private var lastSilentDirectProbeMs = 0L
+    @Volatile
+    private var activeDirectChannel: DirectRootChannel? = null
 
     private companion object {
         const val DAEMON_AUTO_START_COOLDOWN_MS = 5_000L
+        const val DIRECT_PROBE_COOLDOWN_MS = 5_000L
     }
 
     private val _uiState = MutableStateFlow(
@@ -130,8 +176,15 @@ class HomeViewModel(
             _uiState.update { it.copy(deviceTelemetry = telemetry) }
         }
         viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching { GitHubUpdateChecker.checkLatestRelease() }.getOrNull()
+            }
+            if (result is UpdateCheckResult.Success && result.info.hasUpdate) {
+                _uiState.update { it.copy(appUpdateInfo = result.info) }
+            }
+        }
+        viewModelScope.launch {
             repository.bridgeConfig.collectLatest { config ->
-                _uiState.update { it.copy(isMockMode = config.mockMode) }
                 if (!_uiState.value.isConnecting) {
                     refresh()
                 }
@@ -166,7 +219,7 @@ class HomeViewModel(
                     is BridgeResult.Success -> {
                         var status = res.data
                         val nowMs = System.currentTimeMillis()
-                        if (!status.daemonReady && !repository.isMockMode() &&
+                        if (!status.daemonReady &&
                             nowMs - lastDaemonAutoStartMs >= DAEMON_AUTO_START_COOLDOWN_MS
                         ) {
                             lastDaemonAutoStartMs = nowMs
@@ -199,6 +252,16 @@ class HomeViewModel(
                             }
                         }
                         checkMigrationOnce()
+                        val now = System.currentTimeMillis()
+                        if (!_uiState.value.showSetupSheet &&
+                            !_uiState.value.showDirectFlashSheet &&
+                            !_uiState.value.isProbingBootSlot &&
+                            !_uiState.value.isDirectFlashing &&
+                            now - lastSilentDirectProbeMs >= DIRECT_PROBE_COOLDOWN_MS
+                        ) {
+                            lastSilentDirectProbeMs = now
+                            probeDirectFlashState(checkInitBoot = false)
+                        }
                     }
                     is BridgeResult.Error -> {
                         _uiState.update {
@@ -291,14 +354,382 @@ class HomeViewModel(
     }
 
     fun openSetupSheet(initialTabIndex: Int = 0) {
+        val tab = initialTabIndex.coerceIn(0, 1)
+        val cur = _uiState.value
         _uiState.update {
             it.copy(
                 showSetupSheet = true,
-                setupInitialTabIndex = initialTabIndex.coerceIn(0, 1),
+                setupInitialTabIndex = tab,
+                connectFeedback = null,
+                connectFeedbackOk = null,
+                directFlashDone = false,
+                directFlashVerifiedSha256 = null,
+                directFlashBackupPath = null,
+                directFlashLogs = emptyList(),
+                confirmRebootPending = false,
+                confirmRestorePending = false,
+            )
+        }
+        if (!cur.patchSecretsReady) {
+            viewModelScope.launch {
+                val ready = withContext(Dispatchers.IO) { repository.kernelSecretsRaw() != null }
+                if (ready) _uiState.update { it.copy(patchSecretsReady = true) }
+            }
+        }
+        if (tab == 1 && (cur.bootSlotInfo == null || !cur.bootSlotInfo.initBootChecked)) {
+            probeDirectFlashState(checkInitBoot = true, delayMs = 260L)
+        }
+    }
+
+    /** Probes privileged root channel (`PhaseRootKernel` or external `su`), active boot slot, and KernelSU init_boot. */
+    fun probeDirectFlashState(checkInitBoot: Boolean = true, delayMs: Long = 0L) {
+        if (_uiState.value.isProbingBootSlot || _uiState.value.isDirectFlashing) return
+        viewModelScope.launch {
+            if (delayMs > 0L) delay(delayMs)
+            if (_uiState.value.isProbingBootSlot || _uiState.value.isDirectFlashing) return@launch
+            _uiState.update { it.copy(isProbingBootSlot = true) }
+            try {
+                val (channel, slotInfo, secretsReady) = withContext(Dispatchers.IO) {
+                    val keyHex = repository.getDerivedKey64Hex()
+                    val phaseRootActive = _uiState.value.status?.kernelActive == true ||
+                        (repository.getStatus() as? BridgeResult.Success)?.data?.kernelActive == true
+                    val ch = when {
+                        phaseRootActive && keyHex.length == 64 -> DirectRootChannel.PhaseRootKernel(keyHex)
+                        else -> directFlasher.detectChannel(null)
+                    }
+                    val info = ch?.let {
+                        directFlasher.querySlotInfo(it, patchEngine, checkInitBoot = checkInitBoot).getOrNull()
+                    }
+                    val ready = _uiState.value.patchSecretsReady || repository.kernelSecretsRaw() != null
+                    Triple(ch, info, ready)
+                }
+                activeDirectChannel = channel
+                _uiState.update {
+                    it.copy(
+                        isProbingBootSlot = false,
+                        directRootAvailable = channel != null,
+                        directRootChannelLabel = channel?.label,
+                        bootSlotInfo = slotInfo,
+                        patchSecretsReady = it.patchSecretsReady || secretsReady,
+                    )
+                }
+            } finally {
+                _uiState.update { it.copy(isProbingBootSlot = false) }
+            }
+        }
+    }
+
+    fun openDirectFlashSheet() {
+        val cur = _uiState.value
+        _uiState.update {
+            it.copy(
+                showDirectFlashSheet = true,
+                showSetupSheet = false,
+                showPowerSheet = false,
+                directFlashDone = false,
+                directFlashError = null,
+                directFlashStep = 0,
+                directFlashStageTitle = "",
+                directFlashVerifiedSha256 = null,
+                directFlashBackupPath = null,
+                directFlashLogs = emptyList(),
+                directFlashRollbackAttempted = false,
+                directFlashRollbackSucceeded = false,
+                directFlashRollbackSummary = null,
+                directFlashNeedsManualRecovery = false,
+                directFlashRecoveryCommands = emptyList(),
+                confirmRebootPending = false,
+                confirmRestorePending = false,
+            )
+        }
+        if (cur.bootSlotInfo == null || !cur.bootSlotInfo.initBootChecked || !cur.patchSecretsReady) {
+            probeDirectFlashState(checkInitBoot = true, delayMs = 260L)
+        }
+    }
+
+    fun dismissDirectFlashSheet() {
+        _uiState.update { it.copy(showDirectFlashSheet = false) }
+    }
+
+    fun openPowerSheet(postFlash: Boolean = false) {
+        _uiState.update {
+            it.copy(
+                showPowerSheet = true,
+                powerSheetPostFlash = postFlash,
+                confirmRebootPending = false,
+                selectedRebootMode = RebootMode.NORMAL,
+            )
+        }
+        if (activeDirectChannel == null) {
+            probeDirectFlashState(checkInitBoot = false, delayMs = 220L)
+        }
+    }
+
+    fun openPowerSheetFromFlash() {
+        _uiState.update {
+            it.copy(
+                showDirectFlashSheet = false,
+                showPowerSheet = true,
+                powerSheetPostFlash = true,
+                confirmRebootPending = false,
+                selectedRebootMode = RebootMode.NORMAL,
+            )
+        }
+        if (activeDirectChannel == null) {
+            probeDirectFlashState(checkInitBoot = false, delayMs = 220L)
+        }
+    }
+
+    fun dismissPowerSheet() {
+        _uiState.update { it.copy(showPowerSheet = false, confirmRebootPending = false) }
+    }
+
+    fun selectRebootMode(mode: RebootMode) {
+        _uiState.update { it.copy(selectedRebootMode = mode, confirmRebootPending = false) }
+    }
+
+    fun switchPowerToConnect() {
+        _uiState.update {
+            it.copy(
+                showPowerSheet = false,
+                showSetupSheet = true,
+                setupInitialTabIndex = 0,
+                confirmRebootPending = false,
                 connectFeedback = null,
                 connectFeedbackOk = null,
             )
         }
+    }
+
+    fun switchDirectFlashToConnect() {
+        _uiState.update {
+            it.copy(
+                showDirectFlashSheet = false,
+                showSetupSheet = true,
+                setupInitialTabIndex = 0,
+                connectFeedback = null,
+                connectFeedbackOk = null,
+            )
+        }
+    }
+
+    /**
+     * One-click direct patch & flash:
+     * Reads `boot<slot>`, auto-restores KernelSU `init_boot<slot>` if patched, patches with current
+     * secrets, flashes `boot<slot>`, verifies readback SHA-256, and restores `init_boot<slot>` if needed.
+     */
+    fun startDirectPatchAndFlash(sourceBootFile: File? = null) {
+        val state = _uiState.value
+        if (state.isDirectFlashing) return
+        val channel = activeDirectChannel
+        if (channel == null) {
+            _uiState.update { it.copy(snackbarMessage = "未检测到可用的 Root 刷写通道（KernelSU/Magisk su 或 PhaseRoot 内核）") }
+            return
+        }
+        val secretsRaw = repository.kernelSecretsRaw()
+        if (secretsRaw == null) {
+            _uiState.update { it.copy(snackbarMessage = "请先在「口令连接」中输入 v1 口令并连接，派生当前密钥") }
+            return
+        }
+        val entryId = (secretsRaw[0].toInt() and 0xFF) or ((secretsRaw[1].toInt() and 0xFF) shl 8)
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isDirectFlashing = true,
+                    directFlashDone = false,
+                    directFlashStep = 0,
+                    directFlashTotalSteps = 5,
+                    directFlashStageTitle = "准备中",
+                    directFlashError = null,
+                    directFlashVerifiedSha256 = null,
+                    directFlashBackupPath = null,
+                    directFlashInitBootRestored = false,
+                    directFlashInitBootMethod = null,
+                    directFlashLogs = emptyList(),
+                    directFlashRollbackAttempted = false,
+                    directFlashRollbackSucceeded = false,
+                    directFlashRollbackSummary = null,
+                    directFlashNeedsManualRecovery = false,
+                    directFlashRecoveryCommands = emptyList(),
+                    confirmRebootPending = false,
+                    confirmRestorePending = false,
+                )
+            }
+            try {
+                directFlasher.runDirectPatchAndFlash(
+                    channel = channel,
+                    sourceBootFile = sourceBootFile,
+                    patchEngine = patchEngine,
+                    entryId = entryId,
+                    secretsName = state.patchKeyFileName ?: "当前内核密钥",
+                    secretsRaw = secretsRaw,
+                ).collect { ev ->
+                    _uiState.update { cur ->
+                        cur.copy(
+                            directFlashStep = ev.stepIndex,
+                            directFlashTotalSteps = ev.totalSteps.coerceAtLeast(1),
+                            directFlashStageTitle = ev.stageTitle,
+                            directFlashError = ev.error,
+                            directFlashLogs = cur.directFlashLogs + "[${ev.stepIndex}/${ev.totalSteps}] ${ev.stageTitle}: ${ev.logLine}",
+                            directFlashVerifiedSha256 = ev.verifiedSha256 ?: cur.directFlashVerifiedSha256,
+                            directFlashFlashedPartition = ev.flashedPartition ?: cur.directFlashFlashedPartition,
+                            directFlashBackupPath = ev.backupPath ?: cur.directFlashBackupPath,
+                            directFlashInitBootRestored = ev.initBootRestored || cur.directFlashInitBootRestored,
+                            directFlashInitBootMethod = ev.initBootRestoreMethod ?: cur.directFlashInitBootMethod,
+                            directFlashRollbackAttempted = ev.rollbackAttempted || cur.directFlashRollbackAttempted,
+                            directFlashRollbackSucceeded = ev.rollbackSucceeded || cur.directFlashRollbackSucceeded,
+                            directFlashRollbackSummary = ev.rollbackSummary ?: cur.directFlashRollbackSummary,
+                            directFlashNeedsManualRecovery = ev.needsManualRecovery || cur.directFlashNeedsManualRecovery,
+                            directFlashRecoveryCommands = if (ev.recoveryCommands.isNotEmpty()) ev.recoveryCommands else cur.directFlashRecoveryCommands,
+                            directFlashDone = ev.completed,
+                            snackbarMessage = ev.error ?: cur.snackbarMessage,
+                        )
+                    }
+                }
+                repository.invalidatePartitionHashCache()
+                refresh()
+                if (_uiState.value.directFlashDone) {
+                    probeDirectFlashState()
+                }
+            } catch (t: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        directFlashError = t.message ?: "直接刷入失败",
+                        snackbarMessage = t.message ?: "直接刷入失败",
+                        directFlashLogs = it.directFlashLogs + "失败: ${t.message ?: t.javaClass.simpleName}",
+                    )
+                }
+            } finally {
+                _uiState.update { it.copy(isDirectFlashing = false) }
+            }
+        }
+    }
+
+    /** Flashes the already-patched `patchArtifact` directly to `boot<slot>` (and restores `init_boot` if KSU-patched). */
+    fun startFlashExistingArtifact() {
+        val state = _uiState.value
+        val artifact = state.patchArtifact ?: return
+        if (state.isDirectFlashing) return
+        val channel = activeDirectChannel
+        if (channel == null) {
+            _uiState.update { it.copy(snackbarMessage = "未检测到可用的 Root 刷写通道") }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isDirectFlashing = true,
+                    directFlashDone = false,
+                    directFlashStep = 0,
+                    directFlashTotalSteps = 5,
+                    directFlashStageTitle = "准备中",
+                    directFlashError = null,
+                    directFlashVerifiedSha256 = null,
+                    directFlashLogs = emptyList(),
+                    confirmRebootPending = false,
+                )
+            }
+            try {
+                directFlasher.flashExistingArtifact(channel, artifact, patchEngine).collect { ev ->
+                    _uiState.update { cur ->
+                        cur.copy(
+                            directFlashStep = ev.stepIndex,
+                            directFlashTotalSteps = ev.totalSteps.coerceAtLeast(1),
+                            directFlashStageTitle = ev.stageTitle,
+                            directFlashError = ev.error,
+                            directFlashLogs = cur.directFlashLogs + "[${ev.stepIndex}/${ev.totalSteps}] ${ev.stageTitle}: ${ev.logLine}",
+                            directFlashVerifiedSha256 = ev.verifiedSha256 ?: cur.directFlashVerifiedSha256,
+                            directFlashFlashedPartition = ev.flashedPartition ?: cur.directFlashFlashedPartition,
+                            directFlashBackupPath = ev.backupPath ?: cur.directFlashBackupPath,
+                            directFlashInitBootRestored = ev.initBootRestored || cur.directFlashInitBootRestored,
+                            directFlashInitBootMethod = ev.initBootRestoreMethod ?: cur.directFlashInitBootMethod,
+                            directFlashRollbackAttempted = ev.rollbackAttempted || cur.directFlashRollbackAttempted,
+                            directFlashRollbackSucceeded = ev.rollbackSucceeded || cur.directFlashRollbackSucceeded,
+                            directFlashRollbackSummary = ev.rollbackSummary ?: cur.directFlashRollbackSummary,
+                            directFlashNeedsManualRecovery = ev.needsManualRecovery || cur.directFlashNeedsManualRecovery,
+                            directFlashRecoveryCommands = if (ev.recoveryCommands.isNotEmpty()) ev.recoveryCommands else cur.directFlashRecoveryCommands,
+                            directFlashDone = ev.completed,
+                            snackbarMessage = ev.error ?: cur.snackbarMessage,
+                        )
+                    }
+                }
+                repository.invalidatePartitionHashCache()
+                refresh()
+            } catch (t: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        directFlashError = t.message ?: "直接刷入失败",
+                        snackbarMessage = t.message ?: "直接刷入失败",
+                        directFlashLogs = it.directFlashLogs + "失败: ${t.message ?: t.javaClass.simpleName}",
+                    )
+                }
+            } finally {
+                _uiState.update { it.copy(isDirectFlashing = false) }
+            }
+        }
+    }
+
+    fun requestRebootDirect() {
+        if (_uiState.value.isRebooting) return
+        if (!_uiState.value.confirmRebootPending) {
+            _uiState.update { it.copy(confirmRebootPending = true, confirmRestorePending = false) }
+            return
+        }
+        val channel = activeDirectChannel ?: return
+        val mode = _uiState.value.selectedRebootMode
+        viewModelScope.launch {
+            _uiState.update { it.copy(isRebooting = true) }
+            val res = withContext(Dispatchers.IO) { directFlasher.rebootDevice(channel, mode) }
+            _uiState.update {
+                it.copy(
+                    isRebooting = false,
+                    confirmRebootPending = false,
+                    snackbarMessage = if (res.isSuccess) null else (res.exceptionOrNull()?.message ?: "重启失败"),
+                )
+            }
+        }
+    }
+
+    fun cancelRebootDirect() {
+        _uiState.update { it.copy(confirmRebootPending = false) }
+    }
+
+    fun requestRestoreStockBoot() {
+        val state = _uiState.value
+        if (!state.confirmRestorePending) {
+            _uiState.update { it.copy(confirmRestorePending = true, confirmRebootPending = false) }
+            return
+        }
+        val channel = activeDirectChannel
+        if (channel == null || state.restoringStockBoot) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(restoringStockBoot = true, confirmRestorePending = false) }
+            val res = withContext(Dispatchers.IO) { directFlasher.restoreStockBackup(channel) }
+            repository.invalidatePartitionHashCache()
+            refresh()
+            res.onSuccess { (part, sha) ->
+                _uiState.update {
+                    it.copy(
+                        restoringStockBoot = false,
+                        directFlashDone = true,
+                        directFlashVerifiedSha256 = sha,
+                        directFlashFlashedPartition = part,
+                        snackbarMessage = "已还原原厂 $part · SHA-256 ${sha.take(16)}…",
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        restoringStockBoot = false,
+                        snackbarMessage = err.message ?: "还原原厂镜像失败",
+                    )
+                }
+            }
+        }
+    }
+
+    fun cancelRestoreStockBoot() {
+        _uiState.update { it.copy(confirmRestorePending = false) }
     }
 
     fun dismissSetupSheet() {
@@ -317,7 +748,7 @@ class HomeViewModel(
     fun connectWithPrivateKey() {
         val state = _uiState.value
         val raw = state.rawKeyInput.trim()
-        if (!state.isMockMode && raw.isEmpty()) {
+        if (raw.isEmpty()) {
             _uiState.update {
                 it.copy(keyValidationError = "请输入创建凭据文件时使用的连接口令")
             }
@@ -492,7 +923,6 @@ class HomeViewModel(
                     entryId = derivedEntryId(),
                     secretsName = state.patchKeyFileName,
                     secretsRaw = secretsRaw,
-                    isMockMode = state.isMockMode,
                 ).collect { event ->
                 _uiState.update { cur ->
                     cur.copy(
@@ -558,16 +988,6 @@ class HomeViewModel(
         }
     }
 
-    fun setMockMode(enabled: Boolean) {
-        repository.setMockMode(enabled)
-        _uiState.update {
-            it.copy(
-                connectFeedback = if (enabled) "已切换至离线演示模式" else "已切换至本地实时模式",
-                connectFeedbackOk = true,
-            )
-        }
-    }
-
     fun runSelfTest() {
         if (_uiState.value.isRunningSelfTest) return
         viewModelScope.launch {
@@ -592,6 +1012,10 @@ class HomeViewModel(
                 }
             }
         }
+    }
+
+    fun dismissAppUpdateBanner() {
+        _uiState.update { it.copy(appUpdateDismissed = true) }
     }
 
     fun clearSnackbar() {

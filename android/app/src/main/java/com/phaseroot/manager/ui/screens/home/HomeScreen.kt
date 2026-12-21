@@ -4,6 +4,8 @@ package com.phaseroot.manager.ui.screens.home
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
@@ -42,6 +44,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.AdminPanelSettings
 import androidx.compose.material.icons.rounded.AutoFixHigh
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.PowerSettingsNew
+import androidx.compose.material.icons.rounded.SystemUpdateAlt
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.ContentCopy
@@ -84,11 +89,15 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.phaseroot.manager.BuildConfig
 import com.phaseroot.manager.data.model.KernelStatus
 import com.phaseroot.manager.data.model.SelfTestResult
+import com.phaseroot.manager.util.KernelUpdateState
 import com.phaseroot.manager.ui.components.AnimatedMetricText
 import com.phaseroot.manager.ui.components.KernelRingState
 import com.phaseroot.manager.ui.components.MigrationDialog
@@ -191,19 +200,87 @@ fun HomeScreen(
                         style = MaterialTheme.typography.headlineSmall,
                         color = colors.textPrimary,
                     )
-                }
-
-                if (state.isMockMode) {
                     Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = colors.statusDegraded.copy(alpha = 0.14f),
+                        shape = RoundedCornerShape(999.dp),
+                        color = colors.surface1,
+                        border = BorderStroke(1.dp, colors.outlineSubtle),
                     ) {
                         Text(
-                            text = "演示模式",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = colors.statusDegraded,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            text = "v${BuildConfig.VERSION_NAME}",
+                            style = PhaseRootMonoStyle,
+                            color = colors.textSecondary,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
                         )
+                    }
+                }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    val hasKernelUpdate = state.bootSlotInfo?.updateState == KernelUpdateState.UPDATE_AVAILABLE
+                    val directLabel = if (hasKernelUpdate) "可更新" else "刷入"
+                    Surface(
+                        onClick = viewModel::openDirectFlashSheet,
+                        shape = RoundedCornerShape(20.dp),
+                        color = if (hasKernelUpdate) {
+                            colors.statusDegraded.copy(alpha = 0.14f)
+                        } else {
+                            colors.surface1
+                        },
+                        border = BorderStroke(
+                            1.dp,
+                            if (hasKernelUpdate) {
+                                colors.statusDegraded.copy(alpha = 0.42f)
+                            } else {
+                                colors.outlineSubtle
+                            },
+                        ),
+                        modifier = Modifier
+                            .height(36.dp)
+                            .pressScale()
+                            .semantics { contentDescription = "内核刷入管理" },
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Icon(
+                                imageVector = if (hasKernelUpdate) {
+                                    Icons.Rounded.SystemUpdateAlt
+                                } else {
+                                    Icons.Rounded.AutoFixHigh
+                                },
+                                contentDescription = null,
+                                tint = if (hasKernelUpdate) colors.statusDegraded else colors.textPrimary,
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Text(
+                                text = directLabel,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (hasKernelUpdate) colors.statusDegraded else colors.textPrimary,
+                            )
+                        }
+                    }
+                    Surface(
+                        onClick = { viewModel.openPowerSheet(postFlash = false) },
+                        shape = CircleShape,
+                        color = colors.surface1,
+                        border = BorderStroke(1.dp, colors.outlineSubtle),
+                        modifier = Modifier
+                            .size(36.dp)
+                            .pressScale()
+                            .semantics { contentDescription = "电源与重启" },
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Rounded.PowerSettingsNew,
+                                contentDescription = null,
+                                tint = colors.textPrimary,
+                                modifier = Modifier.size(17.dp),
+                            )
+                        }
                     }
                 }
             }
@@ -249,6 +326,101 @@ fun HomeScreen(
                             ),
                             verticalArrangement = Arrangement.spacedBy(14.dp),
                         ) {
+                            val appUpdate = state.appUpdateInfo?.takeIf { it.hasUpdate && !state.appUpdateDismissed }
+                            if (appUpdate != null) {
+                                item(key = "app_update_card") {
+                                    val ctx = LocalContext.current
+                                    val summaryLine = appUpdate.releaseNotes.lineSequence()
+                                        .map { it.trim().trimStart('#', '-', '*', ' ') }
+                                        .firstOrNull { it.isNotEmpty() && !it.startsWith("PhaseRoot") }
+                                        ?: "点击查看 GitHub 发布说明并下载最新安装包"
+                                    Surface(
+                                        shape = RoundedCornerShape(18.dp),
+                                        color = colors.statusActive.copy(alpha = 0.10f),
+                                        border = BorderStroke(1.dp, colors.statusActive.copy(alpha = 0.38f)),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.SystemUpdateAlt,
+                                                    contentDescription = null,
+                                                    tint = colors.statusActive,
+                                                    modifier = Modifier.size(18.dp),
+                                                )
+                                                Text(
+                                                    text = "发现应用新版本 ${appUpdate.tagName}",
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    color = colors.statusActive,
+                                                    modifier = Modifier.weight(1f),
+                                                )
+                                                Surface(
+                                                    onClick = viewModel::dismissAppUpdateBanner,
+                                                    shape = CircleShape,
+                                                    color = colors.surface1,
+                                                    modifier = Modifier.size(26.dp),
+                                                ) {
+                                                    Box(contentAlignment = Alignment.Center) {
+                                                        Icon(
+                                                            imageVector = Icons.Rounded.Close,
+                                                            contentDescription = "忽略本次更新提示",
+                                                            tint = colors.textSecondary,
+                                                            modifier = Modifier.size(14.dp),
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                            Text(
+                                                text = summaryLine,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = colors.textSecondary,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            ) {
+                                                Button(
+                                                    onClick = {
+                                                        val target = appUpdate.apkDownloadUrl ?: appUpdate.htmlUrl
+                                                        runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(target))) }
+                                                    },
+                                                    modifier = Modifier.weight(1f).height(38.dp).pressScale(),
+                                                    shape = RoundedCornerShape(11.dp),
+                                                    colors = ButtonDefaults.buttonColors(
+                                                        containerColor = colors.statusActive,
+                                                        contentColor = colors.onPrimary,
+                                                    ),
+                                                ) {
+                                                    Text("下载更新", style = MaterialTheme.typography.labelMedium)
+                                                }
+                                                Surface(
+                                                    onClick = {
+                                                        runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(appUpdate.htmlUrl))) }
+                                                    },
+                                                    shape = RoundedCornerShape(11.dp),
+                                                    color = colors.surface1,
+                                                    border = BorderStroke(1.dp, colors.outlineSubtle),
+                                                    modifier = Modifier.weight(0.7f).height(38.dp).pressScale(),
+                                                ) {
+                                                    Box(contentAlignment = Alignment.Center) {
+                                                        Text("发布详情", style = MaterialTheme.typography.labelMedium, color = colors.textPrimary)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             if (isExpandedWidth) {
                                 item(key = "tablet_bento") {
                                     Row(
@@ -264,6 +436,7 @@ fun HomeScreen(
                                                 HeroKernelCard(
                                                     state = state,
                                                     onOpenSetup = viewModel::openSetupSheet,
+                                                    onOpenDirectFlash = viewModel::openDirectFlashSheet,
                                                     onRefresh = viewModel::refresh,
                                                     onToggleHashes = viewModel::togglePartitionHashes,
                                                 )
@@ -293,6 +466,7 @@ fun HomeScreen(
                                         HeroKernelCard(
                                             state = state,
                                             onOpenSetup = viewModel::openSetupSheet,
+                                            onOpenDirectFlash = viewModel::openDirectFlashSheet,
                                             onRefresh = viewModel::refresh,
                                             onToggleHashes = viewModel::togglePartitionHashes,
                                         )
@@ -327,7 +501,6 @@ fun HomeScreen(
             initialTabIndex = state.setupInitialTabIndex,
             onUpdateRawKey = viewModel::updateRawKey,
             onConnectWithPrivateKey = viewModel::connectWithPrivateKey,
-            onToggleMockMode = viewModel::setMockMode,
             onPickBootImage = viewModel::pickBootImage,
             onPickExistingKeyFile = viewModel::pickExistingKeyFile,
             onCreateKeyFileForPatch = viewModel::createKeyFileForPatch,
@@ -335,7 +508,33 @@ fun HomeScreen(
             onExportPatchedImage = viewModel::exportPatchedImage,
             onExportImageInspection = viewModel::exportImageInspection,
             onExportKeyFile = viewModel::exportGeneratedKeyFile,
+            onFlashExistingArtifact = viewModel::startFlashExistingArtifact,
+            onProbeDirectFlash = { viewModel.probeDirectFlashState(checkInitBoot = true, delayMs = 0L) },
             onDismiss = viewModel::dismissSetupSheet,
+        )
+    }
+
+    if (state.showDirectFlashSheet) {
+        DirectFlashSheet(
+            state = state,
+            onStartDirectPatchAndFlash = { viewModel.startDirectPatchAndFlash(null) },
+            onProbeDirectFlash = { viewModel.probeDirectFlashState(checkInitBoot = true, delayMs = 0L) },
+            onOpenPowerAfterFlash = viewModel::openPowerSheetFromFlash,
+            onRequestRestoreStockBoot = viewModel::requestRestoreStockBoot,
+            onCancelRestoreStockBoot = viewModel::cancelRestoreStockBoot,
+            onSwitchToConnect = viewModel::switchDirectFlashToConnect,
+            onDismiss = viewModel::dismissDirectFlashSheet,
+        )
+    }
+
+    if (state.showPowerSheet) {
+        PowerActionSheet(
+            state = state,
+            onSelectRebootMode = viewModel::selectRebootMode,
+            onRequestReboot = viewModel::requestRebootDirect,
+            onCancelReboot = viewModel::cancelRebootDirect,
+            onSwitchToConnect = viewModel::switchPowerToConnect,
+            onDismiss = viewModel::dismissPowerSheet,
         )
     }
 }
@@ -345,6 +544,7 @@ fun HomeScreen(
 private fun HeroKernelCard(
     state: HomeUiState,
     onOpenSetup: (Int) -> Unit,
+    onOpenDirectFlash: () -> Unit,
     onRefresh: () -> Unit,
     onToggleHashes: () -> Unit,
     modifier: Modifier = Modifier,
@@ -358,6 +558,7 @@ private fun HeroKernelCard(
         state.errorCode == "EACCES" || state.errorCode == "EPERM" -> KernelRingState.ERROR
         else -> KernelRingState.DEGRADED
     }
+    val ringAnimate = !state.showSetupSheet && !state.showDirectFlashSheet && !state.showPowerSheet
 
     val ambientTint = when (ringState) {
         KernelRingState.ACTIVE -> colors.statusActive
@@ -373,10 +574,10 @@ private fun HeroKernelCard(
     }
 
     val subtitleText = when {
-        status != null && status.kernelActive -> "点击管理连接口令，或修补 boot.img"
-        status != null -> "点击输入口令，或先修补镜像"
+        status != null && status.kernelActive -> "点击输入口令，或直接修补并刷入 ${status.bootPartitionName}"
+        status != null -> "点击输入口令，或先修补镜像并直接刷入 ${status.bootPartitionName}"
         state.errorMessage != null -> state.errorMessage
-        else -> "点击输入口令连接，或预检 boot.img"
+        else -> "点击输入口令连接，或直接修补并刷入镜像"
     }
 
     val borderColorState = animateColorAsState(
@@ -392,9 +593,6 @@ private fun HeroKernelCard(
     Surface(
         modifier = modifier
             .fillMaxWidth()
-            .then(
-                if (reducedMotion) Modifier else Modifier.animateContentSize(MotionSpecs.SheetContentSpring),
-            )
             .drawWithContent {
                 drawContent()
                 val strokePx = 1.dp.toPx()
@@ -461,7 +659,7 @@ private fun HeroKernelCard(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        StatusPulseRing(state = ringState, size = 58.dp)
+                        StatusPulseRing(state = ringState, size = 58.dp, animate = ringAnimate)
                         Spacer(modifier = Modifier.width(14.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             AnimatedContent(
@@ -528,6 +726,31 @@ private fun HeroKernelCard(
                                 label = if (status.kernelsuActive) "KernelSU 运行中" else "独立运行",
                                 tint = if (status.kernelsuActive) colors.statusDegraded else colors.statusMuted,
                             )
+                            when (state.bootSlotInfo?.updateState) {
+                                KernelUpdateState.UPDATE_AVAILABLE -> {
+                                    Surface(
+                                        onClick = onOpenDirectFlash,
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = colors.statusDegraded.copy(alpha = 0.14f),
+                                        border = BorderStroke(1.dp, colors.statusDegraded.copy(alpha = 0.36f)),
+                                        modifier = Modifier.pressScale(),
+                                    ) {
+                                        Text(
+                                            text = "内核镜像可更新 · v${BuildConfig.VERSION_NAME}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = colors.statusDegraded,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                        )
+                                    }
+                                }
+                                KernelUpdateState.UP_TO_DATE -> {
+                                    StatusBadge(
+                                        label = "镜像已同步 · v${BuildConfig.VERSION_NAME}",
+                                        tint = colors.statusActive,
+                                    )
+                                }
+                                else -> Unit
+                            }
                         }
                     }
 
@@ -587,16 +810,18 @@ private fun HeroKernelCard(
                             exit = if (reducedMotion) {
                                 fadeOut(tween(MotionSpecs.REDUCED_FADE_MS))
                             } else {
-                                fadeOut(MotionSpecs.standardTween(130)) +
-                                    shrinkVertically(MotionSpecs.drawerTween(200))
+                                fadeOut(MotionSpecs.fastExitTween()) +
+                                    shrinkVertically(MotionSpecs.fastExitTween(MotionSpecs.EXIT_SHRINK_MS))
                             },
                         ) {
                             Column(
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
                                 modifier = Modifier.padding(top = 4.dp),
                             ) {
-                                HashCopyRow(label = "boot_b", value = status.bootBSha256)
-                                HashCopyRow(label = "init_boot_b", value = status.initBootBSha256)
+                                HashCopyRow(label = status.bootPartitionName, value = status.bootBSha256)
+                                if (status.initBootBSha256.isNotBlank()) {
+                                    HashCopyRow(label = status.initBootPartitionName, value = status.initBootBSha256)
+                                }
                             }
                         }
                     }

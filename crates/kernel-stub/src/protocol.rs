@@ -23,7 +23,7 @@
 //! code in the cave and are copied to the writable region on first use. Host unit tests can thus
 //! run directly by constructing a `State`.
 
-use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering};
 
 use crypto_kern::{hmac_sha256, TAG_LEN};
 
@@ -791,6 +791,20 @@ pub const fn restored_securebits(orig: u32) -> u32 {
 ///
 /// Returns whether a reference was dropped.
 pub fn drop_shared_refcount(usage: &AtomicI64) -> bool {
+    let mut cur = usage.load(Ordering::Acquire);
+    loop {
+        if cur <= 1 {
+            return false;
+        }
+        match usage.compare_exchange_weak(cur, cur - 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
+/// 32-bit variant of [`drop_shared_refcount`] for Linux 5.10/5.15/6.1 `atomic_t` `cred.usage`.
+pub fn drop_shared_refcount_i32(usage: &AtomicI32) -> bool {
     let mut cur = usage.load(Ordering::Acquire);
     loop {
         if cur <= 1 {
@@ -1794,6 +1808,18 @@ mod tests {
         // A counter already at zero (a bug elsewhere) must not wrap around.
         let zero = AtomicI64::new(0);
         assert!(!drop_shared_refcount(&zero));
+        assert_eq!(zero.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn shared_refcount_i32_is_never_dropped_below_one() {
+        let usage = AtomicI32::new(2);
+        assert!(drop_shared_refcount_i32(&usage));
+        assert_eq!(usage.load(Ordering::Acquire), 1);
+        assert!(!drop_shared_refcount_i32(&usage));
+        assert_eq!(usage.load(Ordering::Acquire), 1);
+        let zero = AtomicI32::new(0);
+        assert!(!drop_shared_refcount_i32(&zero));
         assert_eq!(zero.load(Ordering::Acquire), 0);
     }
 

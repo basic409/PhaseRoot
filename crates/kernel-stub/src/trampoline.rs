@@ -379,6 +379,104 @@ __stub_avc_denied:
     ret
     .size  __stub_avc_denied, . - __stub_avc_denied
 
+    // 9-arg SELinux AVC allow hook for Linux 5.10/5.15/6.1 (`avc_denied` Shape B):
+    // x0=state, w1=ssid, w2=tsid, w3=tclass, w4=requested, x5=driver, w6=xperm, w7=flags, [sp]=avd
+    .globl __stub_avc_denied_v61
+    .type  __stub_avc_denied_v61,%function
+    .p2align 4
+__stub_avc_denied_v61:
+    .inst  0xd503245f                  // bti c
+    tbnz   w7, #0, __orig_avc_denied   // AVC_STRICT -> fast pass-through
+    mrs    x16, daif
+    msr    daifset, #2
+    stp    x29, x30, [sp, #-16]!
+    mov    x29, sp
+    stp    x16, x18, [sp, #-16]!
+    stp    x0, x1, [sp, #-16]!
+    stp    x2, x3, [sp, #-16]!
+    stp    x4, x5, [sp, #-16]!
+    stp    x6, x7, [sp, #-16]!
+    // 6 pairs = 96 B pushed -> 9th arg `avd` is at [sp, #96].
+    mov    w0, w1                      // ssid
+    mov    w1, w2                      // tsid
+    mov    w2, w3                      // tclass
+    mov    w3, w4                      // requested
+    mov    w4, w7                      // flags
+    ldr    x5, [sp, #96]               // avd
+    bl     rust_avc_denied
+    cbnz   w0, .Lavc61_orig
+    add    sp, sp, #64
+    ldp    x16, x18, [sp], #16
+    ldp    x29, x30, [sp], #16
+    msr    daif, x16
+    ret
+.Lavc61_orig:
+    ldp    x6, x7, [sp], #16
+    ldp    x4, x5, [sp], #16
+    ldp    x2, x3, [sp], #16
+    ldp    x0, x1, [sp], #16
+    ldp    x16, x18, [sp], #16
+    ldp    x29, x30, [sp], #16
+    msr    daif, x16
+    b      __orig_avc_denied
+    .size  __stub_avc_denied_v61, . - __stub_avc_denied_v61
+
+    .globl __orig_avc_denied
+    .type  __orig_avc_denied,%function
+    .p2align 4
+__orig_avc_denied:
+    .inst  0xd503245f                  // bti c
+    .inst  0xd503201f                  // nop
+    .inst  0xd503201f                  // nop
+    .inst  0x14000000                  // b .
+    .size  __orig_avc_denied, . - __orig_avc_denied
+
+    // LLVM Jump-Table CFI slowpath allowlist (Linux 5.10 `__cfi_slowpath` / 5.15 `__cfi_slowpath_diag`).
+    // x0 = 64-bit type ID, x1 = target function pointer, x2 = diag info.
+    // Allows only `(callback_unlocked_ioctl, id0)` and `(callback_release, id1)`; everything
+    // else falls through to the stock slowpath replay trampoline.
+    .p2align 3
+    .globl __cfi_allow_ids
+__cfi_allow_ids:
+    .quad  0                           // [0]: unlocked_ioctl 64-bit CFI type ID
+    .quad  0                           // [8]: release 64-bit CFI type ID
+    .size  __cfi_allow_ids, 16
+
+    .globl __stub_cfi_slowpath
+    .type  __stub_cfi_slowpath,%function
+    .p2align 4
+__stub_cfi_slowpath:
+    .inst  0xd503245f                  // bti c
+    adr    x9, __cfi_allow_ids
+    adr    x10, callback_unlocked_ioctl
+    cmp    x1, x10
+    b.ne   .Lcfi_chk_rel
+    ldr    x11, [x9]
+    cbz    x11, __orig_cfi_slowpath
+    cmp    x0, x11
+    b.ne   __orig_cfi_slowpath
+    ret
+.Lcfi_chk_rel:
+    adr    x10, callback_release
+    cmp    x1, x10
+    b.ne   __orig_cfi_slowpath
+    ldr    x11, [x9, #8]
+    cbz    x11, __orig_cfi_slowpath
+    cmp    x0, x11
+    b.ne   __orig_cfi_slowpath
+    ret
+    .size  __stub_cfi_slowpath, . - __stub_cfi_slowpath
+
+    .globl __orig_cfi_slowpath
+    .type  __orig_cfi_slowpath,%function
+    .p2align 4
+__orig_cfi_slowpath:
+    .inst  0xd503245f                  // bti c
+    .inst  0xd503201f                  // nop
+    .inst  0xd503201f                  // nop
+    .inst  0x14000000                  // b .
+    .size  __orig_cfi_slowpath, . - __orig_cfi_slowpath
+
     // `filename_lookup` entry hook: fast-path checks `struct filename->name` prefix;
     // otherwise falls through to the stock replay trampoline.
     .globl __stub_filename_lookup
@@ -752,5 +850,57 @@ __orig_mmap_pgoff:
     .inst  0xd503201f                  // nop
     .inst  0x14000000                  // b .
     .size  __orig_mmap_pgoff, . - __orig_mmap_pgoff
+
+    // Entry hook dispatch for `__arm64_sys_init_module` / `__arm64_sys_finit_module`.
+    // Plan produces `adr x10,#8; b stub`, so disassemble/emulate: stub does `bti c; adr x1, __orig_*;`
+    // and Rust gets `x0=regs, x1=orig_va, x2=saved_x18`.
+    .globl __stub_init_module
+    .type  __stub_init_module,%function
+    .p2align 4
+__stub_init_module:
+    .inst  0xd503245f                  // bti c
+    adr    x1, __orig_init_module
+    b      .Lmod_load_common
+    .size  __stub_init_module, . - __stub_init_module
+
+    .globl __stub_finit_module
+    .type  __stub_finit_module,%function
+    .p2align 4
+__stub_finit_module:
+    .inst  0xd503245f                  // bti c
+    adr    x1, __orig_finit_module
+.Lmod_load_common:
+    mrs    x16, daif
+    msr    daifset, #2
+    stp    x29, x30, [sp, #-16]!
+    mov    x29, sp
+    stp    x16, x18, [sp, #-16]!
+    mov    x2, x18                     // arg2 = saved_x18
+    bl     rust_sys_module_load        // x0=regs, x1=orig_va, x2=saved_x18 -> i64
+    ldp    x16, x18, [sp], #16
+    ldp    x29, x30, [sp], #16
+    msr    daif, x16
+    ret
+    .size  __stub_finit_module, . - __stub_finit_module
+
+    .globl __orig_init_module
+    .type  __orig_init_module,%function
+    .p2align 4
+__orig_init_module:
+    .inst  0xd503245f                  // bti c
+    .inst  0xd503201f                  // nop
+    .inst  0xd503201f                  // nop
+    .inst  0x14000000                  // b .
+    .size  __orig_init_module, . - __orig_init_module
+
+    .globl __orig_finit_module
+    .type  __orig_finit_module,%function
+    .p2align 4
+__orig_finit_module:
+    .inst  0xd503245f                  // bti c
+    .inst  0xd503201f                  // nop
+    .inst  0xd503201f                  // nop
+    .inst  0x14000000                  // b .
+    .size  __orig_finit_module, . - __orig_finit_module
 "#
 );

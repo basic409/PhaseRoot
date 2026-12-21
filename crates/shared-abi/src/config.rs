@@ -235,6 +235,18 @@ const CRED_RVA_AT: usize = FILEIO_RVA_AT + 24;
 /// Offset inside `reserved` for the KDF profile tag (1 B).
 const KDF_PROFILE_AT: usize = CRED_RVA_AT + 16;
 
+/// Offset inside `reserved` for the 2-byte payload version (`u16` LE, 0 = legacy/unrecorded).
+///
+/// Stores the Manager `versionCode` that patched the image so HomeScreen can flag an image update
+/// whenever the app version and flashed image payload version diverge.
+const PAYLOAD_VERSION_AT: usize = 110;
+
+/// Offset inside `reserved` for the 8-byte kernel-stub SHA-256 fingerprint (LE `u64`).
+///
+/// Stores the first 8 bytes (big-endian) of `SHA-256(stub.bin)` so the Manager can
+/// determine whether the installed kernel payload matches the APK's bundled `stub.bin`.
+const STUB_FP_AT: usize = 112;
+
 /// KDF profile not recorded (legacy config block).
 pub const KDF_PROFILE_LEGACY: u8 = 0;
 /// Manager-compatible PBKDF2-HMAC-SHA256 + HKDF-like HMAC expansion (`prctl key config`).
@@ -292,11 +304,11 @@ pub struct PatchConfig {
     pub offsets: [u16; OFF_SLOTS],
     /// Reserved bytes (zero-filled beyond structured descriptors).
     ///
-    /// The leading 108 bytes carry the descriptors accessed through this struct's accessor methods:
+    /// The leading 120 bytes carry the descriptors accessed through this struct's accessor methods:
     /// [`HookDescriptor`] (0..24), [`ScratchDescriptor`] (24..40), the `anon_inode_getfd` kCFI
     /// hash (40..44), `stub_rva` (44..52), `call_usermodehelper` (52..60), `printk` (60..68),
-    /// the file I/O triple (68..92), the cred-helper pair (92..108), and `kdf_profile` (108).
-    /// Bytes 109..120 must be 0.
+    /// the file I/O triple (68..92), the cred-helper pair (92..108), `kdf_profile` (108),
+    /// zero padding (109..112), and `stub_fingerprint` (112..120).
     pub reserved: [u8; 120],
 }
 
@@ -624,6 +636,50 @@ impl PatchConfig {
     pub fn set_kdf_profile(&mut self, profile: u8) {
         if let Some(dst) = self.reserved.get_mut(KDF_PROFILE_AT) {
             *dst = profile;
+        }
+    }
+
+    /// Read the 8-byte kernel-stub fingerprint (first 8 bytes of `SHA-256(stub.bin)`, big-endian).
+    ///
+    /// Returns `0` for legacy images patched before this field existed.
+    pub fn stub_fingerprint(&self) -> u64 {
+        let mut bytes = [0u8; 8];
+        for (i, dst) in bytes.iter_mut().enumerate() {
+            if let Some(&b) = self.reserved.get(STUB_FP_AT + i) {
+                *dst = b;
+            }
+        }
+        u64::from_le_bytes(bytes)
+    }
+
+    /// Write the 8-byte kernel-stub fingerprint.
+    pub fn set_stub_fingerprint(&mut self, fp: u64) {
+        let bytes = fp.to_le_bytes();
+        for (i, b) in bytes.iter().enumerate() {
+            if let Some(dst) = self.reserved.get_mut(STUB_FP_AT + i) {
+                *dst = *b;
+            }
+        }
+    }
+
+    /// Read the 2-byte payload version (`u16` LE; 0 = legacy/unrecorded).
+    pub fn payload_version(&self) -> u16 {
+        let mut bytes = [0u8; 2];
+        for (i, dst) in bytes.iter_mut().enumerate() {
+            if let Some(&b) = self.reserved.get(PAYLOAD_VERSION_AT + i) {
+                *dst = b;
+            }
+        }
+        u16::from_le_bytes(bytes)
+    }
+
+    /// Write the 2-byte payload version.
+    pub fn set_payload_version(&mut self, ver: u16) {
+        let bytes = ver.to_le_bytes();
+        for (i, b) in bytes.iter().enumerate() {
+            if let Some(dst) = self.reserved.get_mut(PAYLOAD_VERSION_AT + i) {
+                *dst = *b;
+            }
         }
     }
 

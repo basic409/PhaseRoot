@@ -60,6 +60,7 @@ fun StatusPulseRing(
     state: KernelRingState,
     modifier: Modifier = Modifier,
     size: Dp = 56.dp,
+    animate: Boolean = true,
 ) {
     val colors = PhaseRootThemeTokens.colors
     val reducedMotion = LocalReducedMotion.current
@@ -79,7 +80,7 @@ fun StatusPulseRing(
         label = "status_ring_color",
     )
 
-    val isActiveAnimated = state == KernelRingState.ACTIVE && !reducedMotion && tabVisible
+    val isActiveAnimated = state == KernelRingState.ACTIVE && !reducedMotion && tabVisible && animate
 
     Box(
         modifier = modifier.size(size),

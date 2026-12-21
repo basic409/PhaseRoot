@@ -6,7 +6,6 @@ import android.content.Context
 import kotlinx.coroutines.launch
 import java.io.File
 import com.phaseroot.manager.data.bridge.DirectKernelBridgeClient
-import com.phaseroot.manager.data.bridge.MockBridgeClient
 import com.phaseroot.manager.data.bridge.TokenStore
 import com.phaseroot.manager.data.repo.PhaseRootRepository
 import com.phaseroot.manager.util.AppIconCache
@@ -34,11 +33,9 @@ class AppContainer(application: Application) {
         // Identity verification uses PackageManager: confirm package still exists, UID unchanged, and signature unchanged before replaying grants.
         appContext = application.applicationContext,
     )
-    val mockClient: MockBridgeClient = MockBridgeClient(application)
     val repository: PhaseRootRepository = PhaseRootRepository(
         tokenStore = tokenStore,
         directClient = directClient,
-        mockClient = mockClient,
     )
     val packageLoader: AppPackageLoader = AppPackageLoader(application)
     val appIconCache: AppIconCache = AppIconCache(application)

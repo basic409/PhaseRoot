@@ -51,7 +51,10 @@ import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FileOpen
 import androidx.compose.material.icons.rounded.FileUpload
 import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.SaveAlt
+import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.VpnKey
@@ -99,10 +102,12 @@ import com.phaseroot.manager.ui.motion.MotionSpecs
 import com.phaseroot.manager.ui.theme.PhaseRootMonoStyle
 import com.phaseroot.manager.ui.theme.PhaseRootThemeTokens
 import com.phaseroot.manager.util.BootImageMetadata
+import kotlinx.coroutines.launch
+import androidx.compose.runtime.rememberCoroutineScope
 
 enum class SetupSheetTab(val label: String) {
     CONNECT("口令连接"),
-    PATCH("镜像"),
+    PATCH("离线修补"),
 }
 
 private enum class InlineKeyPanelState {
@@ -122,7 +127,6 @@ fun KernelSetupSheet(
     initialTabIndex: Int = 0,
     onUpdateRawKey: (String) -> Unit,
     onConnectWithPrivateKey: () -> Unit,
-    onToggleMockMode: (Boolean) -> Unit,
     onPickBootImage: (Uri) -> Unit,
     onPickExistingKeyFile: (Uri) -> Unit,
     onCreateKeyFileForPatch: (String) -> Unit,
@@ -130,6 +134,8 @@ fun KernelSetupSheet(
     onExportPatchedImage: (Uri) -> Unit,
     onExportImageInspection: (Uri, BootImageMetadata) -> Unit,
     onExportKeyFile: (Uri) -> Unit,
+    onFlashExistingArtifact: () -> Unit,
+    onProbeDirectFlash: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val colors = PhaseRootThemeTokens.colors
@@ -138,6 +144,11 @@ fun KernelSetupSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var activeTab by remember(initialTabIndex) {
         mutableStateOf(SetupSheetTab.entries.getOrElse(initialTabIndex) { SetupSheetTab.CONNECT })
+    }
+    LaunchedEffect(activeTab) {
+        if (activeTab == SetupSheetTab.PATCH) {
+            onProbeDirectFlash()
+        }
     }
 
     val bootPicker = rememberLauncherForActivityResult(
@@ -172,21 +183,27 @@ fun KernelSetupSheet(
         contentColor = colors.textPrimary,
         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
     ) {
-        val bodyMod = if (reducedMotion) {
-            Modifier.fillMaxWidth()
-        } else {
-            Modifier
-                .fillMaxWidth()
-                .animateContentSize(MotionSpecs.SheetContentSpring)
-        }
-
         Column(
-            modifier = bodyMod
+            modifier = Modifier
+                .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp)
                 .navigationBarsPadding()
                 .padding(bottom = 24.dp),
         ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 2.dp, bottom = 12.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(width = 36.dp, height = 4.dp)
+                        .clip(CircleShape)
+                        .background(colors.outlineSubtle),
+                )
+            }
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -249,7 +266,6 @@ fun KernelSetupSheet(
                         context = context,
                         onUpdateRawKey = onUpdateRawKey,
                         onConnect = onConnectWithPrivateKey,
-                        onToggleMockMode = onToggleMockMode,
                     )
                     SetupSheetTab.PATCH -> BootPatchTab(
                         state = state,
@@ -267,6 +283,7 @@ fun KernelSetupSheet(
                             val name = state.patchBootMeta?.displayName ?: "boot.img"
                             exportBootPicker.launch("phaseroot_patched_$name")
                         },
+                        onFlashExistingArtifact = onFlashExistingArtifact,
                     )
                 }
             }
@@ -280,7 +297,6 @@ private fun PrivateKeyConnectTab(
     context: Context,
     onUpdateRawKey: (String) -> Unit,
     onConnect: () -> Unit,
-    onToggleMockMode: (Boolean) -> Unit,
 ) {
     val colors = PhaseRootThemeTokens.colors
     val reducedMotion = LocalReducedMotion.current
@@ -380,8 +396,8 @@ private fun PrivateKeyConnectTab(
 
         AnimatedVisibility(
             visible = state.connectFeedback != null,
-            enter = fadeIn(MotionSpecs.standardTween(180)) + expandVertically(MotionSpecs.drawerTween(220)),
-            exit = fadeOut(MotionSpecs.standardTween(120)) + shrinkVertically(MotionSpecs.drawerTween(180)),
+            enter = fadeIn(MotionSpecs.standardTween(160)) + expandVertically(MotionSpecs.drawerTween(190)),
+            exit = fadeOut(MotionSpecs.fastExitTween()) + shrinkVertically(MotionSpecs.fastExitTween(MotionSpecs.EXIT_SHRINK_MS)),
         ) {
             state.connectFeedback?.let { msg ->
                 val tint = if (state.connectFeedbackOk == true) colors.statusActive else colors.statusDanger
@@ -400,33 +416,6 @@ private fun PrivateKeyConnectTab(
                 }
             }
         }
-
-        HorizontalDivider(color = colors.outlineSubtle, thickness = 1.dp)
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "离线演示模式",
-                    style = MaterialTheme.typography.titleSmall,
-                    color = colors.textPrimary,
-                )
-                Text(
-                    text = "未连接真机内核时，使用内置模拟数据预览界面",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = colors.textSecondary,
-                )
-            }
-            Spacer(modifier = Modifier.width(12.dp))
-            PhaseRootSwitch(
-                checked = state.isMockMode,
-                onCheckedChange = onToggleMockMode,
-                activeTrackColor = colors.primary,
-                contentDescriptionText = "切换离线演示模式",
-            )
-        }
     }
 }
 
@@ -441,6 +430,7 @@ private fun BootPatchTab(
     onStartPatch: () -> Unit,
     onExportReport: (BootImageMetadata) -> Unit,
     onExportBoot: () -> Unit,
+    onFlashExistingArtifact: () -> Unit,
 ) {
     val colors = PhaseRootThemeTokens.colors
     val reducedMotion = LocalReducedMotion.current
@@ -461,13 +451,16 @@ private fun BootPatchTab(
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         BootPatchProgressStepper(
-            hasBoot = state.patchBootMeta?.isValidAndroidBoot == true,
+            hasBoot = state.patchBootMeta?.isValidAndroidBoot == true || state.bootSlotInfo != null,
             hasKey = state.patchSecretsReady || state.patchKeyFileName != null,
-            isPatching = state.isPatching,
-            isPatched = state.patchCompleted,
+            isPatching = state.isPatching || state.isDirectFlashing,
+            isPatched = state.patchCompleted || state.directFlashDone,
         )
 
-        // Step 1: Select boot.img
+        // Compact post-patch shortcut only; direct flash status/CTA lives in DirectFlashSheet.
+        val slotInfo = state.bootSlotInfo
+
+        // Step 1: Select stock boot.img
         Surface(
             onClick = onPickBoot,
             shape = RoundedCornerShape(16.dp),
@@ -493,7 +486,7 @@ private fun BootPatchTab(
                 Column(modifier = Modifier.weight(1f)) {
                     val meta = state.patchBootMeta
                     Text(
-                        text = meta?.displayName ?: "选择原厂 boot.img / init_boot.img",
+                        text = meta?.displayName ?: "选择原厂 boot.img",
                         style = MaterialTheme.typography.titleSmall,
                         color = colors.textPrimary,
                         maxLines = 1,
@@ -647,7 +640,7 @@ private fun BootPatchTab(
                         Spacer(modifier = Modifier.width(12.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = state.patchKeyFileName ?: "添加或创建密钥文件",
+                                text = state.patchKeyFileName ?: if (state.patchSecretsReady) "当前已连接密钥（一键复用）" else "添加或创建密钥文件",
                                 style = MaterialTheme.typography.titleSmall,
                                 color = colors.textPrimary,
                                 maxLines = 1,
@@ -834,7 +827,6 @@ private fun BootPatchTab(
 
         val canPatch = state.patchBootMeta?.isValidAndroidBoot == true &&
             (state.patchKeyFileName != null || state.patchSecretsReady) &&
-            !state.isMockMode &&
             !state.isPatching
         Button(
             onClick = onStartPatch,
@@ -934,52 +926,78 @@ private fun BootPatchTab(
             enter = fadeIn(MotionSpecs.standardTween(200)) + expandVertically(MotionSpecs.drawerTween(240)),
             exit = fadeOut(MotionSpecs.standardTween(120)) + shrinkVertically(MotionSpecs.drawerTween(180)),
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                OutlinedButton(
-                    onClick = {
-                        val cmd = state.patchCliCommand ?: return@OutlinedButton
-                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        cm.setPrimaryClip(ClipData.newPlainText("patch-engine", cmd))
-                        copiedCmd = true
-                    },
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(46.dp)
-                        .pressScale(),
-                    shape = RoundedCornerShape(14.dp),
-                    border = BorderStroke(1.dp, colors.outlineSubtle),
-                ) {
-                    Icon(
-                        imageVector = if (copiedCmd) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(text = if (copiedCmd) "已复制命令" else "复制命令")
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (state.directRootAvailable) {
+                    val slotLabel = state.bootSlotInfo?.bootPartitionName ?: "boot"
+                    Button(
+                        onClick = onFlashExistingArtifact,
+                        enabled = !state.isDirectFlashing,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(46.dp)
+                            .pressScale(enabled = !state.isDirectFlashing),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = colors.statusActive,
+                            contentColor = colors.onPrimary,
+                        ),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.AutoFixHigh,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(text = "直接刷入 $slotLabel")
+                    }
                 }
-
-                Button(
-                    onClick = onExportBoot,
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(46.dp)
-                        .pressScale(),
-                    shape = RoundedCornerShape(14.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = colors.primary,
-                        contentColor = colors.onPrimary,
-                    ),
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.SaveAlt,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(text = "导出镜像")
+                    OutlinedButton(
+                        onClick = {
+                            val cmd = state.patchCliCommand ?: return@OutlinedButton
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            cm.setPrimaryClip(ClipData.newPlainText("patch-engine", cmd))
+                            copiedCmd = true
+                        },
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(46.dp)
+                            .pressScale(),
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, colors.outlineSubtle),
+                    ) {
+                        Icon(
+                            imageVector = if (copiedCmd) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(text = if (copiedCmd) "已复制命令" else "复制命令")
+                    }
+
+                    Button(
+                        onClick = onExportBoot,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(46.dp)
+                            .pressScale(),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = colors.primary,
+                            contentColor = colors.onPrimary,
+                        ),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.SaveAlt,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(text = "导出镜像")
+                    }
                 }
             }
         }

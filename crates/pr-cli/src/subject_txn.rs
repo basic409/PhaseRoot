@@ -176,6 +176,15 @@ pub struct Intent {
     pub txn: String,
 }
 
+/// Strict binary flag parser: only literal `0` or `1` is accepted; any other value is corrupt.
+fn parse_strict_bool(v: &str) -> Option<bool> {
+    match v {
+        "0" => Some(false),
+        "1" => Some(true),
+        _ => None,
+    }
+}
+
 impl Intent {
     fn to_line(&self) -> String {
         format!(
@@ -206,7 +215,7 @@ impl Intent {
                 "gen" => gen = v.parse::<u64>().ok(),
                 "table" => table = v.parse::<u32>().ok(),
                 "uid" => uid = v.parse::<u32>().ok(),
-                "on" => on = v.parse::<u8>().ok().map(|b| b != 0),
+                "on" => on = parse_strict_bool(v),
                 "phase" => phase = Some(v.to_string()),
                 "before" => before = Some(v.to_string()),
                 "at" => at = v.parse::<u64>().ok(),
@@ -273,6 +282,10 @@ impl Receipt {
 /// line from the allowlist withholds a grant, but dropping it from the tree-deny table *grants*
 /// the management tree to that subject, and a commit rewrites the list from what was read here.
 pub fn read_uids(path: &Path) -> Result<Vec<u32>, String> {
+    #[cfg(test)]
+    if faults::fail_read(path) {
+        return Err(format!("injected: read {} failed", path.display()));
+    }
     match std::fs::read_to_string(path) {
         Ok(text) => parse_uids(path, &text),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
@@ -635,7 +648,7 @@ pub fn read_receipts(state_dir: &Path) -> Result<Vec<Receipt>, String> {
             get("gen").and_then(|v| v.parse::<u64>().ok()),
             get("table").and_then(|v| v.parse::<u32>().ok()),
             get("uid").and_then(|v| v.parse::<u32>().ok()),
-            get("on").and_then(|v| v.parse::<u64>().ok()),
+            get("on").and_then(|v| parse_strict_bool(&v)),
             get("at").and_then(|v| v.parse::<u64>().ok()),
         );
         match parsed {
@@ -643,7 +656,7 @@ pub fn read_receipts(state_dir: &Path) -> Result<Vec<Receipt>, String> {
                 gen,
                 table,
                 uid,
-                on: on != 0,
+                on,
                 disk: get("disk").unwrap_or_default(),
                 runtime: get("runtime").unwrap_or_default(),
                 at,
@@ -683,6 +696,7 @@ mod faults {
     // test's injected failure into every other test's commit.
     thread_local! {
         static FAIL_DIR_SYNC_FOR: RefCell<Option<String>> = const { RefCell::new(None) };
+        static FAIL_READ_FOR: RefCell<Option<String>> = const { RefCell::new(None) };
         static FAIL_RECEIPT: Cell<bool> = const { Cell::new(false) };
     }
 
@@ -698,6 +712,15 @@ mod faults {
         FAIL_DIR_SYNC_FOR.with(|f| f.borrow().as_deref() == Some(name.as_str()))
     }
 
+    /// Whether reading a subject table for this file name must fail.
+    pub fn fail_read(path: &std::path::Path) -> bool {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        FAIL_READ_FOR.with(|f| f.borrow().as_deref() == Some(name.as_str()))
+    }
+
     /// Whether the terminal receipt write must fail.
     pub fn receipt() -> bool {
         FAIL_RECEIPT.with(|f| f.get())
@@ -708,6 +731,11 @@ mod faults {
         FAIL_DIR_SYNC_FOR.with(|f| *f.borrow_mut() = Some(name.to_string()));
     }
 
+    /// Injects a read failure for one table file name on this thread.
+    pub fn set_fail_read_for(name: &str) {
+        FAIL_READ_FOR.with(|f| *f.borrow_mut() = Some(name.to_string()));
+    }
+
     /// Injects a receipt-write failure on this thread.
     pub fn set_receipt(on: bool) {
         FAIL_RECEIPT.with(|f| f.set(on));
@@ -716,6 +744,7 @@ mod faults {
     /// Clears every injected fault.
     pub fn clear() {
         FAIL_DIR_SYNC_FOR.with(|f| *f.borrow_mut() = None);
+        FAIL_READ_FOR.with(|f| *f.borrow_mut() = None);
         set_receipt(false);
     }
 }
@@ -979,52 +1008,75 @@ where
             // Accepted but unobservable. The durable half must not keep the intended change: a table
             // replayed on the next boot is not allowed to carry a state nobody could confirm. It
             // goes to the conservative side, the record stays, and reconciliation is by txn.
-            let conservative = conservative_membership(spec.table, on);
-            let mut safe = spec.list().unwrap_or_default();
-            safe.retain(|v| *v != uid);
-            if conservative {
-                safe.push(uid);
+            match compensate_conservative(spec, &dir, uid, on, gen, &mut intent, "runtime_unknown")
+            {
+                CompensateOutcome::Written => {
+                    let _ = append_receipt(&dir, &receipt("conservative", "unverified"));
+                    Ok(Outcome {
+                        gen,
+                        disk: "conservative".into(),
+                        runtime: "unverified".into(),
+                        message: format!(
+                            "{} subject {uid}: the kernel offered no read-back ({why}); the durable layer now holds conservative content (write ok), record kept, only the conservative direction until confirmed (gen={gen} txn={txn})",
+                            spec.label
+                        ),
+                    })
+                }
+                CompensateOutcome::ReadFailed(read_err) => {
+                    let _ = append_receipt(&dir, &receipt("read_failed", "unverified"));
+                    Err(CommitError::Unconfirmed {
+                        gen,
+                        message: format!(
+                            "{} subject {uid}: the kernel offered no read-back ({why}) and table read-back failed ({read_err}); refused to rewrite table to preserve existing entries, replay.block set, record kept (gen={gen} txn={txn})",
+                            spec.label
+                        ),
+                    })
+                }
+                CompensateOutcome::WriteFailed(err) => {
+                    let _ = append_receipt(&dir, &receipt("conservative_failed", "unverified"));
+                    Err(CommitError::Unconfirmed {
+                        gen,
+                        message: format!(
+                            "{} subject {uid}: the kernel offered no read-back ({why}) and conservative write failed ({err}); replay.block set, record kept (gen={gen} txn={txn})",
+                            spec.label
+                        ),
+                    })
+                }
             }
-            safe.sort_unstable();
-            let wrote = write_uids(&spec.file, gen, &safe);
-            intent.phase = "runtime_unknown".into();
-            let _ = record_intent(&dir, &intent);
-            let _ = write_gen(&dir, gen);
-            let _ = append_receipt(&dir, &receipt("conservative", "unverified"));
-            Ok(Outcome {
-                gen,
-                disk: "conservative".into(),
-                runtime: "unverified".into(),
-                message: format!(
-                    "{} subject {uid}: the kernel offered no read-back ({why}); the durable layer now holds conservative content (write {}), record kept, only the conservative direction until confirmed (gen={gen} txn={txn})",
-                    spec.label,
-                    if wrote.is_ok() { "ok" } else { "failed" }
-                ),
-            })
         }
         RuntimeOutcome::Mismatch { observed } => {
             // The kernel accepted the write but reads the opposite membership. Put the durable half
             // on the conservative side and keep the record: neither "unchanged" nor "committed" is
             // true here.
-            let conservative = conservative_membership(spec.table, on);
-            let mut safe = spec.list().unwrap_or_default();
-            safe.retain(|v| *v != uid);
-            if conservative {
-                safe.push(uid);
+            match compensate_conservative(spec, &dir, uid, on, gen, &mut intent, "mismatch") {
+                CompensateOutcome::Written => {
+                    let _ = append_receipt(&dir, &receipt("conservative", "mismatch"));
+                    Err(CommitError::Unconfirmed {
+                        gen,
+                        message: format!(
+                            "kernel read-back does not match the write direction (expected {on}, read {observed}): switched to conservative content (write ok), record kept"
+                        ),
+                    })
+                }
+                CompensateOutcome::ReadFailed(read_err) => {
+                    let _ = append_receipt(&dir, &receipt("read_failed", "mismatch"));
+                    Err(CommitError::Unconfirmed {
+                        gen,
+                        message: format!(
+                            "kernel read-back does not match the write direction (expected {on}, read {observed}), and table read-back failed ({read_err}): refused to rewrite table to preserve existing entries, replay.block set, record kept"
+                        ),
+                    })
+                }
+                CompensateOutcome::WriteFailed(err) => {
+                    let _ = append_receipt(&dir, &receipt("conservative_failed", "mismatch"));
+                    Err(CommitError::Unconfirmed {
+                        gen,
+                        message: format!(
+                            "kernel read-back does not match the write direction (expected {on}, read {observed}), and conservative write failed ({err}): replay.block set, record kept"
+                        ),
+                    })
+                }
             }
-            safe.sort_unstable();
-            let wrote = write_uids(&spec.file, gen, &safe);
-            intent.phase = "mismatch".into();
-            let _ = record_intent(&dir, &intent);
-            let _ = write_gen(&dir, gen);
-            let _ = append_receipt(&dir, &receipt("conservative", "mismatch"));
-            Err(CommitError::Unconfirmed {
-                gen,
-                message: format!(
-                    "kernel read-back does not match the write direction (expected {on}, read {observed}): switched to conservative content (write {}), record kept",
-                    if wrote.is_ok() { "ok" } else { "failed" }
-                ),
-            })
         }
         RuntimeOutcome::Refused(why) => {
             // Roll the durable half back: an unconfirmed change must not be left on disk where the
@@ -1041,25 +1093,88 @@ where
             }
             // The rollback did not close either. Keep the subject on the conservative side and keep
             // the record: nothing may re-grant it until this is reconciled.
-            let conservative = conservative_membership(spec.table, on);
-            let mut safe = spec.list().unwrap_or_default();
+            match compensate_conservative(spec, &dir, uid, on, gen, &mut intent, "conservative") {
+                CompensateOutcome::Written => {
+                    let _ = append_receipt(&dir, &receipt("conservative", "refused"));
+                    Err(CommitError::Unconfirmed {
+                        gen,
+                        message: format!(
+                            "the kernel rejected this change and the durable restore failed ({why}; conservative content write ok): subject {uid} stays denied until confirmed"
+                        ),
+                    })
+                }
+                CompensateOutcome::ReadFailed(read_err) => {
+                    let _ = append_receipt(&dir, &receipt("read_failed", "refused"));
+                    Err(CommitError::Unconfirmed {
+                        gen,
+                        message: format!(
+                            "the kernel rejected this change ({why}) and table read-back failed ({read_err}); refused to rewrite table to preserve existing entries, replay.block set, record kept"
+                        ),
+                    })
+                }
+                CompensateOutcome::WriteFailed(err) => {
+                    let _ = append_receipt(&dir, &receipt("conservative_failed", "refused"));
+                    Err(CommitError::Unconfirmed {
+                        gen,
+                        message: format!(
+                            "the kernel rejected this change ({why}) and conservative write failed ({err}): replay.block set, record kept"
+                        ),
+                    })
+                }
+            }
+        }
+    }
+}
+
+enum CompensateOutcome {
+    Written,
+    ReadFailed(String),
+    WriteFailed(String),
+}
+
+/// Applies conservative membership only when the current list was actually read back, and verifies
+/// the written list before reporting success. A read failure never rewrites the table: for the
+/// tree-deny table, treating an unreadable list as empty would silently drop every other UID and
+/// widen tree access.
+fn compensate_conservative(
+    spec: &Spec,
+    dir: &Path,
+    uid: u32,
+    on: bool,
+    gen: u64,
+    intent: &mut Intent,
+    phase: &str,
+) -> CompensateOutcome {
+    let conservative = conservative_membership(spec.table, on);
+    match spec.list() {
+        Err(read_err) => {
+            let _ = write_replay_block(dir, "subject-table-readback-failed");
+            intent.phase = "read_failed".into();
+            let _ = record_intent(dir, intent);
+            let _ = write_gen(dir, gen);
+            CompensateOutcome::ReadFailed(read_err)
+        }
+        Ok(mut safe) => {
             safe.retain(|v| *v != uid);
             if conservative {
                 safe.push(uid);
             }
             safe.sort_unstable();
             let wrote = write_uids(&spec.file, gen, &safe);
-            intent.phase = "conservative".into();
-            let _ = record_intent(&dir, &intent);
-            let _ = write_gen(&dir, gen);
-            let _ = append_receipt(&dir, &receipt("conservative", "refused"));
-            Err(CommitError::Unconfirmed {
-                gen,
-                message: format!(
-                    "the kernel rejected this change and the durable restore failed ({why}; conservative content write {}): subject {uid} stays denied until confirmed",
-                    if wrote.is_ok() { "ok" } else { "failed" }
-                ),
-            })
+            let verified = wrote.is_ok() && spec.list().map(|v| v == safe) == Ok(true);
+            intent.phase = phase.into();
+            let _ = record_intent(dir, intent);
+            let _ = write_gen(dir, gen);
+            if verified {
+                CompensateOutcome::Written
+            } else {
+                let _ = write_replay_block(dir, "subject-table-conservative-write-failed");
+                let err_msg = match wrote {
+                    Ok(()) => "read-back mismatch after conservative write".to_string(),
+                    Err(e) => e,
+                };
+                CompensateOutcome::WriteFailed(err_msg)
+            }
         }
     }
 }
@@ -1482,5 +1597,75 @@ mod tests {
         assert!(normalize_tables(&dir).unwrap().is_empty());
         // Missing tables are left missing.
         assert!(!Spec::new(&dir, TABLE_VIEW).unwrap().file.exists());
+    }
+
+    #[test]
+    fn rejects_non_binary_on_values_in_intent_and_receipt() {
+        for bad in ["2", "255"] {
+            let dir = scratch(&format!("strict-on-{bad}"));
+            let txn_body = format!(
+                "gen=1 table=3 uid=10001 on={bad} phase=prepared before=deadbeefdeadbeef at=1 txn=t1\n"
+            );
+            write_raw(&dir.join(TXN_FILE), &txn_body);
+            let err = read_intents(&dir).expect_err("on must be 0 or 1");
+            assert!(err.contains("corrupt"), "{err}");
+            // Commit must refuse to proceed or consume the corrupt intent record.
+            let spec = Spec::new(&dir, TABLE_TREE).unwrap();
+            write_raw(&spec.file, "10001\n10002\n");
+            assert!(commit(&spec, 10001, true, || RuntimeOutcome::Confirmed).is_err());
+            assert_eq!(
+                std::fs::read_to_string(dir.join(TXN_FILE)).unwrap(),
+                txn_body
+            );
+            assert!(reclaim_closed_intents(&dir).is_err());
+
+            let receipt_body = format!(
+                "gen=1 table=3 uid=10001 on={bad} disk=committed runtime=confirmed at=1 txn=t1\n"
+            );
+            write_raw(&dir.join(RECEIPT_FILE), &receipt_body);
+            let rerr = read_receipts(&dir).expect_err("receipt on must be 0 or 1");
+            assert!(rerr.contains("corrupt"), "{rerr}");
+            assert_eq!(
+                std::fs::read_to_string(dir.join(RECEIPT_FILE)).unwrap(),
+                receipt_body
+            );
+        }
+    }
+
+    #[test]
+    fn tree_deny_readback_failure_during_compensation_preserves_other_uids() {
+        type OutcomeFactory = fn() -> RuntimeOutcome;
+        let cases: [(&str, OutcomeFactory); 3] = [
+            ("unverified", || {
+                RuntimeOutcome::Unverified("kernel read-back unsupported".into())
+            }),
+            ("mismatch", || RuntimeOutcome::Mismatch { observed: false }),
+            ("refused", || RuntimeOutcome::Refused("rc=-22".into())),
+        ];
+        for (tag, make_outcome) in cases {
+            let dir = scratch(&format!("tree-readback-{tag}"));
+            let spec = Spec::new(&dir, TABLE_TREE).unwrap();
+            write_raw(&spec.file, "10001\n10002\n10003\n");
+            let err = commit(&spec, 10001, false, || {
+                faults::set_fail_read_for("tree.deny");
+                make_outcome()
+            })
+            .expect_err("readback failure must not report success");
+            faults::clear();
+            assert!(
+                matches!(err, CommitError::Unconfirmed { .. }),
+                "{tag}: {err:?}"
+            );
+            assert!(
+                dir.join(REPLAY_BLOCK_FILE).is_file(),
+                "{tag}: replay.block must be set"
+            );
+            let intents = read_intents(&dir).unwrap();
+            assert_eq!(intents.len(), 1, "{tag}: intent must stay");
+            // Other tree-deny UIDs must never be wiped by an unreadable read-back.
+            let after = spec.list().unwrap();
+            assert!(after.contains(&10002), "{tag}: lost 10002 in {after:?}");
+            assert!(after.contains(&10003), "{tag}: lost 10003 in {after:?}");
+        }
     }
 }

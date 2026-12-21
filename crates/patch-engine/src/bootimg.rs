@@ -459,6 +459,83 @@ impl<'a> BootImage<'a> {
         out.extend_from_slice(self.trailing);
         out
     }
+
+    /// Repack with new `kernel` / `ramdisk` payloads into exactly `target_len` bytes,
+    /// preserving any 64-byte `AVBf` footer pinned at the end of the original partition
+    /// and absorbing payload growth from the trailing zero slack before it.
+    pub fn rebuild_to_size(
+        &self,
+        original: &[u8],
+        kernel: &[u8],
+        ramdisk: &[u8],
+        target_len: usize,
+    ) -> Result<Vec<u8>, BootError> {
+        const PAGE: usize = 4096;
+        let pad = self.header.padding;
+        if original.len() < self.header.header_size + pad {
+            return Err(BootError::Truncated {
+                need: self.header.header_size + pad,
+                have: original.len(),
+            });
+        }
+        let paged_layout = self.header.padding > 0 || self.kernel_pad > 0;
+        let kernel_start_new = self.header.header_size + pad;
+        let kernel_end_new = kernel_start_new + kernel.len();
+        let has_tail = !ramdisk.is_empty() || self.header.signature_size > 0;
+        let kernel_pad = if paged_layout && has_tail {
+            align_up(kernel_end_new, PAGE) - kernel_end_new
+        } else {
+            0
+        };
+        let ramdisk_end_new = kernel_end_new + kernel_pad + ramdisk.len();
+        let ramdisk_pad =
+            if self.header.signature_size == 0 || (!paged_layout && self.ramdisk_pad == 0) {
+                0
+            } else {
+                align_up(ramdisk_end_new, PAGE) - ramdisk_end_new
+            };
+
+        // Split trailing region into (mid, optional 64-byte AVBf footer).
+        let (trail_mid, avb_footer) = if self.trailing.len() >= 64
+            && &self.trailing[self.trailing.len() - 64..self.trailing.len() - 60] == b"AVBf"
+        {
+            let split = self.trailing.len() - 64;
+            (&self.trailing[..split], &self.trailing[split..])
+        } else {
+            (self.trailing, &[][..])
+        };
+        let live_len = trail_mid.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+        let trail_live = &trail_mid[..live_len];
+
+        let prefix_len = self.header.header_size
+            + pad
+            + kernel.len()
+            + kernel_pad
+            + ramdisk.len()
+            + ramdisk_pad
+            + self.boot_signature.len();
+        let need = prefix_len + trail_live.len() + avb_footer.len();
+        if need > target_len {
+            return Err(BootError::Truncated {
+                need,
+                have: target_len,
+            });
+        }
+        let mut out = Vec::with_capacity(target_len);
+        out.extend_from_slice(&original[..self.header.header_size]);
+        out[8..12].copy_from_slice(&(kernel.len() as u32).to_le_bytes());
+        out[12..16].copy_from_slice(&(ramdisk.len() as u32).to_le_bytes());
+        out.resize(out.len() + pad, 0);
+        out.extend_from_slice(kernel);
+        out.resize(out.len() + kernel_pad, 0);
+        out.extend_from_slice(ramdisk);
+        out.resize(out.len() + ramdisk_pad, 0);
+        out.extend_from_slice(self.boot_signature);
+        out.extend_from_slice(trail_live);
+        out.resize(target_len - avb_footer.len(), 0);
+        out.extend_from_slice(avb_footer);
+        Ok(out)
+    }
 }
 
 #[cfg(test)]
@@ -741,5 +818,29 @@ mod tests {
         let again = BootImage::parse(&out).unwrap();
         assert_eq!(again.kernel_pad, 0);
         assert!(again.ramdisk.is_empty());
+    }
+
+    #[test]
+    fn rebuild_to_size_absorbs_growth_and_preserves_avb_footer() {
+        let mut raw = synth_padded(4, &arm64_image(0x2000), &[]);
+        raw.resize(raw.len() + 0x10000 + 64, 0);
+        let avb_off = raw.len() - 64;
+        raw[avb_off..avb_off + 4].copy_from_slice(b"AVBf");
+        let img = BootImage::parse(&raw).unwrap();
+
+        // Grow kernel by 0x4000 bytes: must fit in slack, keep exact partition length,
+        // and pin AVBf at the end.
+        let grown = img
+            .rebuild_to_size(&raw, &arm64_image(0x6000), &[], raw.len())
+            .expect("grow should fit");
+        assert_eq!(grown.len(), raw.len());
+        assert_eq!(&grown[grown.len() - 64..grown.len() - 60], b"AVBf");
+
+        // Shrink back to original kernel length: zero slack restored, AVBf intact.
+        let restored = img
+            .rebuild_to_size(&raw, &arm64_image(0x2000), &[], raw.len())
+            .expect("shrink should succeed");
+        assert_eq!(restored.len(), raw.len());
+        assert_eq!(&restored[restored.len() - 64..restored.len() - 60], b"AVBf");
     }
 }

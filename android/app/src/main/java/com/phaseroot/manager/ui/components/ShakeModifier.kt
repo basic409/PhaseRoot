@@ -827,6 +827,7 @@ fun PhaseRootSnackbarHost(
             .padding(
                 start = 24.dp,
                 end = 24.dp,
+                top = 8.dp,
                 bottom = if (isExpandedWidth) 20.dp else 94.dp,
             ),
     ) { snackbarData ->
@@ -836,7 +837,7 @@ fun PhaseRootSnackbarHost(
                 enterAnim.snapTo(1f)
             } else {
                 enterAnim.snapTo(0f)
-                enterAnim.animateTo(1f, MotionSpecs.SmoothSpring)
+                enterAnim.animateTo(1f, MotionSpecs.standardTween(200))
             }
         }
 
@@ -844,12 +845,10 @@ fun PhaseRootSnackbarHost(
             modifier = Modifier
                 .fillMaxWidth()
                 .graphicsLayer {
+                    clip = false
                     val p = enterAnim.value
                     alpha = p.coerceIn(0f, 1f)
                     translationY = (1f - p) * slidePx
-                    val s = 0.94f + 0.06f * p
-                    scaleX = s
-                    scaleY = s
                 },
             contentAlignment = Alignment.BottomCenter,
         ) {
@@ -857,7 +856,7 @@ fun PhaseRootSnackbarHost(
                 shape = SnackbarCapsuleShape,
                 color = if (colors.isDark) Color(0xFF27272A) else Color(0xFF18181B),
                 border = BorderStroke(1.dp, Color.White.copy(alpha = 0.08f)),
-                shadowElevation = 6.dp,
+                shadowElevation = 0.dp,
                 tonalElevation = 0.dp,
             ) {
                 Row(

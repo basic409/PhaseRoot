@@ -28,7 +28,15 @@ data class KernelStatus(
     val daemonReady: Boolean = false,
     /** Daemon PID; null if not running. */
     val daemonPid: Int? = null,
+    /** Active A/B slot suffix (e.g. "_a", "_b", or "" for non-A/B devices). */
+    val slotSuffix: String = "",
 ) {
+    val bootPartitionName: String
+        get() = "boot$slotSuffix"
+
+    val initBootPartitionName: String
+        get() = "init_boot$slotSuffix"
+
     val entryLabel: String
         get() = when (entryId) {
             3 -> "3 (syslog)"
@@ -336,7 +344,6 @@ data class BridgeConfig(
     val port: Int = 18421,
     val hasToken: Boolean = false,
     val tokenMaskedPreview: String = "",
-    val mockMode: Boolean = false,
 )
 
 @Immutable

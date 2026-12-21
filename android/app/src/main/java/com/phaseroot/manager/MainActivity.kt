@@ -183,6 +183,15 @@ private fun PhaseRootRootShell(container: AppContainer) {
     val reducedMotion = LocalReducedMotion.current
     val density = LocalDensity.current
     val slideOffsetPx = with(density) { MotionSpecs.TabSlideOffset.roundToPx() }
+    val bottomScrimBrush = remember(colors.surface0) {
+        Brush.verticalGradient(
+            colors = listOf(
+                Color.Transparent,
+                colors.surface0.copy(alpha = 0.88f),
+                colors.surface0,
+            )
+        )
+    }
 
     BoxWithConstraints(
         modifier = Modifier
@@ -249,15 +258,7 @@ private fun PhaseRootRootShell(container: AppContainer) {
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
                         .height(110.dp)
-                        .background(
-                            Brush.verticalGradient(
-                                colors = listOf(
-                                    Color.Transparent,
-                                    colors.surface0.copy(alpha = 0.88f),
-                                    colors.surface0,
-                                )
-                            )
-                        ),
+                        .background(bottomScrimBrush),
                 )
 
                 FloatingCapsuleDock(
@@ -301,14 +302,6 @@ private fun AnimatedTabContent(
     var previousTab by remember { mutableStateOf<PhaseRootTab?>(null) }
     var transitionDirection by remember { mutableIntStateOf(1) }
     val transitionProgress = remember { Animatable(1f) }
-
-    // Pre-mount Superuser tab quietly after initial frame so the very first tap is instant
-    LaunchedEffect(Unit) {
-        kotlinx.coroutines.delay(420L)
-        if (PhaseRootTab.SUPERUSER !in visitedTabs) {
-            visitedTabs = visitedTabs + PhaseRootTab.SUPERUSER
-        }
-    }
 
     LaunchedEffect(selectedTab, reducedMotion) {
         if (selectedTab !in visitedTabs) {
@@ -448,10 +441,10 @@ private fun FloatingCapsuleDock(
             .fillMaxWidth()
             .height(58.dp),
         shape = RoundedCornerShape(29.dp),
-        color = colors.surface1.copy(alpha = 0.96f),
+        color = colors.surface1,
         border = BorderStroke(1.dp, colors.outlineSubtle),
         tonalElevation = 0.dp,
-        shadowElevation = if (colors.isDark) 14.dp else 8.dp,
+        shadowElevation = if (colors.isDark) 0.dp else 4.dp,
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
             // Subtle top-rim specular bevel for floating hardware-dock depth
@@ -703,7 +696,6 @@ private fun RailKernelStatusBadge(homeVm: HomeViewModel) {
     }
     val statusLabel = when {
         kernelActive -> "已激活"
-        homeState.isMockMode -> "演示"
         isError -> "鉴权"
         else -> "离线"
     }

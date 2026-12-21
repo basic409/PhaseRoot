@@ -58,12 +58,6 @@ class TokenStore(context: Context) {
         return pair
     }
 
-    fun setMockMode(enabled: Boolean) {
-        val _unused = enabled
-        prefs.edit().putBoolean(KEY_MOCK_MODE, false).apply()
-        _bridgeConfig.value = _bridgeConfig.value.copy(mockMode = false)
-    }
-
     fun setThemeMode(mode: ThemeMode) {
         prefs.edit().putString(KEY_THEME_MODE, mode.name).apply()
         _appPreferences.value = readAppPreferences()
@@ -77,13 +71,11 @@ class TokenStore(context: Context) {
     private fun readBridgeConfig(): BridgeConfig {
         val key64 = prefs.getString(KEY_DERIVED_64HEX, "")?.trim().orEmpty()
         val hasValidKey = decodeHexToken(key64) != null
-        val mockMode = false
         return BridgeConfig(
             host = DEFAULT_HOST,
             port = DEFAULT_PORT,
             hasToken = hasValidKey,
             tokenMaskedPreview = if (hasValidKey) "已配置" else "",
-            mockMode = mockMode,
         )
     }
 
@@ -104,7 +96,6 @@ class TokenStore(context: Context) {
 
         private const val KEY_RAW_PRIVATE = "raw_private_key"
         private const val KEY_DERIVED_64HEX = "derived_key_64hex"
-        private const val KEY_MOCK_MODE = "mock_mode"
         private const val KEY_THEME_MODE = "theme_mode"
         private const val KEY_REDUCED_MOTION = "reduced_motion"
 

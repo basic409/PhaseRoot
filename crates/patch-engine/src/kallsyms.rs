@@ -334,6 +334,82 @@ fn markers_before(payload: &[u8], token_table_at: usize) -> Vec<(usize, usize)> 
     out
 }
 
+/// Fallback scan for `markers` when another table (such as Linux 6.1/6.2+ `kallsyms_seqs_of_names`,
+/// 3 or 4 bytes per symbol) sits between `kallsyms_markers` and `kallsyms_token_table`.
+///
+/// Scans 4-byte aligned offsets in `[lo..hi)` for maximal strictly-increasing `u32` arrays
+/// starting with `0` (`cnt >= min_cnt`, step `< 0x20000`, `last < start`).
+fn find_markers_in_range(
+    payload: &[u8],
+    lo: usize,
+    hi: usize,
+    min_cnt: usize,
+) -> Vec<(usize, usize)> {
+    const MAX_STEP: u32 = 0x20000;
+    let mut out = Vec::new();
+    let end = hi.min(payload.len());
+    let mut q = lo & !3;
+    while q + min_cnt * 4 <= end {
+        if rd_u32(payload, q) != Some(0) {
+            q += 4;
+            continue;
+        }
+        let (Some(v1), Some(v2), Some(v3), Some(v4)) = (
+            rd_u32(payload, q + 4),
+            rd_u32(payload, q + 8),
+            rd_u32(payload, q + 12),
+            rd_u32(payload, q + 16),
+        ) else {
+            break;
+        };
+        if v1 == 0
+            || v1 >= MAX_STEP
+            || v2 <= v1
+            || v2 - v1 >= MAX_STEP
+            || v3 <= v2
+            || v3 - v2 >= MAX_STEP
+            || v4 <= v3
+            || v4 - v3 >= MAX_STEP
+        {
+            q += 4;
+            continue;
+        }
+        let mut prev = v4;
+        let mut cnt = 5usize;
+        while cnt < MAX_MARKERS && q + (cnt + 1) * 4 <= end {
+            let Some(nv) = rd_u32(payload, q + cnt * 4) else {
+                break;
+            };
+            if nv > prev && nv - prev < MAX_STEP {
+                prev = nv;
+                cnt += 1;
+            } else {
+                break;
+            }
+        }
+        if cnt >= min_cnt && (prev as usize) < q {
+            out.push((q, cnt));
+            q += cnt * 4;
+        } else {
+            q += 4;
+        }
+    }
+    out
+}
+
+/// Search for `markers` in a window before `token_table_at`, falling back to the full payload.
+fn find_markers_nearby(payload: &[u8], token_table_at: usize) -> Vec<(usize, usize)> {
+    let lo = token_table_at.saturating_sub(0x400_000);
+    let mut hits = find_markers_in_range(payload, lo, token_table_at, 32);
+    if hits.is_empty() {
+        hits = find_markers_in_range(payload, lo, token_table_at, MIN_MARKERS);
+    }
+    if hits.is_empty() {
+        hits = find_markers_in_range(payload, 0, payload.len(), 32);
+    }
+    hits
+}
+
 /// Decoded token table.
 struct Tokens {
     table: Vec<u8>,
@@ -546,13 +622,16 @@ impl Kallsyms {
         // Run `markers_align` (zero allocations) before decoding names so wrong starts fail
         // immediately on the first marker without allocating thousands of `String`s.
         let mut solutions: Vec<(usize, usize, usize, usize, usize, Vec<KallSym>)> = Vec::new();
+        type Solutions = Vec<(usize, usize, usize, usize, usize, Vec<KallSym>)>;
         let mut saw_markers = false;
-        for &(token_table_at, token_index_at) in &pairs {
-            let Some(tokens) = build_tokens(payload, token_table_at, token_index_at) else {
-                continue;
-            };
-            for (markers_at, marker_count) in markers_before(payload, token_table_at) {
-                saw_markers = true;
+        let try_markers = |markers_list: &[(usize, usize)],
+                           token_table_at: usize,
+                           token_index_at: usize,
+                           tokens: &Tokens,
+                           saw_markers: &mut bool,
+                           solutions: &mut Solutions| {
+            for &(markers_at, marker_count) in markers_list {
+                *saw_markers = true;
                 let Some(last) = rd_u32(payload, markers_at + (marker_count - 1) * 4) else {
                     continue;
                 };
@@ -569,7 +648,7 @@ impl Kallsyms {
                 let mut t = lo - (lo % 8);
                 while t <= hi {
                     if markers_align(payload, t, markers_at, markers_at, marker_count) {
-                        if let Some(syms) = parse_names(payload, &tokens, t, markers_at) {
+                        if let Some(syms) = parse_names(payload, tokens, t, markers_at) {
                             solutions.push((
                                 t,
                                 markers_at,
@@ -583,6 +662,36 @@ impl Kallsyms {
                     }
                     t += 8;
                 }
+            }
+        };
+        for &(token_table_at, token_index_at) in &pairs {
+            let Some(tokens) = build_tokens(payload, token_table_at, token_index_at) else {
+                continue;
+            };
+            let adjacent = markers_before(payload, token_table_at);
+            try_markers(
+                &adjacent,
+                token_table_at,
+                token_index_at,
+                &tokens,
+                &mut saw_markers,
+                &mut solutions,
+            );
+        }
+        if solutions.is_empty() {
+            for &(token_table_at, token_index_at) in &pairs {
+                let Some(tokens) = build_tokens(payload, token_table_at, token_index_at) else {
+                    continue;
+                };
+                let nearby = find_markers_nearby(payload, token_table_at);
+                try_markers(
+                    &nearby,
+                    token_table_at,
+                    token_index_at,
+                    &tokens,
+                    &mut saw_markers,
+                    &mut solutions,
+                );
             }
         }
         if solutions.is_empty() {
@@ -1063,5 +1172,41 @@ mod tests {
         buf[token_table_at - 4..token_table_at].copy_from_slice(&0u32.to_le_bytes());
         let found = markers_before(&buf, token_table_at);
         assert!(found.contains(&(mk_start, 5)), "found={found:?}");
+    }
+
+    #[test]
+    fn parses_when_seqs_of_names_sits_between_markers_and_token_table() {
+        // Simulate Linux 6.1/6.2+ layout: insert a 3*NUM-byte `kallsyms_seqs_of_names` gap
+        // between `kallsyms_markers` and `kallsyms_token_table`.
+        let fx = Fixture::build();
+        let src = fx.with_ksymtab();
+        let seqs_gap = ((NUM * 3) + 7) & !7;
+        let mut buf = vec![0u8; src.len() + seqs_gap];
+        buf[..TOKEN_TABLE_AT].copy_from_slice(&src[..TOKEN_TABLE_AT]);
+        for (i, b) in buf[TOKEN_TABLE_AT..TOKEN_TABLE_AT + seqs_gap]
+            .iter_mut()
+            .enumerate()
+        {
+            *b = ((i * 7 + 1) & 0xff) as u8;
+        }
+        buf[TOKEN_TABLE_AT + seqs_gap..].copy_from_slice(&src[TOKEN_TABLE_AT..]);
+        for (i, sym) in fx.syms.iter().enumerate().take(KSYM_COUNT) {
+            let e = KSYM_TABLE_AT + seqs_gap + i * 12;
+            let v = sym.1;
+            let vrel = (v as i64 - e as i64) as i32;
+            buf[e..e + 4].copy_from_slice(&vrel.to_le_bytes());
+        }
+        let tab = Ksymtab::parse_with_limit(&buf, buf.len() as u64).expect("ksymtab");
+        let ks = Kallsyms::parse(&buf, &tab).expect("kallsyms with seqs_of_names gap should parse");
+        assert_eq!(ks.len(), NUM);
+        let lay = ks.layout();
+        assert_eq!(lay.names_at, NAMES_AT);
+        assert_eq!(lay.markers_at, MARKERS_AT);
+        assert_eq!(lay.token_table_at, TOKEN_TABLE_AT + seqs_gap);
+        assert_eq!(lay.token_index_at, TOKEN_INDEX_AT + seqs_gap);
+        assert_eq!(lay.offsets_at, OFFSETS_AT + seqs_gap);
+        for (name, v) in fx.syms.iter().take(KSYM_COUNT) {
+            assert_eq!(ks.value_of(&name[1..]), Some(*v), "{name}");
+        }
     }
 }

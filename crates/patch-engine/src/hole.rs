@@ -136,6 +136,9 @@ pub enum HoleKind {
     /// Trailing zero padding inside `[__start_rodata, __init_begin)` after all static
     /// page tables; requires a boot-time `mark_rodata_ro` ROX mapping patch.
     RodataTail,
+    /// Append after `_end` (extending image size / PE SizeOfImage) and reserve + map
+    /// the stub pages ROX during boot via an `.init.text` trampoline.
+    TailAppend,
 }
 
 /// A usable code cave.
@@ -170,13 +173,17 @@ fn align_up(v: usize, align: usize) -> usize {
 /// Locate an all-zero code cave.
 ///
 /// Tier 1: scan **backward** from `__start_rodata` (right boundary of the executable
-/// mapping) across all-zero pages inside `[_stext, __start_rodata)`.
+/// mapping) across all-zero pages inside `[_stext, __start_rodata)`. Also checks
+/// backward from `__cfi_jt_start` when present (Linux 5.10/5.15 jump-table CFI).
 ///
 /// Tier 2 fallback (when `.text` has no cave large enough, as on kernels whose `.text`
 /// ends immediately with hypervisor code): scan **backward** from `__init_begin` across
 /// all-zero pages inside `[__start_rodata, __init_begin)`, strictly after all static page
 /// tables (`swapper_pg_dir`/`idmap_pg_dir`/`tramp_pg_dir`/`reserved_pg_dir`). This region
 /// is mapped RO at boot and made ROX by `mark_rodata_ro` via the boot-time trampoline.
+///
+/// Tier 3 fallback: append after `_end` (extending `ImageHeader.image_size` and PE
+/// `SizeOfImage`), reserving and mapping the stub pages ROX in `map_kernel`.
 ///
 /// `need` is the payload size to place; the returned cave is at least `need` bytes.
 pub fn find_hole(image: &[u8], ks: &Kallsyms, need: usize) -> Result<Hole, HoleError> {
@@ -195,6 +202,37 @@ pub fn find_hole(image: &[u8], ks: &Kallsyms, need: usize) -> Result<Hole, HoleE
     }
 
     // Tier 1: scan backward from the right boundary across all-zero pages.
+    if let Some(hole) = find_text_tail_hole(image, ks, text_lo, text_hi, "__start_rodata", need) {
+        return Ok(hole);
+    }
+    // Tier 1b: Linux 5.10/5.15 jump-table CFI reserves `__cfi_jt_start..` for the
+    // jump table, with a large zero cave immediately before `__cfi_jt_start`.
+    if let Some(jt) = ks.value_of("__cfi_jt_start").map(|v| v as usize) {
+        if jt > text_lo && jt < text_hi && jt <= image.len() {
+            if let Some(hole) = find_text_tail_hole(image, ks, text_lo, jt, "__cfi_jt_start", need)
+            {
+                return Ok(hole);
+            }
+        }
+    }
+
+    // Tier 2: trailing zero padding inside [__start_rodata, __init_begin) after static page tables.
+    if let Some(hole) = find_rodata_tail_hole(image, ks, need) {
+        return Ok(hole);
+    }
+
+    // Tier 3: append after `_end`.
+    find_tail_append_hole(image, ks, need).ok_or(HoleError::TooSmall { need, have: 0 })
+}
+
+fn find_text_tail_hole(
+    image: &[u8],
+    ks: &Kallsyms,
+    text_lo: usize,
+    text_hi: usize,
+    bound_symbol: &'static str,
+    need: usize,
+) -> Option<Hole> {
     let mut start = text_hi;
     while start >= text_lo + PAGE {
         let page_lo = start - PAGE;
@@ -204,24 +242,50 @@ pub fn find_hole(image: &[u8], ks: &Kallsyms, need: usize) -> Result<Hole, HoleE
             break;
         }
     }
-    if start != text_hi {
-        let hole = Hole {
-            start,
-            end: text_hi,
-            bound_symbol: "__start_rodata",
-            kind: HoleKind::Text,
-        };
-        if verify_hole(image, ks, &hole, need).is_ok() {
-            return Ok(hole);
-        }
-        if hole.len() >= need {
-            // Safety invariants failed (non-zero/symbol/reference) -> do not silently fall through.
-            verify_hole(image, ks, &hole, need)?;
-        }
+    if start == text_hi {
+        return None;
     }
+    let hole = Hole {
+        start,
+        end: text_hi,
+        bound_symbol,
+        kind: HoleKind::Text,
+    };
+    verify_hole(image, ks, &hole, need).ok()?;
+    Some(hole)
+}
 
-    // Tier 2: trailing zero padding inside [__start_rodata, __init_begin) after static page tables.
-    find_rodata_tail_hole(image, ks, need).ok_or(HoleError::TooSmall { need, have: 0 })
+/// Find a Tier-3 `HoleKind::TailAppend` landing region after `_end`.
+///
+/// Requires `_end` page-aligned, `_edata <= image.len() <= _end` with zero bytes after
+/// `_edata`, and branch reachability from `_stext` (`< +/-128 MiB`). Allocates
+/// `align_up(need, 0x10000)` bytes.
+pub fn find_tail_append_hole(image: &[u8], ks: &Kallsyms, need: usize) -> Option<Hole> {
+    let text_lo = ks.value_of("_stext")? as usize;
+    let _data = ks.value_of("_data")? as usize;
+    let edata = ks.value_of("_edata")? as usize;
+    let end = ks.value_of("_end")? as usize;
+    if !end.is_multiple_of(PAGE) || edata > end || edata > image.len() || image.len() > end {
+        return None;
+    }
+    if image[edata..].iter().any(|&b| b != 0) {
+        return None;
+    }
+    // 64 KiB segment alignment (matches kernel linker script).
+    let alloc = align_up(need, 0x10000);
+    let new_end = end.checked_add(alloc)?;
+    // Branch reachability from _stext (B imm26 +/-128 MiB).
+    if new_end.saturating_sub(text_lo) >= 0x0780_0000 {
+        return None;
+    }
+    let hole = Hole {
+        start: end,
+        end: new_end,
+        bound_symbol: "_end",
+        kind: HoleKind::TailAppend,
+    };
+    verify_hole(image, ks, &hole, need).ok()?;
+    Some(hole)
 }
 
 fn find_rodata_tail_hole(image: &[u8], ks: &Kallsyms, need: usize) -> Option<Hole> {
@@ -326,10 +390,34 @@ pub fn verify_hole(image: &[u8], ks: &Kallsyms, hole: &Hole, need: usize) -> Res
         })? as usize;
     match hole.kind {
         HoleKind::Text => {
-            if hole.start < text_lo || hole.end > rodata_lo {
+            let upper = match hole.bound_symbol {
+                "__cfi_jt_start" => ks
+                    .value_of("__cfi_jt_start")
+                    .map(|v| v as usize)
+                    .unwrap_or(rodata_lo),
+                _ => rodata_lo,
+            };
+            if hole.start < text_lo || hole.end > upper {
                 return Err(HoleError::NotExecutable {
                     start: hole.start,
-                    text: (text_lo, rodata_lo),
+                    text: (text_lo, upper),
+                });
+            }
+        }
+        HoleKind::TailAppend => {
+            let end_sym =
+                ks.value_of("_end")
+                    .ok_or(HoleError::MissingBoundary { name: "_end" })? as usize;
+            if hole.start != end_sym || hole.end <= hole.start {
+                return Err(HoleError::NotExecutable {
+                    start: hole.start,
+                    text: (end_sym, end_sym),
+                });
+            }
+            if hole.end.saturating_sub(text_lo) >= 0x0780_0000 {
+                return Err(HoleError::NotExecutable {
+                    start: hole.start,
+                    text: (text_lo, text_lo + 0x0780_0000),
                 });
             }
         }
@@ -384,13 +472,15 @@ pub fn verify_hole(image: &[u8], ks: &Kallsyms, hole: &Hole, need: usize) -> Res
         }
     }
     // 4. All-zero contents (overwriting destroys no stock data).
-    let region = image
-        .get(hole.start..hole.end)
-        .ok_or(HoleError::TooSmall { need, have: 0 })?;
-    if let Some(off) = region.iter().position(|&b| b != 0) {
-        return Err(HoleError::NotZero {
-            first_nonzero: hole.start + off,
-        });
+    if hole.kind != HoleKind::TailAppend {
+        let region = image
+            .get(hole.start..hole.end)
+            .ok_or(HoleError::TooSmall { need, have: 0 })?;
+        if let Some(off) = region.iter().position(|&b| b != 0) {
+            return Err(HoleError::NotZero {
+                first_nonzero: hole.start + off,
+            });
+        }
     }
     // 5. No kernel symbols inside the cave.
     //
@@ -407,6 +497,9 @@ pub fn verify_hole(image: &[u8], ks: &Kallsyms, hole: &Hole, need: usize) -> Res
                 addr: v,
             });
         }
+    }
+    if hole.kind == HoleKind::TailAppend {
+        return Ok(());
     }
     // 6. No data-section pointers pointing into the cave (which would imply reads).
     let data_lo = ks.value_of("_data").unwrap_or(rodata_lo as u64) as usize;

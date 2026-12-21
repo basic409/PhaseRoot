@@ -126,6 +126,52 @@ class DirectKernelBridgeClient(
     @Volatile
     private var cachedInitBootBSha: String? = null
 
+    @Volatile
+    private var cachedSlotSuffix: String? = null
+
+    /** Clears cached partition hashes so the next status() reads fresh data after a flash/restore. */
+    fun invalidatePartitionHashCache() {
+        cachedBootBSha = null
+        cachedInitBootBSha = null
+        cachedSlotSuffix = null
+    }
+
+    /**
+     * Detects the currently active A/B boot slot suffix (`"_a"`, `"_b"`, or `""`).
+     *
+     * Reads `ro.boot.slot_suffix` via SystemProperties and falls back to `/proc/cmdline`.
+     * Returns `""` when the device is not A/B or lacks the dynamic boot partition node.
+     */
+    private fun detectActiveSlotSuffix(): String {
+        var slot = ""
+        runCatching {
+            val clazz = Class.forName("android.os.SystemProperties")
+            val get = clazz.getMethod("get", String::class.java, String::class.java)
+            val v = (get.invoke(null, "ro.boot.slot_suffix", "") as? String)?.trim().orEmpty()
+            if (v == "_a" || v == "_b" || v.isEmpty()) slot = v
+        }
+        if (slot.isEmpty()) {
+            runCatching {
+                val cmdline = File("/proc/cmdline").takeIf { it.canRead() }?.readText().orEmpty()
+                val tok = cmdline.split(Regex("\\s+")).firstOrNull { it.startsWith("androidboot.slot_suffix=") }
+                val v = tok?.substringAfter("=", "")?.trim().orEmpty()
+                if (v == "_a" || v == "_b") slot = v
+            }
+        }
+        if (slot.isNotEmpty() && !File("/dev/block/by-name/boot$slot").exists()) {
+            if (File("/dev/block/by-name/boot").exists()) return ""
+        }
+        return slot
+    }
+
+    private fun resolvePartitionPath(base: String, slot: String): String {
+        val slotted = "/dev/block/by-name/$base$slot"
+        if (slot.isNotEmpty() && File(slotted).exists()) return slotted
+        val plain = "/dev/block/by-name/$base"
+        if (File(plain).exists()) return plain
+        return slotted
+    }
+
 
     @Volatile
     private var syncedPolicyKey: Long = 0L
@@ -667,10 +713,18 @@ class DirectKernelBridgeClient(
             val ksu = runCatching {
                 File("/proc/modules").readText().contains("kernelsu")
             }.getOrDefault(false)
-            val bootB = cachedBootBSha ?: sha256File("/dev/block/by-name/boot_b").also {
+            val slot = detectActiveSlotSuffix()
+            if (cachedSlotSuffix != slot) {
+                cachedBootBSha = null
+                cachedInitBootBSha = null
+                cachedSlotSuffix = slot
+            }
+            val bootPath = resolvePartitionPath("boot", slot)
+            val initBootPath = resolvePartitionPath("init_boot", slot)
+            val bootB = cachedBootBSha ?: sha256File(bootPath).also {
                 if (it.isNotEmpty()) cachedBootBSha = it
             }
-            val initBootB = cachedInitBootBSha ?: sha256File("/dev/block/by-name/init_boot_b").also {
+            val initBootB = cachedInitBootBSha ?: sha256File(initBootPath).also {
                 if (it.isNotEmpty()) cachedInitBootBSha = it
             }
             KernelStatus(
@@ -685,6 +739,7 @@ class DirectKernelBridgeClient(
                 moduleCount = modsCount,
                 daemonReady = daemonReady,
                 daemonPid = daemonPid,
+                slotSuffix = slot,
             )
         }
     }
@@ -2072,7 +2127,12 @@ class DirectKernelBridgeClient(
         if (keyHex.length != 64) return PolicyCliOutcome.NotStarted("密钥不可用")
         val cmd = mutableListOf(bin)
         cmd.addAll(prctlArgs)
-        cmd.add("--key64-stdin")
+        val dd = cmd.indexOf("--")
+        if (dd >= 0) {
+            cmd.add(dd, "--key64-stdin")
+        } else {
+            cmd.add("--key64-stdin")
+        }
         return launchPrctl(cmd, keyHex + "\n", PRCTL_EXIT_TIMEOUT_SECONDS)
     }
 
@@ -2536,7 +2596,9 @@ class DirectKernelBridgeClient(
             obj.put("user_id", r.userId)
             r.sigToken?.let { obj.put("sig_token", it) }
             r.sigCerts?.let { obj.put("sig_certs", it) }
-        if (r.kind != "app") obj.put("kind", r.kind)
+            if (r.kind != "app") {
+                obj.put("kind", r.kind)
+            }
             arr.put(obj)
         }
         val tmp = File(file.parentFile, ".${file.name}.tmp")

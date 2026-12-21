@@ -271,7 +271,7 @@ class SuperuserViewModel(
 
                 val sveGlobal = sveStatus?.enabled ?: false
                 val sveUids = effectiveSveUids(sveStatus)
-                val isMock = repository.isMockMode()
+                val isMock = false
                 val currentUserId = packageLoader.currentUserId
 
                 when (policyRes) {

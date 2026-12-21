@@ -240,3 +240,32 @@ fn kdf_profile_round_trips_and_is_crc_protected() {
     raw[0x188 + 108] ^= 1;
     assert_eq!(PatchConfig::from_bytes(&raw), Err(PatchError::BadCrc));
 }
+
+#[test]
+fn stub_fingerprint_round_trips_and_is_crc_protected() {
+    let mut cfg = PatchConfig::placeholder();
+    assert_eq!(cfg.stub_fingerprint(), 0);
+    cfg.set_stub_fingerprint(0x0123_4567_89ab_cdef);
+    assert_eq!(cfg.stub_fingerprint(), 0x0123_4567_89ab_cdef);
+    assert_eq!(cfg.payload_version(), 0);
+    cfg.set_payload_version(4);
+    assert_eq!(cfg.payload_version(), 4);
+    cfg.seal();
+
+    let mut raw = cfg.to_bytes();
+    assert_eq!(
+        &raw[0x188 + 112..0x188 + 120],
+        &0x0123_4567_89ab_cdefu64.to_le_bytes()
+    );
+    assert_eq!(&raw[0x188 + 110..0x188 + 112], &4u16.to_le_bytes());
+    let back = PatchConfig::from_bytes(&raw).expect("round-trip");
+    assert_eq!(back.stub_fingerprint(), 0x0123_4567_89ab_cdef);
+    assert_eq!(back.payload_version(), 4);
+
+    raw[0x188 + 112] ^= 1;
+    assert_eq!(PatchConfig::from_bytes(&raw), Err(PatchError::BadCrc));
+
+    let mut raw_ver = cfg.to_bytes();
+    raw_ver[0x188 + 110] ^= 1;
+    assert_eq!(PatchConfig::from_bytes(&raw_ver), Err(PatchError::BadCrc));
+}

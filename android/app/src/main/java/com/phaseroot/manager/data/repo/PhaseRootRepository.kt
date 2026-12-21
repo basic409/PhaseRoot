@@ -3,7 +3,6 @@ package com.phaseroot.manager.data.repo
 
 import com.phaseroot.manager.data.bridge.DerivedKeyPair
 import com.phaseroot.manager.data.bridge.DirectKernelBridgeClient
-import com.phaseroot.manager.data.bridge.MockBridgeClient
 import com.phaseroot.manager.data.bridge.PhaseRootBridge
 import com.phaseroot.manager.data.bridge.TokenStore
 import com.phaseroot.manager.data.model.AppPreferences
@@ -43,12 +42,11 @@ data class PackageChangeEvent(
 )
 
 /**
- * Single source of truth delegating to either live local daemon client or offline Mock client.
+ * Single source of truth delegating to the live local daemon client.
  */
 class PhaseRootRepository(
     private val tokenStore: TokenStore,
     private val directClient: DirectKernelBridgeClient,
-    private val mockClient: MockBridgeClient,
 ) {
     val bridgeConfig: StateFlow<BridgeConfig> = tokenStore.bridgeConfig
     val appPreferences: StateFlow<AppPreferences> = tokenStore.appPreferences
@@ -63,10 +61,7 @@ class PhaseRootRepository(
         _packageChanges.tryEmit(event)
     }
 
-    private fun activeBridge(): PhaseRootBridge =
-        if (tokenStore.bridgeConfig.value.mockMode) mockClient else directClient
-
-    fun isMockMode(): Boolean = tokenStore.bridgeConfig.value.mockMode
+    private fun activeBridge(): PhaseRootBridge = directClient
 
     fun getRawPrivateKey(): String = tokenStore.getRawPrivateKey()
 
@@ -80,7 +75,7 @@ class PhaseRootRepository(
             tokenStore.savePrivateKey(rawPrivateKey)
         }
 
-    fun setMockMode(enabled: Boolean) = tokenStore.setMockMode(enabled)
+    fun invalidatePartitionHashCache() = directClient.invalidatePartitionHashCache()
 
     fun setThemeMode(mode: ThemeMode) = tokenStore.setThemeMode(mode)
 
@@ -173,13 +168,9 @@ class PhaseRootRepository(
 
     suspend fun getModuleList(): BridgeResult<List<L0Module>> = activeBridge().modList()
 
-    suspend fun installModule(source: File): BridgeResult<String> =
-        if (isMockMode()) BridgeResult.Error("ENOTSUP", "演示模式无法安装设备模块")
-        else directClient.installModule(source)
+    suspend fun installModule(source: File): BridgeResult<String> = directClient.installModule(source)
 
-    suspend fun removeModule(id: String): BridgeResult<Unit> =
-        if (isMockMode()) BridgeResult.Error("ENOTSUP", "演示模式不执行设备卸载")
-        else directClient.removeModule(id)
+    suspend fun removeModule(id: String): BridgeResult<Unit> = directClient.removeModule(id)
 
     suspend fun toggleModule(id: String, enabled: Boolean): BridgeResult<Boolean> =
         activeBridge().modToggle(id, enabled)

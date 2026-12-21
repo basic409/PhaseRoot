@@ -363,7 +363,14 @@ mod tests {
 
     #[test]
     fn write_creates_both_files() {
-        let dir = std::env::temp_dir().join(format!("pr-initrc-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "pr-initrc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
         let p = plan(STOCK, "0011223344556677").expect("plan");
         let (a, b) = write(&dir, &p).expect("write");
         assert_eq!(std::fs::read(&a).expect("read init.rc"), p.init_rc);

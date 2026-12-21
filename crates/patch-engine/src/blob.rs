@@ -395,15 +395,61 @@ fn verify_blob(blob: &[u8]) -> Result<(), BlobError> {
     find_replay_slot(blob)?;
     // Callback type-hash slots must exist and be all zeros (backfilled by the injector).
     find_hash_slots(blob)?;
-    // Total payload cap: code + read-only config <= 30 KiB. The real device cave is 32 KiB and
-    // `find_hole` re-verifies the actual fit, so this is a design budget with 2 KiB of headroom for
-    // the image, not the hard limit.
-    if blob.len() > 30 * 1024 {
+    // Total payload cap: code + read-only config <= 32 KiB (fits the 8-page .text cave on device).
+    if blob.len() > 32 * 1024 {
         return Err(BlobError::Constraint(format!(
-            "blob is {} B, over the 30 KiB limit",
+            "blob is {} B, over the 32 KiB limit",
             blob.len()
         )));
     }
+    Ok(())
+}
+
+/// Default anti-root kernel modules blocked at load time (mirrors KernelSU #3655 defaults).
+pub const DEFAULT_BLOCK_MODULES: &str = "vr,vklp,oplus_secure_guard,oplus_secure_guard_new,mkp";
+
+/// Maximum byte length of the `--block-modules` list (leaves room for the trailing NUL).
+pub const BLOCK_MODULES_MAX_LEN: usize = 255;
+
+/// Byte length of the `__block_modules` slot inside the payload blob.
+pub const BLOCK_MODULES_CAP: usize = 256;
+
+/// Validates a comma-separated module blacklist (at most 255 bytes; empty string disables it).
+pub fn valid_block_modules(modules: &str) -> bool {
+    modules.len() <= BLOCK_MODULES_MAX_LEN
+        && (modules.is_empty()
+            || modules.split(',').all(|name| {
+                !name.is_empty()
+                    && name
+                        .bytes()
+                        .all(|ch| ch.is_ascii_alphanumeric() || ch == b'_' || ch == b'-')
+            }))
+}
+
+/// Writes the NUL-terminated module blacklist into the inline `__block_modules` slot of `blob`.
+pub fn write_block_modules(
+    blob: &mut [u8],
+    sym_off: usize,
+    modules: &str,
+) -> Result<(), BlobError> {
+    if !valid_block_modules(modules) {
+        return Err(BlobError::Constraint(
+            "blocked module list must be at most 255 bytes and contain only letters, digits, '_' or '-'"
+                .to_string(),
+        ));
+    }
+    let end = sym_off
+        .checked_add(BLOCK_MODULES_CAP)
+        .ok_or_else(|| BlobError::Constraint("block-modules slot offset overflowed".to_string()))?;
+    if sym_off == 0 || end > blob.len() {
+        return Err(BlobError::Constraint(format!(
+            "block-modules slot 0x{sym_off:x} is out of bounds (blob is {} B)",
+            blob.len()
+        )));
+    }
+    let slot = &mut blob[sym_off..end];
+    slot.fill(0);
+    slot[..modules.len()].copy_from_slice(modules.as_bytes());
     Ok(())
 }
 
@@ -451,6 +497,7 @@ fn verify_elf_hash_slots(elf_path: &Path, blob_len: usize) -> Result<(), BlobErr
     let mut release_addr: Option<usize> = None;
     let mut rodata_span: Option<(usize, usize, usize)> = None; // (vaddr, file_off, size)
     let mut config_vaddr: Option<usize> = None;
+    let mut block_modules_vaddr: Option<usize> = None;
 
     for i in 0..shnum {
         let sh = shoff + i * shentsize;
@@ -494,6 +541,8 @@ fn verify_elf_hash_slots(elf_path: &Path, blob_len: usize) -> Result<(), BlobErr
                             release_addr = Some(st_value);
                         } else if sym == "__patch_config" {
                             config_vaddr = Some(st_value);
+                        } else if sym == "__block_modules" {
+                            block_modules_vaddr = Some(st_value);
                         }
                     }
                 }
@@ -505,11 +554,15 @@ fn verify_elf_hash_slots(elf_path: &Path, blob_len: usize) -> Result<(), BlobErr
     if let Some((rva, foff, rsz)) = rodata_span {
         let cfg_start = config_vaddr.unwrap_or(rva);
         let cfg_end = cfg_start.saturating_add(shared_abi::config::SIZE);
+        let blk_start = block_modules_vaddr.unwrap_or(usize::MAX);
+        let blk_end = blk_start.saturating_add(BLOCK_MODULES_CAP);
         if let Some(ro_bytes) = elf.get(foff..foff + rsz) {
             let mut pos = 0usize;
             while pos + 8 <= ro_bytes.len() {
                 let va = rva + pos;
-                if va < cfg_start || va >= cfg_end {
+                let in_cfg = va < cfg_end && va + 8 > cfg_start;
+                let in_blk = va < blk_end && va + 8 > blk_start;
+                if !in_cfg && !in_blk {
                     let w = u64::from_le_bytes(ro_bytes[pos..pos + 8].try_into().unwrap());
                     if (0x100..blob_len as u64).contains(&w) {
                         return Err(BlobError::Constraint(format!(
@@ -568,6 +621,26 @@ pub struct HookElfOffsets {
     pub stub_mmap_pgoff: usize,
     /// `__orig_mmap_pgoff` offset (stock resume trampoline; 0 when absent).
     pub orig_mmap_pgoff: usize,
+    /// `__stub_init_module` offset (module blacklist hook; 0 when absent).
+    pub stub_init_module: usize,
+    /// `__orig_init_module` offset (stock resume trampoline; 0 when absent).
+    pub orig_init_module: usize,
+    /// `__stub_finit_module` offset (module blacklist hook; 0 when absent).
+    pub stub_finit_module: usize,
+    /// `__orig_finit_module` offset (stock resume trampoline; 0 when absent).
+    pub orig_finit_module: usize,
+    /// `__block_modules` offset inside blob (0 when absent).
+    pub block_modules: usize,
+    /// `__stub_avc_denied_v61` offset (9-arg `avc_denied` Shape B; 0 when absent).
+    pub stub_avc_denied_v61: usize,
+    /// `__orig_avc_denied` offset (Shape B stock resume trampoline; 0 when absent).
+    pub orig_avc_denied: usize,
+    /// `__cfi_allow_ids` offset inside blob (two 64-bit jump-table CFI IDs; 0 when absent).
+    pub cfi_allow_ids: usize,
+    /// `__stub_cfi_slowpath` offset (5.10/5.15 jump-table CFI slowpath hook; 0 when absent).
+    pub stub_cfi_slowpath: usize,
+    /// `__orig_cfi_slowpath` offset (stock resume trampoline; 0 when absent).
+    pub orig_cfi_slowpath: usize,
 }
 
 /// Extract auxiliary entry and stock-resume trampoline offsets from `stub.elf`'s symtab.
@@ -616,6 +689,16 @@ pub fn find_hook_symbols(elf_path: &Path) -> Result<HookElfOffsets, BlobError> {
     let mut stub_mmap_pgoff = None;
     let mut orig_mmap_pgoff = None;
     let mut orig_slow_avc_audit = None;
+    let mut stub_init_module = None;
+    let mut orig_init_module = None;
+    let mut stub_finit_module = None;
+    let mut orig_finit_module = None;
+    let mut block_modules = None;
+    let mut stub_avc_denied_v61 = None;
+    let mut orig_avc_denied = None;
+    let mut cfi_allow_ids = None;
+    let mut stub_cfi_slowpath = None;
+    let mut orig_cfi_slowpath = None;
 
     for i in 0..shnum {
         let sh = shoff + i * shentsize;
@@ -652,6 +735,16 @@ pub fn find_hook_symbols(elf_path: &Path) -> Result<HookElfOffsets, BlobError> {
                             "__orig_mmap_pgoff" => orig_mmap_pgoff = Some(st_value),
                             "__stub_slow_avc_audit" => stub_slow_avc_audit = Some(st_value),
                             "__orig_slow_avc_audit" => orig_slow_avc_audit = Some(st_value),
+                            "__stub_init_module" => stub_init_module = Some(st_value),
+                            "__orig_init_module" => orig_init_module = Some(st_value),
+                            "__stub_finit_module" => stub_finit_module = Some(st_value),
+                            "__orig_finit_module" => orig_finit_module = Some(st_value),
+                            "__block_modules" => block_modules = Some(st_value),
+                            "__stub_avc_denied_v61" => stub_avc_denied_v61 = Some(st_value),
+                            "__orig_avc_denied" => orig_avc_denied = Some(st_value),
+                            "__cfi_allow_ids" => cfi_allow_ids = Some(st_value),
+                            "__stub_cfi_slowpath" => stub_cfi_slowpath = Some(st_value),
+                            "__orig_cfi_slowpath" => orig_cfi_slowpath = Some(st_value),
                             _ => {}
                         }
                     }
@@ -691,6 +784,16 @@ pub fn find_hook_symbols(elf_path: &Path) -> Result<HookElfOffsets, BlobError> {
         orig_vfs_ioctl: orig_vfs_ioctl.unwrap_or(0),
         stub_mmap_pgoff: stub_mmap_pgoff.unwrap_or(0),
         orig_mmap_pgoff: orig_mmap_pgoff.unwrap_or(0),
+        stub_init_module: stub_init_module.unwrap_or(0),
+        orig_init_module: orig_init_module.unwrap_or(0),
+        stub_finit_module: stub_finit_module.unwrap_or(0),
+        orig_finit_module: orig_finit_module.unwrap_or(0),
+        block_modules: block_modules.unwrap_or(0),
+        stub_avc_denied_v61: stub_avc_denied_v61.unwrap_or(0),
+        orig_avc_denied: orig_avc_denied.unwrap_or(0),
+        cfi_allow_ids: cfi_allow_ids.unwrap_or(0),
+        stub_cfi_slowpath: stub_cfi_slowpath.unwrap_or(0),
+        orig_cfi_slowpath: orig_cfi_slowpath.unwrap_or(0),
     })
 }
 
@@ -774,6 +877,29 @@ pub fn write_hash_slots(blob: &mut [u8], unlocked: u32, release: u32) -> Result<
     let (u_off, r_off) = find_hash_slots(blob)?;
     blob[u_off..u_off + 4].copy_from_slice(&unlocked.to_le_bytes());
     blob[r_off..r_off + 4].copy_from_slice(&release.to_le_bytes());
+    Ok(())
+}
+
+/// Write the two 64-bit jump-table CFI type IDs into `__cfi_allow_ids`.
+pub fn write_cfi_allow_ids(
+    blob: &mut [u8],
+    off: usize,
+    unlocked_ioctl: u64,
+    release: u64,
+) -> Result<(), BlobError> {
+    if off == 0 || !off.is_multiple_of(8) || off + 16 > blob.len() {
+        return Err(BlobError::Constraint(format!(
+            "cfi allow-ids slot 0x{off:x} is out of bounds (blob is {} B)",
+            blob.len()
+        )));
+    }
+    if blob[off..off + 16].iter().any(|&b| b != 0) {
+        return Err(BlobError::Constraint(
+            "cfi allow-ids slot is already occupied; it cannot be injected twice".to_string(),
+        ));
+    }
+    blob[off..off + 8].copy_from_slice(&unlocked_ioctl.to_le_bytes());
+    blob[off + 8..off + 16].copy_from_slice(&release.to_le_bytes());
     Ok(())
 }
 
@@ -910,10 +1036,30 @@ mod tests {
 
     #[test]
     fn verify_rejects_oversized_blob() {
-        let mut blob = vec![0u8; 31 * 1024];
+        let mut blob = vec![0u8; 33 * 1024];
         blob[..4].copy_from_slice(&0xD503_245Fu32.to_le_bytes());
         let sig = shared_abi::PatchConfig::SIGNATURE;
         blob[0x40..0x40 + sig.len()].copy_from_slice(&sig);
         assert!(matches!(verify_blob(&blob), Err(BlobError::Constraint(_))));
+    }
+
+    #[test]
+    fn validates_and_writes_block_modules() {
+        assert!(valid_block_modules(DEFAULT_BLOCK_MODULES));
+        assert!(valid_block_modules(""));
+        assert!(valid_block_modules(
+            "vr,vklp,oplus_secure_guard,oplus_secure_guard_new,mkp"
+        ));
+        assert!(!valid_block_modules("vr;rm -rf /"));
+        assert!(!valid_block_modules("vr,,vklp"));
+        assert!(!valid_block_modules(&"a".repeat(256)));
+
+        let mut blob = vec![0xAAu8; 0x200];
+        write_block_modules(&mut blob, 0x100, "vr,vklp").expect("write should succeed");
+        assert_eq!(&blob[0x100..0x107], b"vr,vklp");
+        assert_eq!(blob[0x107], 0);
+        assert!(blob[0x108..0x140].iter().all(|&b| b == 0));
+        assert!(write_block_modules(&mut blob, 0x100, "bad;name").is_err());
+        assert!(write_block_modules(&mut blob, 0x1F0, "vr").is_err());
     }
 }

@@ -31,6 +31,9 @@ pub const TRAMPOLINE_SIZE: usize = 27 * 4;
 /// Minimum zero tail inside `.init.text` needed to host the trampoline.
 pub const MIN_INITTEXT_TAIL: usize = 128;
 
+/// Size of the emitted tail-append init ROX trampoline in bytes (47 instructions).
+pub const TAIL_TRAMPOLINE_SIZE: usize = 47 * 4;
+
 /// Failure reasons when planning the boot-time ROX mapping patches.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RoxMapError {
@@ -198,13 +201,23 @@ fn rm_of(insn: u32) -> usize {
 }
 
 /// Find `__create_pgd_mapping_locked` by matching the `BL` in `update_mapping_prot`
-/// preceded by `mov x5, xzr` against `BL` targets called from `map_kernel_segment`.
+/// (or `mark_rodata_ro` when `update_mapping_prot` was inlined away) preceded by
+/// `mov x5, xzr` against `BL` targets called from `map_kernel_segment`.
 fn find_create_pgd_locked(
     payload: &[u8],
     ks: &Kallsyms,
-    update_prot: usize,
+    update_prot: Option<usize>,
+    mark_rodata_ro: Option<usize>,
     map_kernel_segment: usize,
 ) -> Result<usize, RoxMapError> {
+    if let Some(v) = ks.value_of("__create_pgd_mapping_locked") {
+        return Ok(v as usize);
+    }
+    let caller = update_prot
+        .or(mark_rodata_ro)
+        .ok_or(RoxMapError::MissingSymbol {
+            name: "update_mapping_prot",
+        })?;
     let next = |addr: usize| ks.next_code_symbol(addr);
     let scan_bls = |start: usize| -> Vec<usize> {
         let end = fn_end(payload, &next, start).min(payload.len());
@@ -221,15 +234,13 @@ fn find_create_pgd_locked(
         out
     };
     let mks = scan_bls(map_kernel_segment);
-
-    // Collect BL targets in update_mapping_prot preceded within 8 insns by `mov x5, xzr` (0xaa1f03e5).
-    let upd_end = fn_end(payload, &next, update_prot).min(payload.len());
+    let upd_end = fn_end(payload, &next, caller).min(payload.len());
     let mut preferred = Vec::new();
-    let mut pc = update_prot;
+    let mut pc = caller;
     while pc + 4 <= upd_end {
         if let Some(insn) = read_u32(payload, pc) {
             if let Some(tgt) = decode_bl_target(pc, insn) {
-                let window_start = pc.saturating_sub(8 * 4).max(update_prot);
+                let window_start = pc.saturating_sub(8 * 4).max(caller);
                 let mut has_x5_zero = false;
                 let mut p = window_start;
                 while p < pc {
@@ -251,8 +262,6 @@ fn find_create_pgd_locked(
     if preferred.len() == 1 {
         return Ok(preferred[0]);
     }
-
-    // Fallback: intersect BL targets, excluding common mutex/printk helpers by symbol name.
     let excluded_names = [
         "mutex_lock",
         "mutex_unlock",
@@ -266,7 +275,7 @@ fn find_create_pgd_locked(
         .iter()
         .filter_map(|n| ks.value_of(n).map(|v| v as usize))
         .collect();
-    let upd = scan_bls(update_prot);
+    let upd = scan_bls(caller);
     let mut common: Vec<usize> = upd
         .into_iter()
         .filter(|t| mks.contains(t) && !excluded.contains(t))
@@ -292,6 +301,24 @@ fn find_map_kernel_rodata_call(
     rodata: usize,
     init_begin: usize,
 ) -> Result<usize, RoxMapError> {
+    find_map_kernel_segment_call(
+        payload,
+        ks,
+        map_kernel,
+        map_kernel_segment,
+        rodata,
+        init_begin,
+    )
+}
+
+fn find_map_kernel_segment_call(
+    payload: &[u8],
+    ks: &Kallsyms,
+    map_kernel: usize,
+    map_kernel_segment: usize,
+    seg_start: usize,
+    seg_end: usize,
+) -> Result<usize, RoxMapError> {
     let next = |addr: usize| ks.next_code_symbol(addr);
     let end = fn_end(payload, &next, map_kernel).min(payload.len());
     let mut regs: [Option<usize>; 31] = [None; 31];
@@ -315,7 +342,7 @@ fn find_map_kernel_rodata_call(
             let rm = rm_of(insn);
             regs[rd] = if rm < 31 { regs[rm] } else { None };
         } else if let Some(tgt) = decode_bl_target(pc, insn) {
-            if tgt == map_kernel_segment && regs[1] == Some(rodata) && regs[2] == Some(init_begin) {
+            if tgt == map_kernel_segment && regs[1] == Some(seg_start) && regs[2] == Some(seg_end) {
                 hits.push(pc);
             }
             // AAPCS64: BL clobbers caller-saved x0..x18; callee-saved x19..x28 survive.
@@ -339,7 +366,8 @@ fn find_mark_rodata_adrp(
     ks: &Kallsyms,
     mark_rodata_ro: usize,
     init_begin: usize,
-    update_mapping_prot: usize,
+    update_mapping_prot: Option<usize>,
+    create_pgd: usize,
 ) -> Result<(usize, u32), RoxMapError> {
     let next = |addr: usize| ks.next_code_symbol(addr);
     let end = fn_end(payload, &next, mark_rodata_ro).min(payload.len());
@@ -353,8 +381,10 @@ fn find_mark_rodata_adrp(
         if is_adrp(insn) && decode_adrp(pc, insn) == init_begin {
             hits.push((pc, rd_of(insn) as u32));
         }
-        if decode_bl_target(pc, insn) == Some(update_mapping_prot) {
-            calls_update_prot = true;
+        if let Some(tgt) = decode_bl_target(pc, insn) {
+            if update_mapping_prot == Some(tgt) || tgt == create_pgd {
+                calls_update_prot = true;
+            }
         }
         pc += 4;
     }
@@ -372,14 +402,24 @@ fn find_inittext_slot(
     inittext_begin: usize,
     inittext_end: usize,
 ) -> Result<usize, RoxMapError> {
+    find_inittext_slot_sized(payload, ks, inittext_begin, inittext_end, TRAMPOLINE_SIZE)
+}
+
+fn find_inittext_slot_sized(
+    payload: &[u8],
+    ks: &Kallsyms,
+    inittext_begin: usize,
+    inittext_end: usize,
+    size: usize,
+) -> Result<usize, RoxMapError> {
     if inittext_end <= inittext_begin || inittext_end > payload.len() {
         return Err(RoxMapError::MissingInitTextSlot);
     }
-    if inittext_end - inittext_begin < TRAMPOLINE_SIZE {
+    if inittext_end - inittext_begin < size {
         return Err(RoxMapError::MissingInitTextSlot);
     }
-    let slot = (inittext_end - TRAMPOLINE_SIZE) & !0xf;
-    if slot < inittext_begin || slot + TRAMPOLINE_SIZE > inittext_end {
+    let slot = (inittext_end - size) & !0xf;
+    if slot < inittext_begin || slot + size > inittext_end {
         return Err(RoxMapError::MissingInitTextSlot);
     }
     if !payload[slot..inittext_end].iter().all(|&b| b == 0) {
@@ -469,10 +509,14 @@ pub fn plan_rodata_rox_patches(
             .map(|v| v as usize)
             .ok_or(RoxMapError::MissingSymbol { name })
     };
-    let map_kernel = get("map_kernel")?;
+    let map_kernel = ks
+        .value_of("map_kernel")
+        .or_else(|| ks.value_of("paging_init"))
+        .map(|v| v as usize)
+        .ok_or(RoxMapError::MissingSymbol { name: "map_kernel" })?;
     let map_kernel_segment = get("map_kernel_segment")?;
     let mark_rodata_ro = get("mark_rodata_ro")?;
-    let update_mapping_prot = get("update_mapping_prot")?;
+    let update_mapping_prot = ks.value_of("update_mapping_prot").map(|v| v as usize);
     let voffset = get("kimage_voffset")?;
     let rodata = get("__start_rodata")?;
     let init_begin = ks
@@ -491,7 +535,13 @@ pub fn plan_rodata_rox_patches(
         return Err(RoxMapError::WrongHoleKind);
     }
 
-    let create_pgd = find_create_pgd_locked(payload, ks, update_mapping_prot, map_kernel_segment)?;
+    let create_pgd = find_create_pgd_locked(
+        payload,
+        ks,
+        update_mapping_prot,
+        Some(mark_rodata_ro),
+        map_kernel_segment,
+    )?;
     let call_site = find_map_kernel_rodata_call(
         payload,
         ks,
@@ -500,8 +550,14 @@ pub fn plan_rodata_rox_patches(
         rodata,
         init_begin,
     )?;
-    let (adrp_site, adrp_rd) =
-        find_mark_rodata_adrp(payload, ks, mark_rodata_ro, init_begin, update_mapping_prot)?;
+    let (adrp_site, adrp_rd) = find_mark_rodata_adrp(
+        payload,
+        ks,
+        mark_rodata_ro,
+        init_begin,
+        update_mapping_prot,
+        create_pgd,
+    )?;
     let slot = find_inittext_slot(payload, ks, inittext_begin, inittext_end)?;
 
     let voffset_off = (voffset & 0xfff) as u32;
@@ -544,6 +600,193 @@ pub fn plan_rodata_rox_patches(
             at: adrp_site,
             expect: vec![read_u32(payload, adrp_site).unwrap_or(0)],
             patch: vec![mark_adrp],
+        },
+    ];
+    Ok((slot, patches))
+}
+
+/// Encode the `TAIL_TRAMPOLINE_SIZE`-instruction `.init.text` trampoline used by
+/// `HoleKind::TailAppend`.
+///
+/// Intercepts `map_kernel`'s `BL map_kernel_segment(pgdp, _data, _end, PAGE_KERNEL, vm, flags, vm_flags)`:
+/// 1. `memblock_reserve(__pa(_end), alloc_size)`
+/// 2. `map_kernel_segment(pgdp, _data, _end + alloc_size, PAGE_KERNEL, vm, flags | 1, vm_flags)`
+/// 3. `__create_pgd_mapping_locked(pgdp, __pa(_end), _end, stub_pages * PAGE, PAGE_KERNEL_ROX, NULL, 3)`
+#[allow(clippy::too_many_arguments)]
+fn encode_tail_trampoline(
+    slot: usize,
+    map_kernel_segment: usize,
+    memblock_reserve: usize,
+    create_pgd: usize,
+    voffset_page: usize,
+    voffset_off: u32,
+    alloc_pages: u32,
+    stub_pages: u32,
+) -> Result<[u32; 47], RoxMapError> {
+    let bl_res =
+        encode_bl(slot + 20 * 4, memblock_reserve).ok_or(RoxMapError::BranchOutOfRange {
+            what: "trampoline->memblock_reserve",
+        })?;
+    let bl_mks =
+        encode_bl(slot + 28 * 4, map_kernel_segment).ok_or(RoxMapError::BranchOutOfRange {
+            what: "trampoline->map_kernel_segment",
+        })?;
+    let bl_pgd = encode_bl(slot + 39 * 4, create_pgd).ok_or(RoxMapError::BranchOutOfRange {
+        what: "trampoline->__create_pgd_mapping_locked",
+    })?;
+    let adrp_voff =
+        encode_adrp(slot + 14 * 4, voffset_page, 8).ok_or(RoxMapError::BranchOutOfRange {
+            what: "trampoline->kimage_voffset",
+        })?;
+    let ldr_voff = 0xf940_0108u32 | (((voffset_off & 0xfff) >> 3) << 10);
+    // movz x1, #alloc_pages; lsl x1, x1, #12
+    let movz_alloc = 0xd280_0001u32 | ((alloc_pages & 0xffff) << 5);
+    let lsl_alloc = 0xd374_cc21u32;
+    // add x2, x21, #alloc_pages, lsl #12
+    let add_end =
+        0x9140_02a2u32 | ((alloc_pages & 0xfff) << 10) | (((alloc_pages >> 12) & 1) << 22);
+    // movz x3, #stub_pages; lsl x3, x3, #12
+    let movz_stub = 0xd280_0003u32 | ((stub_pages & 0x3f) << 5);
+    let lsl_stub = 0xd374_cc63u32;
+
+    Ok([
+        0xd503_233f, // 0: paciasp
+        0xa9bb_7bfd, // 1: stp x29, x30, [sp, #-0x50]!
+        0xa901_53f3, // 2: stp x19, x20, [sp, #0x10]
+        0xa902_5bf5, // 3: stp x21, x22, [sp, #0x20]
+        0xa903_63f7, // 4: stp x23, x24, [sp, #0x30]
+        0xa904_6bf9, // 5: stp x25, x26, [sp, #0x40]
+        0x9100_03fd, // 6: mov x29, sp
+        0xaa00_03f3, // 7: mov x19, x0 (pgdp)
+        0xaa01_03f4, // 8: mov x20, x1 (_data)
+        0xaa02_03f5, // 9: mov x21, x2 (_end)
+        0xaa03_03f6, // 10: mov x22, x3 (PAGE_KERNEL)
+        0xaa04_03f7, // 11: mov x23, x4 (vm)
+        0xaa05_03f8, // 12: mov x24, x5 (flags)
+        0xaa06_03f9, // 13: mov x25, x6 (vm_flags)
+        adrp_voff,   // 14: adrp x8, page(kimage_voffset)
+        ldr_voff,    // 15: ldr x8, [x8, #off(kimage_voffset)]
+        0xcb08_02ba, // 16: sub x26, x21, x8 (__pa(_end))
+        0xaa1a_03e0, // 17: mov x0, x26
+        0xd280_0001, // 18: movz x1, #alloc_pages (replaced below)
+        0xd374_cc21, // 19: lsl x1, x1, #12 (replaced below)
+        bl_res,      // 20: bl memblock_reserve
+        0xaa13_03e0, // 21: mov x0, x19
+        0xaa14_03e1, // 22: mov x1, x20
+        0x9140_02a2, // 23: add x2, x21, #alloc_pages, lsl #12 (replaced below)
+        0xaa16_03e3, // 24: mov x3, x22
+        0xaa17_03e4, // 25: mov x4, x23
+        0x3200_0305, // 26: orr w5, w24, #1
+        0xaa19_03e6, // 27: mov x6, x25
+        bl_mks,      // 28: bl map_kernel_segment
+        0xaa13_03e0, // 29: mov x0, x19
+        0xaa1a_03e1, // 30: mov x1, x26
+        0xaa15_03e2, // 31: mov x2, x21
+        0xd280_0003, // 32: movz x3, #stub_pages (replaced below)
+        0xd374_cc23, // 33: lsl x3, x3, #12 (replaced below)
+        0xd2e0_0509, // 34: movz x9, #0x28, lsl #48
+        0x8a29_02c4, // 35: bic x4, x22, x9
+        0xb279_0084, // 36: orr x4, x4, #0x80
+        0xaa1f_03e5, // 37: mov x5, xzr
+        0x5280_0066, // 38: mov w6, #3
+        bl_pgd,      // 39: bl __create_pgd_mapping_locked
+        0xa944_6bf9, // 40: ldp x25, x26, [sp, #0x40]
+        0xa943_63f7, // 41: ldp x23, x24, [sp, #0x30]
+        0xa942_5bf5, // 42: ldp x21, x22, [sp, #0x20]
+        0xa941_53f3, // 43: ldp x19, x20, [sp, #0x10]
+        0xa8c5_7bfd, // 44: ldp x29, x30, [sp], #0x50
+        0xd503_23bf, // 45: autiasp
+        0xd65f_03c0, // 46: ret
+    ])
+    .map(|mut insns| {
+        insns[18] = movz_alloc;
+        insns[19] = lsl_alloc;
+        insns[23] = add_end;
+        insns[32] = movz_stub;
+        insns[33] = lsl_stub;
+        insns
+    })
+}
+
+/// Plan the two atomic patches needed to reserve and map a `HoleKind::TailAppend` cave ROX:
+///
+/// Returns `(trampoline_rva, patches)`:
+/// - `init_tail_rox_trampoline` at the tail of `.init.text` (47 instructions)
+/// - `map_kernel` call site `BL map_kernel_segment(_data.._end)` -> `BL init_tail_rox_trampoline`
+pub fn plan_tail_rox_patches(
+    payload: &[u8],
+    ks: &Kallsyms,
+    hole: &Hole,
+    stub_len: usize,
+) -> Result<(usize, Vec<ExtraHookPatch>), RoxMapError> {
+    if hole.kind != HoleKind::TailAppend || !hole.len().is_multiple_of(PAGE) {
+        return Err(RoxMapError::WrongHoleKind);
+    }
+    let get = |name: &'static str| -> Result<usize, RoxMapError> {
+        ks.value_of(name)
+            .map(|v| v as usize)
+            .ok_or(RoxMapError::MissingSymbol { name })
+    };
+    let map_kernel = ks
+        .value_of("map_kernel")
+        .or_else(|| ks.value_of("paging_init"))
+        .map(|v| v as usize)
+        .ok_or(RoxMapError::MissingSymbol { name: "map_kernel" })?;
+    let map_kernel_segment = get("map_kernel_segment")?;
+    let update_mapping_prot = ks.value_of("update_mapping_prot").map(|v| v as usize);
+    let memblock_reserve = get("memblock_reserve")?;
+    let voffset = get("kimage_voffset")?;
+    let data = get("_data")?;
+    let end = get("_end")?;
+    let inittext_begin = get("__inittext_begin")?;
+    let inittext_end = get("__inittext_end")?;
+    if voffset % 8 != 0 {
+        return Err(RoxMapError::MisalignedVoffset { rva: voffset });
+    }
+    if hole.start != end {
+        return Err(RoxMapError::WrongHoleKind);
+    }
+    let alloc_pages = (hole.len() / PAGE) as u32;
+    let stub_pages = stub_len.div_ceil(PAGE) as u32;
+    if alloc_pages == 0 || alloc_pages > 0xfff || stub_pages == 0 || stub_pages > 0xfff {
+        return Err(RoxMapError::WrongHoleKind);
+    }
+    let create_pgd =
+        find_create_pgd_locked(payload, ks, update_mapping_prot, None, map_kernel_segment)?;
+    let call_site =
+        find_map_kernel_segment_call(payload, ks, map_kernel, map_kernel_segment, data, end)?;
+    let slot = find_inittext_slot_sized(
+        payload,
+        ks,
+        inittext_begin,
+        inittext_end,
+        TAIL_TRAMPOLINE_SIZE,
+    )?;
+    let insns = encode_tail_trampoline(
+        slot,
+        map_kernel_segment,
+        memblock_reserve,
+        create_pgd,
+        voffset & !0xfff,
+        (voffset & 0xfff) as u32,
+        alloc_pages,
+        stub_pages,
+    )?;
+    let call_bl = encode_bl(call_site, slot).ok_or(RoxMapError::BranchOutOfRange {
+        what: "map_kernel->init_tail_rox_trampoline",
+    })?;
+    let patches = vec![
+        ExtraHookPatch {
+            name: "init_tail_rox_trampoline".to_string(),
+            at: slot,
+            expect: vec![0u32; insns.len()],
+            patch: insns.to_vec(),
+        },
+        ExtraHookPatch {
+            name: "map_kernel(tail_rox)".to_string(),
+            at: call_site,
+            expect: vec![read_u32(payload, call_site).unwrap_or(0)],
+            patch: vec![call_bl],
         },
     ];
     Ok((slot, patches))
@@ -658,5 +901,36 @@ mod tests {
             decode_bl_target(0x209ff00 + 21 * 4, insns[21]),
             Some(0x3a330)
         );
+    }
+
+    #[test]
+    fn tail_trampoline_encodes_expected_instructions() {
+        let insns = encode_tail_trampoline(
+            0x209ff00, 0x1cebd2c, 0x36a91c, 0x3a330, 0x1664000, 0xa38, 16, 8,
+        )
+        .expect("encode");
+        assert_eq!(insns.len(), 47);
+        assert_eq!(insns[0], 0xd503_233f);
+        assert_eq!(insns[1], 0xa9bb_7bfd);
+        assert_eq!(insns[18], 0xd280_0001 | (16 << 5));
+        assert_eq!(insns[19], 0xd374_cc21);
+        assert_eq!(
+            decode_bl_target(0x209ff00 + 20 * 4, insns[20]),
+            Some(0x36a91c)
+        );
+        assert_eq!(insns[23], 0x9140_02a2 | (16 << 10));
+        assert_eq!(
+            decode_bl_target(0x209ff00 + 28 * 4, insns[28]),
+            Some(0x1cebd2c)
+        );
+        assert_eq!(insns[32], 0xd280_0003 | (8 << 5));
+        assert_eq!(insns[33], 0xd374_cc63);
+        assert_eq!(insns[35], 0x8a29_02c4);
+        assert_eq!(
+            decode_bl_target(0x209ff00 + 39 * 4, insns[39]),
+            Some(0x3a330)
+        );
+        assert_eq!(insns[44], 0xa8c5_7bfd);
+        assert_eq!(insns[46], 0xd65f_03c0);
     }
 }

@@ -184,8 +184,13 @@ pub fn run_verify(
 
     // 2. Unprivileged baseline
     let ctx_before = read_proc_attr_current()?;
-    if File::open("/dev/block/by-name/boot_b").is_ok() {
-        return Err("unprivileged open /dev/block/by-name/boot_b unexpectedly succeeded".into());
+    let active_slot = crate::boot_flash::detect_active_slot();
+    let active_boot_dev = crate::boot_flash::resolve_partition("boot", &active_slot);
+    if File::open(&active_boot_dev).is_ok() {
+        return Err(format!(
+            "unprivileged open {} unexpectedly succeeded",
+            active_boot_dev.display()
+        ));
     }
     if fs::read_dir("/data/adb").is_ok() {
         return Err("unprivileged read_dir /data/adb unexpectedly succeeded".into());
@@ -220,10 +225,12 @@ pub fn run_verify(
             "ELEVATE_OK (uid=0 ctx={ctx_elev} CapEff={cap_eff} selinux_enforce={enforce})"
         ));
 
-        // 3a. Partition SHA-256 reads
-        for part in ["boot_b", "init_boot_b"] {
-            let required = expected.filter(|_| part == "init_boot_b");
-            match sha256_file(&format!("/dev/block/by-name/{part}")) {
+        // 3a. Partition SHA-256 reads (current active slot)
+        for base in ["boot", "init_boot"] {
+            let part = format!("{base}{active_slot}");
+            let req_path = crate::boot_flash::resolve_partition(base, &active_slot);
+            let required = expected.filter(|_| base == "init_boot");
+            match sha256_file(req_path.to_string_lossy().as_ref()) {
                 Ok(actual) => {
                     if required.is_some_and(|hash| !actual.eq_ignore_ascii_case(hash)) {
                         return Err(format!("{part} sha256 mismatch: observed {actual}"));
@@ -441,8 +448,11 @@ pub fn run_verify(
             current_uid()
         ));
     }
-    if File::open("/dev/block/by-name/boot_b").is_ok() {
-        return Err("reverted process still able to open /dev/block/by-name/boot_b".into());
+    if File::open(&active_boot_dev).is_ok() {
+        return Err(format!(
+            "reverted process still able to open {}",
+            active_boot_dev.display()
+        ));
     }
     println!("REVERT_OK (uid={uid_before} ctx={ctx_rev})");
 

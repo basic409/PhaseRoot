@@ -10,6 +10,11 @@ import com.phaseroot.manager.data.model.BridgeResult
 import com.phaseroot.manager.data.model.SveStatus
 import com.phaseroot.manager.data.model.ThemeMode
 import com.phaseroot.manager.data.repo.PhaseRootRepository
+import com.phaseroot.manager.util.AppUpdateInfo
+import com.phaseroot.manager.util.GitHubUpdateChecker
+import com.phaseroot.manager.util.UpdateCheckResult
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -25,6 +30,9 @@ data class SettingsUiState(
     val isSveBusy: Boolean = false,
     val bootPropStatus: BootPropStatus = BootPropStatus(),
     val isPropBusy: Boolean = false,
+    val isCheckingUpdate: Boolean = false,
+    val updateCheckResult: AppUpdateInfo? = null,
+    val updateCheckStatusText: String? = null,
     val snackbarMessage: String? = null,
 )
 
@@ -137,6 +145,36 @@ class SettingsViewModel(
     fun setThemeMode(mode: ThemeMode) = repository.setThemeMode(mode)
 
     fun setReducedMotion(enabled: Boolean) = repository.setReducedMotion(enabled)
+
+    fun checkForUpdates() {
+        if (_uiState.value.isCheckingUpdate) return
+        _uiState.update { it.copy(isCheckingUpdate = true, updateCheckStatusText = null) }
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching { GitHubUpdateChecker.checkLatestRelease() }
+                    .getOrElse { UpdateCheckResult.Error(it.message ?: "检查更新失败") }
+            }
+            when (res) {
+                is UpdateCheckResult.Success -> _uiState.update {
+                    it.copy(
+                        isCheckingUpdate = false,
+                        updateCheckResult = res.info,
+                        updateCheckStatusText = if (res.info.hasUpdate) {
+                            "发现新版本 ${res.info.tagName}"
+                        } else {
+                            "已是最新版本 ${com.phaseroot.manager.BuildConfig.VERSION_NAME}"
+                        },
+                    )
+                }
+                is UpdateCheckResult.Error -> _uiState.update {
+                    it.copy(
+                        isCheckingUpdate = false,
+                        updateCheckStatusText = "检查失败：${res.message}",
+                    )
+                }
+            }
+        }
+    }
 
     fun clearSnackbar() {
         _uiState.update { it.copy(snackbarMessage = null) }

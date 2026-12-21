@@ -14,6 +14,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
 import java.security.MessageDigest
+import java.util.concurrent.TimeUnit
 
 /**
  * Immutable output artifact of a single patch job: bundles file, digest, and length together.
@@ -44,10 +45,32 @@ data class PatchStageEvent(
 class BootPatchEngine(
     private val context: Context,
 ) {
+    @Volatile
+    private var cachedBundledStubFp: String? = null
+
     private val nativePatcher: File
         get() = File(context.applicationInfo.nativeLibraryDir, "libpatch_engine.so")
 
     fun hasNativePatcher(): Boolean = nativePatcher.canExecute()
+
+    /** First 16 lowercase hex chars of `SHA-256(assets/patch/stub.bin)`, matching `PatchConfig::stub_fingerprint`. */
+    fun bundledStubFingerprint(): String {
+        cachedBundledStubFp?.let { return it }
+        val fp = runCatching {
+            val digest = MessageDigest.getInstance("SHA-256")
+            context.assets.open("patch/stub.bin").use { input ->
+                val buf = ByteArray(8192)
+                while (true) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    digest.update(buf, 0, n)
+                }
+            }
+            digest.digest().take(8).joinToString("") { "%02x".format(it) }
+        }.getOrDefault("")
+        if (fp.isNotEmpty()) cachedBundledStubFp = fp
+        return fp
+    }
 
     suspend fun inspectBootImage(uri: Uri): BootImageMetadata = withContext(Dispatchers.IO) {
         val displayName = queryDisplayName(uri) ?: "boot.img"
@@ -77,7 +100,8 @@ class BootPatchEngine(
         entryId: Int,
         secretsName: String?,
         secretsRaw: ByteArray? = null,
-        isMockMode: Boolean,
+        autoRepatch: Boolean = false,
+        saveUnpatchedFile: File? = null,
     ): Flow<PatchStageEvent> = flow {
         if (!metadata.isValidAndroidBoot) {
             emit(
@@ -91,14 +115,9 @@ class BootPatchEngine(
             )
             return@flow
         }
-
         val patcher = nativePatcher
-        if (isMockMode || !patcher.canExecute()) {
-            val message = if (isMockMode) {
-                "演示模式仅提供镜像预检。"
-            } else {
-                "当前 APK 未内置镜像修补引擎。请在电脑上处理镜像。"
-            }
+        if (!patcher.canExecute()) {
+            val message = "当前 APK 未内置镜像修补引擎。请在电脑上处理镜像。"
             emit(
                 PatchStageEvent(
                     stepIndex = 1,
@@ -111,47 +130,17 @@ class BootPatchEngine(
             return@flow
         }
 
-        val entryLabel = if (entryId == 3) "do_syslog (entry_id=3)" else "entry_id=$entryId"
-        // Use a dedicated working directory per patch job so concurrent/repeated jobs never overwrite each other's inputs/outputs.
-    val workDir = File(
-        File(context.cacheDir, "phaseroot-patch").apply { mkdirs() },
-        "job-" + System.currentTimeMillis(),
-    ).apply { mkdirs() }
+        val workDir = File(
+            File(context.cacheDir, "phaseroot-patch").apply { mkdirs() },
+            "job-" + System.currentTimeMillis(),
+        ).apply { mkdirs() }
         val stagedIn = File(workDir, "input_boot.img")
-        val stagedOut = File(workDir, "phaseroot_patched_${metadata.displayName}")
-
         // Copy input image into private cache for deterministic processing / export
         context.contentResolver.openInputStream(bootUri)?.use { input ->
             stagedIn.outputStream().use { out -> input.copyTo(out) }
-        }
+        } ?: error("无法读取所选镜像文件")
 
-        val stages = listOf(
-            "提取内核 Stub 载荷" to "[1/6] 提取 stub blob · 首指令 bti c · 配置槽位签名唯一",
-            "还原内核符号表" to "[2/6] 解析 __ksymtab / kallsyms · Boot v${metadata.headerVersion} (kernel ${metadata.kernelSizeLabel})",
-            "扫描可执行代码空洞" to "[3/6] 定位 .text 可执行空洞 · 免运行期页权限修改",
-            "筛选注入入口" to "[4/6] 选定入口 $entryLabel · 交叉校验间接调用类型哈希通过",
-            "装配密钥配置" to "[5/6] 绑定主密钥配置 (${secretsName ?: "已保存主密钥"}) · 派生 fast_fail_key 完成",
-            "注入并校验输出镜像" to "[6/6] 回写镜像并校验 SHA-256 · 原镜像 ${metadata.sha256.take(12)}…",
-        )
-
-        stages.forEachIndexed { idx, (title, log) ->
-            val step = idx + 1
-            emit(
-                PatchStageEvent(
-                    stepIndex = step,
-                    totalSteps = 6,
-                    stageTitle = title,
-                    logLine = log,
-                )
-            )
-            delay(if (isMockMode) 320L else 260L)
-        }
-
-        if (patcher.canExecute()) {
-            // There is no Rust toolchain on device, so the payload must be the pre-linked build artifact;
-            // bundle it under APK `assets/patch` and unpack it into the cache dir before invoking the engine.
-            // Do not silently produce an all-zero placeholder image when derived material is missing:
-            // flashing such an artifact yields no verification capability while the UI claims success, which is worse than failing.
+        val out = File(workDir, "phaseroot_patched_${metadata.displayName}")
         if (secretsRaw == null) {
             emit(
                 PatchStageEvent(
@@ -164,79 +153,261 @@ class BootPatchEngine(
             )
             return@flow
         }
-
         val stubDir = File(workDir, "stub").apply { mkdirs() }
-            copyAsset("patch/stub.bin", File(stubDir, "stub.bin"))
-            copyAsset("patch/stub.elf", File(stubDir, "stub.elf"))
+        copyAsset("patch/stub.bin", File(stubDir, "stub.bin"))
+        copyAsset("patch/stub.elf", File(stubDir, "stub.elf"))
+        val secretsFile = File(workDir, "secrets.raw").apply { writeBytes(secretsRaw) }
 
-            // 44-byte raw material: entry_id(2) + flags(2) + fast_fail_key(8) + verify_key(32).
-            val secretsFile = secretsRaw?.let { raw ->
-                File(workDir, "secrets.raw").apply { writeBytes(raw) }
-            }
-
-            val cmd = mutableListOf(
-                patcher.absolutePath,
-                "patch",
-                stagedIn.absolutePath,
-                "--out",
-                stagedOut.absolutePath,
-                "--entry-id",
-                entryId.toString(),
-                "--stub-dir",
-                stubDir.absolutePath,
-                // Bind input digest to the pre-checked image; overwrite target if present (cache holds this job's output).
-                "--expect-input",
-                metadata.sha256,
-                "--force-overwrite",
+        val result = try {
+            invokePatchNative(
+                inputFile = stagedIn,
+                outFile = out,
+                entryId = entryId,
+                stubDir = stubDir,
+                secretsRawFile = secretsFile,
+                expectInputSha256 = metadata.sha256,
+                autoRepatch = autoRepatch,
+                saveUnpatchedFile = saveUnpatchedFile,
             )
-            if (secretsFile != null) {
-                cmd += "--secrets-raw"
-                cmd += secretsFile.absolutePath
-            }
-            val proc = ProcessBuilder(cmd).redirectErrorStream(true).start()
-            val procOut = proc.inputStream.bufferedReader().readText()
-            val code = proc.waitFor()
-            if (code != 0) {
-                emit(
-                    PatchStageEvent(
-                        stepIndex = 6,
-                        totalSteps = 6,
-                        stageTitle = "修补失败",
-                        logLine = procOut.ifBlank { "patch-engine 退出码 $code" },
-                        error = "内核修补引擎返回错误码 $code",
-                    )
-                )
-                return@flow
-            }
+        } finally {
+            scrubAndDelete(secretsFile)
+        }
+        if (result.first != 0) {
             emit(
                 PatchStageEvent(
                     stepIndex = 6,
                     totalSteps = 6,
-                    stageTitle = "修补完成",
-                    logLine = procOut.ifBlank { "输出文件已就绪：${stagedOut.name}" },
-                    completed = true,
-                    artifact = PatchArtifact(
-                        file = stagedOut,
-                        sha256 = sha256Of(stagedOut),
-                        lengthBytes = stagedOut.length(),
-                    ),
+                    stageTitle = "修补失败",
+                    logLine = result.second.ifBlank { "libpatch_engine.so 退出码 ${result.first}" },
+                    error = "内核修补引擎返回错误码 ${result.first}",
                 )
             )
-        } else {
-            emit(
-                PatchStageEvent(
-                    stepIndex = 1,
-                    totalSteps = 6,
-                    stageTitle = "引擎不可用",
-                    logLine = "修补引擎已不可用。",
-                    error = "修补引擎已不可用。",
-                )
-            )
+            return@flow
         }
+        emit(
+            PatchStageEvent(
+                stepIndex = 6,
+                totalSteps = 6,
+                stageTitle = "修补完成",
+                logLine = result.second.lineSequence().lastOrNull { it.isNotBlank() }
+                    ?: "输出文件已就绪：${out.name}",
+                completed = true,
+                artifact = PatchArtifact(
+                    file = out,
+                    sha256 = sha256Of(out),
+                    lengthBytes = out.length(),
+                ),
+            )
+        )
     }.flowOn(Dispatchers.IO)
 
-    fun buildCliCommand(metadata: BootImageMetadata, secretsName: String?, entryId: Int): String {
-        val secArg = secretsName?.let { " --secrets-raw $it" } ?: ""
+    /** Patches a local boot image file directly (used by on-device direct flash workflow). */
+    fun patchLocalFile(
+        inputFile: File,
+        outFile: File,
+        entryId: Int,
+        secretsName: String?,
+        secretsRaw: ByteArray?,
+        autoRepatch: Boolean = false,
+        saveUnpatchedFile: File? = null,
+    ): Flow<PatchStageEvent> = flow {
+        if (secretsRaw == null) {
+            emit(
+                PatchStageEvent(
+                    stepIndex = 1, totalSteps = 6, stageTitle = "缺少派生材料",
+                    logLine = "缺少派生密钥", error = "缺少派生材料",
+                )
+            )
+            return@flow
+        }
+        val patcher = nativePatcher
+        if (!patcher.canExecute()) {
+            emit(
+                PatchStageEvent(
+                    stepIndex = 1, totalSteps = 6, stageTitle = "引擎不可用",
+                    logLine = "当前 APK 缺少镜像修补引擎", error = "引擎不可用",
+                )
+            )
+            return@flow
+        }
+        val workDir = File(
+            File(context.cacheDir, "phaseroot-patch").apply { mkdirs() },
+            "direct-" + System.currentTimeMillis(),
+        ).apply { mkdirs() }
+        val stubDir = File(workDir, "stub").apply { mkdirs() }
+        copyAsset("patch/stub.bin", File(stubDir, "stub.bin"))
+        copyAsset("patch/stub.elf", File(stubDir, "stub.elf"))
+        val secretsFile = File(workDir, "secrets.raw").apply { writeBytes(secretsRaw) }
+        outFile.parentFile?.mkdirs()
+        if (outFile.exists()) outFile.delete()
+
+        emit(
+            PatchStageEvent(
+                stepIndex = 3, totalSteps = 6, stageTitle = "执行内核修补",
+                logLine = "[3/6] libpatch_engine.so patch ${inputFile.name}",
+            )
+        )
+        val res = try {
+            invokePatchNative(
+                inputFile = inputFile,
+                outFile = outFile,
+                entryId = entryId,
+                stubDir = stubDir,
+                secretsRawFile = secretsFile,
+                expectInputSha256 = null,
+                autoRepatch = autoRepatch,
+                saveUnpatchedFile = saveUnpatchedFile,
+            )
+        } finally {
+            scrubAndDelete(secretsFile)
+        }
+        if (res.first != 0) {
+            emit(
+                PatchStageEvent(
+                    stepIndex = 6, totalSteps = 6, stageTitle = "修补失败",
+                    logLine = res.second.ifBlank { "libpatch_engine.so 退出码 ${res.first}" },
+                    error = "内核修补引擎返回错误码 ${res.first}",
+                )
+            )
+            return@flow
+        }
+        val sha = sha256Of(outFile)
+        emit(
+            PatchStageEvent(
+                stepIndex = 6, totalSteps = 6, stageTitle = "修补完成",
+                logLine = res.second.lineSequence().lastOrNull { it.isNotBlank() } ?: "输出 ${outFile.name}",
+                completed = true,
+                artifact = PatchArtifact(file = outFile, sha256 = sha, lengthBytes = outFile.length()),
+            )
+        )
+    }.flowOn(Dispatchers.IO)
+
+    /** Invokes `libpatch_engine.so patch ...` with optional `--force-repatch` / `--save-unpatched`. */
+    private fun invokePatchNative(
+        inputFile: File,
+        outFile: File,
+        entryId: Int,
+        stubDir: File,
+        secretsRawFile: File,
+        expectInputSha256: String?,
+        autoRepatch: Boolean,
+        saveUnpatchedFile: File?,
+    ): Pair<Int, String> {
+        val cmd = mutableListOf(
+            nativePatcher.absolutePath,
+            "patch",
+            inputFile.absolutePath,
+            "--out", outFile.absolutePath,
+            "--entry-id", entryId.toString(),
+            "--stub-dir", stubDir.absolutePath,
+            "--secrets-raw", secretsRawFile.absolutePath,
+            "--payload-version", com.phaseroot.manager.BuildConfig.VERSION_CODE.toString(),
+            "--force-overwrite",
+        )
+        if (expectInputSha256 != null) {
+            cmd += listOf("--expect-input", expectInputSha256)
+        }
+        if (autoRepatch) {
+            cmd += "--force-repatch"
+            if (saveUnpatchedFile != null) {
+                cmd += listOf("--save-unpatched", saveUnpatchedFile.absolutePath)
+            }
+        }
+        val proc = ProcessBuilder(cmd).redirectErrorStream(true).start()
+        val stdout = StringBuilder()
+        val reader = Thread {
+            runCatching { proc.inputStream.bufferedReader().use { r -> stdout.append(r.readText()) } }
+        }
+        reader.start()
+        val finished = proc.waitFor(120L, TimeUnit.SECONDS)
+        if (!finished) {
+            proc.destroyForcibly()
+            reader.join(1000)
+            return -2 to "patch-engine 执行超时"
+        }
+        reader.join(2000)
+        return proc.exitValue() to stdout.toString()
+    }
+
+    /** Runs `libpatch_engine.so ksu-check <file>` on a dumped `boot` / `init_boot` image. */
+    fun checkKsuInitBoot(file: File): Pair<Boolean, String>? {
+        val patcher = nativePatcher
+        if (!patcher.canExecute() || !file.isFile) return null
+        return runCatching {
+            val proc = ProcessBuilder(patcher.absolutePath, "ksu-check", file.absolutePath)
+                .redirectErrorStream(true)
+                .start()
+            runCatching { proc.outputStream.close() }
+            val outBuf = StringBuilder()
+            val reader = Thread {
+                runCatching {
+                    proc.inputStream.bufferedReader(Charsets.UTF_8).use { r -> outBuf.append(r.readText()) }
+                }
+            }.apply { isDaemon = true; start() }
+            val finished = proc.waitFor(20L, TimeUnit.SECONDS)
+            if (!finished) {
+                proc.destroyForcibly()
+                runCatching { proc.waitFor(1L, TimeUnit.SECONDS) }
+                reader.join(500)
+                return@runCatching null
+            }
+            reader.join(500)
+            if (proc.exitValue() != 0) return@runCatching null
+            val out = outBuf.toString()
+            val line = out.lines().lastOrNull { it.trim().startsWith("{") && it.trim().endsWith("}") }
+                ?: return@runCatching null
+            val json = JSONObject(line.trim())
+            json.optBoolean("ksu_patched", false) to json.optString("stock_sha1", "")
+        }.getOrNull()
+    }
+
+    /** Runs `libpatch_engine.so ksu-restore <in> --out <out> --force-overwrite`. */
+    fun restoreKsuInitBoot(inputFile: File, outFile: File): Boolean {
+        val patcher = nativePatcher
+        if (!patcher.canExecute() || !inputFile.isFile) return false
+        outFile.parentFile?.mkdirs()
+        if (outFile.exists()) outFile.delete()
+        return runCatching {
+            val proc = ProcessBuilder(
+                patcher.absolutePath,
+                "ksu-restore",
+                inputFile.absolutePath,
+                "--out", outFile.absolutePath,
+                "--force-overwrite",
+            ).redirectErrorStream(true).start()
+            runCatching { proc.outputStream.close() }
+            val reader = Thread {
+                runCatching { proc.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() } }
+            }.apply { isDaemon = true; start() }
+            val finished = proc.waitFor(30L, TimeUnit.SECONDS)
+            if (!finished) {
+                proc.destroyForcibly()
+                runCatching { proc.waitFor(1L, TimeUnit.SECONDS) }
+                reader.join(500)
+                return@runCatching false
+            }
+            reader.join(500)
+            proc.exitValue() == 0 && outFile.isFile && outFile.length() > 4096L
+        }.getOrDefault(false)
+    }
+
+    /** Zero-overwrites a temporary secret file before deleting it. */
+    private fun scrubAndDelete(file: File) {
+        runCatching {
+            if (file.isFile) {
+                val len = file.length().toInt()
+                if (len > 0) file.writeBytes(ByteArray(len))
+            }
+        }
+        runCatching { if (file.exists()) file.delete() }
+    }
+
+    fun buildCliCommand(
+        metadata: BootImageMetadata,
+        secretsName: String?,
+        entryId: Int,
+    ): String {
+        val secArg = secretsName?.let { " --secrets $it" } ?: ""
         return "patch-engine patch ${metadata.displayName} --out patched_${metadata.displayName}" +
             " --stub-dir stub --entry-id $entryId$secArg"
     }
@@ -255,21 +426,12 @@ class BootPatchEngine(
         return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
-    /**
-     * Keyfile export: kept **separate** from patched image export.
-     *
-     * Their contents differ; applying the image job digest would falsely reject valid key exports as digest mismatches.
-     */
     suspend fun exportGeneratedKeyFile(source: File, targetUri: Uri) = withContext(Dispatchers.IO) {
         context.contentResolver.openOutputStream(targetUri)?.use { out ->
             source.inputStream().use { input -> input.copyTo(out) }
         } ?: error("无法写入目标路径")
     }
 
-    /**
-     * Verify the source against the job record, then hash the bytes submitted to the output stream.
-     * A mismatch can be reported after output has started. The destination is never reopened here.
-     */
     suspend fun exportPatchedFile(artifact: PatchArtifact, targetUri: Uri) = withContext(Dispatchers.IO) {
         val source = artifact.file
         val srcDigest = sha256Of(source)

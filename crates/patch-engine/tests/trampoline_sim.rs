@@ -17,7 +17,7 @@ use shared_abi::PatchConfig;
 
 const MEM_BASE: u64 = 0x1000_0000;
 const KERN_ALIAS_BASE: u64 = 0xFFFF_0000_0000_0000 | MEM_BASE;
-const MEM_SIZE: usize = 64 * 1024;
+const MEM_SIZE: usize = 128 * 1024;
 const STACK_TOP: u64 = MEM_BASE + 0xE000;
 const PT_REGS_ADDR: u64 = MEM_BASE + 0xC000;
 const STUB_BASE: u64 = MEM_BASE + 0x1000;
@@ -521,6 +521,47 @@ impl Cpu {
                 continue;
             }
 
+            // CMP Xn, Xm (SUBS XZR, Xn, Xm) / CMP Wn, Wm (SUBS WZR, Wn, Wm)
+            if (insn & 0xFFE0_FC1F) == 0xEB00_001F || (insn & 0xFFE0_FC1F) == 0x6B00_001F {
+                let sf = (insn >> 31) & 1;
+                let rm = (insn >> 16) & 0x1F;
+                let rn = (insn >> 5) & 0x1F;
+                let lhs = self.reg(rn);
+                let rhs = self.reg(rm);
+                if sf == 1 {
+                    let (res, borrow) = lhs.overflowing_sub(rhs);
+                    let n = (res >> 63) & 1;
+                    let z = u64::from(res == 0);
+                    self.nzcv = (n << 31) | (z << 30) | (u64::from(!borrow) << 29);
+                } else {
+                    let l32 = lhs as u32;
+                    let r32 = rhs as u32;
+                    let (res, borrow) = l32.overflowing_sub(r32);
+                    let n = u64::from((res >> 31) & 1);
+                    let z = u64::from(res == 0);
+                    self.nzcv = (n << 31) | (z << 30) | (u64::from(!borrow) << 29);
+                }
+                self.pc = next_pc;
+                continue;
+            }
+
+            // CBZ / CBNZ Xt (64-bit)
+            if (insn & 0x7F00_0000) == 0x3400_0000 {
+                let sf = (insn >> 31) & 1;
+                let op = (insn >> 24) & 1;
+                let imm19 = sign_ext(((insn >> 5) & 0x7FFFF) as u64, 19) * 4;
+                let rt = insn & 0x1F;
+                let val = self.reg(rt);
+                let zero = if sf == 1 { val == 0 } else { (val as u32) == 0 };
+                let take = if op == 0 { zero } else { !zero };
+                self.pc = if take {
+                    (self.pc as i64 + imm19) as u64
+                } else {
+                    next_pc
+                };
+                continue;
+            }
+
             panic!(
                 "unimplemented AArch64 instruction: 0x{insn:08x} @ pc=0x{:x}",
                 self.pc
@@ -898,7 +939,7 @@ fn stub_avc_denied_handles_strict_fast_deny_and_rust_dispatch() {
     cpu.daif = 0;
     cpu.x[3] = 0x10;
     cpu.x[6] = 1;
-    cpu.x[7] = MEM_BASE + 0x8000;
+    cpu.x[7] = MEM_BASE + 0x18000;
     cpu.x[18] = 0xCAFE_1818;
     cpu.x[29] = STACK_TOP + 0x40;
     cpu.x[30] = ORIG_X30;
@@ -919,7 +960,7 @@ fn stub_avc_denied_handles_strict_fast_deny_and_rust_dispatch() {
     cpu.x[2] = 0x33;
     cpu.x[3] = 0x200;
     cpu.x[6] = 0;
-    cpu.x[7] = MEM_BASE + 0x8000;
+    cpu.x[7] = MEM_BASE + 0x18000;
     cpu.x[18] = 0xCAFE_1818;
     cpu.x[29] = STACK_TOP + 0x40;
     cpu.x[30] = ORIG_X30;
@@ -938,7 +979,7 @@ fn stub_avc_denied_handles_strict_fast_deny_and_rust_dispatch() {
                 c.x[4] as u32,
                 c.x[5]
             ),
-            (0x11, 0x22, 0x33, 0x200, 0, MEM_BASE + 0x8000)
+            (0x11, 0x22, 0x33, 0x200, 0, MEM_BASE + 0x18000)
         );
         c.x[18] = 0xDEAD_BAD0;
         c.x[0] = 0;
@@ -949,6 +990,154 @@ fn stub_avc_denied_handles_strict_fast_deny_and_rust_dispatch() {
     assert_eq!(cpu.x[18], 0xCAFE_1818);
     assert_eq!(cpu.x[29], STACK_TOP + 0x40);
     assert_eq!(cpu.daif, 0);
+}
+
+#[test]
+fn stub_avc_denied_v61_handles_strict_fast_pass_and_rust_dispatch() {
+    let Some((mut blob, syms)) = load_stub_and_syms() else {
+        return;
+    };
+    let orig_va = prepare_orig_trampoline(&mut blob, &syms, "__orig_avc_denied");
+
+    // 1. AVC_STRICT (w7 bit 0 = 1): fast pass-through to __orig_avc_denied without calling Rust.
+    let mut cpu = Cpu::new(&blob);
+    cpu.daif = 0;
+    cpu.x[1] = 0x11;
+    cpu.x[7] = 1;
+    cpu.x[18] = 0xCAFE_1818;
+    cpu.x[30] = ORIG_X30;
+    cpu.pc = syms["__stub_avc_denied_v61"];
+    let exit_pc =
+        cpu.step_until_exit(|_, target| panic!("strict mode must not call Rust: 0x{target:x}"));
+    assert_eq!(exit_pc, RESUME_PC);
+    // prepare_orig_trampoline filled the replay slot with `paciasp; sub sp, sp, #0x130`,
+    // so strict fast pass-through executes those two displaced instructions before RESUME_PC.
+    assert_eq!(cpu.sp, STACK_TOP - 0x130);
+    assert_eq!(cpu.x[18], 0xCAFE_1818);
+    assert_eq!(cpu.daif, 0);
+    let _ = orig_va;
+
+    // 2. Non-strict allow: calls rust_avc_denied(ssid=w1, tsid=w2, tclass=w3, requested=w4, flags=w7, avd=[sp]) and returns 0.
+    let mut cpu = Cpu::new(&blob);
+    cpu.daif = 0;
+    cpu.x[0] = 0xAAAA; // state
+    cpu.x[1] = 0x11; // ssid
+    cpu.x[2] = 0x22; // tsid
+    cpu.x[3] = 0x33; // tclass
+    cpu.x[4] = 0x200; // requested
+    cpu.x[5] = 0xBBBB; // driver
+    cpu.x[6] = 0xCCCC; // xperm
+    cpu.x[7] = 0; // flags
+    cpu.x[18] = 0xCAFE_1818;
+    cpu.x[29] = STACK_TOP + 0x40;
+    cpu.x[30] = ORIG_X30;
+    let avd_addr = MEM_BASE + 0x18000;
+    cpu.wr64(STACK_TOP, avd_addr);
+    cpu.pc = syms["__stub_avc_denied_v61"];
+    let rust_body = syms["rust_avc_denied"];
+    let exit_pc = cpu.step_until_exit(|c, target| {
+        assert_eq!(target, rust_body);
+        assert_ne!(c.daif & 0x80, 0);
+        assert_eq!(
+            (
+                c.x[0] as u32,
+                c.x[1] as u32,
+                c.x[2] as u32,
+                c.x[3] as u32,
+                c.x[4] as u32,
+                c.x[5]
+            ),
+            (0x11, 0x22, 0x33, 0x200, 0, avd_addr)
+        );
+        c.x[18] = 0xDEAD_BAD0;
+        c.x[0] = 0;
+    });
+    assert_eq!(exit_pc, ORIG_X30);
+    assert_eq!(cpu.x[0], 0);
+    assert_eq!(cpu.sp, STACK_TOP);
+    assert_eq!(cpu.x[18], 0xCAFE_1818);
+    assert_eq!(cpu.x[29], STACK_TOP + 0x40);
+    assert_eq!(cpu.daif, 0);
+
+    // 3. Non-strict deny (-13): restores x0..x7 and branches to __orig_avc_denied.
+    let mut cpu = Cpu::new(&blob);
+    cpu.daif = 0;
+    cpu.x[0] = 0xAAAA;
+    cpu.x[1] = 0x11;
+    cpu.x[2] = 0x22;
+    cpu.x[3] = 0x33;
+    cpu.x[4] = 0x200;
+    cpu.x[5] = 0xBBBB;
+    cpu.x[6] = 0xCCCC;
+    cpu.x[7] = 0;
+    cpu.x[18] = 0xCAFE_1818;
+    cpu.x[30] = ORIG_X30;
+    cpu.wr64(STACK_TOP, avd_addr);
+    cpu.pc = syms["__stub_avc_denied_v61"];
+    let exit_pc = cpu.step_until_exit(|c, target| {
+        assert_eq!(target, rust_body);
+        c.x[0] = (-13i64) as u64;
+    });
+    assert_eq!(exit_pc, RESUME_PC);
+    assert_eq!(cpu.x[0], 0xAAAA);
+    assert_eq!(cpu.x[1], 0x11);
+    assert_eq!(cpu.x[7], 0);
+    assert_eq!(cpu.sp, STACK_TOP - 0x130);
+    assert_eq!(cpu.x[18], 0xCAFE_1818);
+    assert_eq!(cpu.daif, 0);
+}
+
+#[test]
+fn stub_cfi_slowpath_allows_only_matching_callback_ids() {
+    let Some((mut blob, syms)) = load_stub_and_syms() else {
+        return;
+    };
+    let allow_off = (syms["__cfi_allow_ids"] - STUB_BASE) as usize;
+    let id_ioctl: u64 = 0xff76_f8bc_78e5_b5ad;
+    let id_release: u64 = 0xf723_7fe6_fc53_5ac8;
+    patch_engine::write_cfi_allow_ids(&mut blob, allow_off, id_ioctl, id_release)
+        .expect("write_cfi_allow_ids");
+    let orig_va = prepare_orig_trampoline(&mut blob, &syms, "__orig_cfi_slowpath");
+
+    // 1. Matching (callback_unlocked_ioctl, id_ioctl) -> ret.
+    let mut cpu = Cpu::new(&blob);
+    cpu.x[0] = id_ioctl;
+    cpu.x[1] = syms["callback_unlocked_ioctl"];
+    cpu.x[30] = ORIG_X30;
+    cpu.pc = syms["__stub_cfi_slowpath"];
+    let exit_pc =
+        cpu.step_until_exit(|_, target| panic!("matching ioctl must not call orig: 0x{target:x}"));
+    assert_eq!(exit_pc, ORIG_X30);
+    assert_eq!(cpu.sp, STACK_TOP);
+
+    // 2. Matching (callback_release, id_release) -> ret.
+    let mut cpu = Cpu::new(&blob);
+    cpu.x[0] = id_release;
+    cpu.x[1] = syms["callback_release"];
+    cpu.x[30] = ORIG_X30;
+    cpu.pc = syms["__stub_cfi_slowpath"];
+    let exit_pc = cpu
+        .step_until_exit(|_, target| panic!("matching release must not call orig: 0x{target:x}"));
+    assert_eq!(exit_pc, ORIG_X30);
+
+    // 3. Wrong ID for callback_unlocked_ioctl -> __orig_cfi_slowpath.
+    let mut cpu = Cpu::new(&blob);
+    cpu.x[0] = id_release;
+    cpu.x[1] = syms["callback_unlocked_ioctl"];
+    cpu.x[30] = ORIG_X30;
+    cpu.pc = syms["__stub_cfi_slowpath"];
+    let exit_pc = cpu.step_until_exit(|_, _| {});
+    assert_eq!(exit_pc, RESUME_PC);
+    let _ = orig_va;
+
+    // 4. Unrelated target -> __orig_cfi_slowpath.
+    let mut cpu = Cpu::new(&blob);
+    cpu.x[0] = id_ioctl;
+    cpu.x[1] = syms["rust_avc_denied"];
+    cpu.x[30] = ORIG_X30;
+    cpu.pc = syms["__stub_cfi_slowpath"];
+    let exit_pc = cpu.step_until_exit(|_, _| {});
+    assert_eq!(exit_pc, RESUME_PC);
 }
 
 fn prepare_orig_trampoline(blob: &mut [u8], syms: &HashMap<String, u64>, sym: &str) -> u64 {
@@ -974,8 +1163,8 @@ fn stub_filename_lookup_fast_miss_and_slow_paths_preserve_contract() {
 
     // Helper to allocate kernel-alias struct filename -> cstr
     let setup_fname = |cpu: &mut Cpu, s: &[u8]| -> u64 {
-        let str_va = KERN_ALIAS_BASE + 0x8400;
-        let fname_va = KERN_ALIAS_BASE + 0x8300;
+        let str_va = KERN_ALIAS_BASE + 0x18400;
+        let fname_va = KERN_ALIAS_BASE + 0x18300;
         cpu.wr_bytes(str_va, s);
         cpu.wr64(fname_va, str_va);
         fname_va
@@ -1071,7 +1260,7 @@ fn stub_do_filp_open_fast_miss_and_handled_paths() {
     let mut cpu = Cpu::new(&blob);
     cpu.x[0] = 0xFFFFFF9C;
     cpu.x[1] = (-2i64) as u64; // ERR_PTR(-ENOENT)
-    cpu.x[2] = MEM_BASE + 0x8200;
+    cpu.x[2] = MEM_BASE + 0x18200;
     cpu.x[30] = ORIG_X30;
     cpu.pc = syms["__stub_do_filp_open"];
     let exit_pc =
@@ -1081,13 +1270,13 @@ fn stub_do_filp_open_fast_miss_and_handled_paths() {
 
     // 2. "/product/bin/su\0" handled=1
     let mut cpu = Cpu::new(&blob);
-    let str_va = KERN_ALIAS_BASE + 0x8400;
-    let fname_va = KERN_ALIAS_BASE + 0x8300;
+    let str_va = KERN_ALIAS_BASE + 0x18400;
+    let fname_va = KERN_ALIAS_BASE + 0x18300;
     cpu.wr_bytes(str_va, b"/product/bin/su\0");
     cpu.wr64(fname_va, str_va);
     cpu.x[0] = 0xFFFFFF9C;
     cpu.x[1] = fname_va;
-    cpu.x[2] = MEM_BASE + 0x8200;
+    cpu.x[2] = MEM_BASE + 0x18200;
     cpu.x[18] = 0x1818_CCCC;
     cpu.x[29] = STACK_TOP + 0x80;
     cpu.x[30] = ORIG_X30;

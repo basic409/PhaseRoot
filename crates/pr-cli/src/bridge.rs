@@ -156,8 +156,11 @@ fn handle_line(secrets: &Secrets, token: &[u8], line: &str, guard: &mut ReplayGu
             if sess.elevate().is_err() {
                 return json_err(&id, "EPERM", "elevate failed");
             }
-            let boot_b = sha256_file("/dev/block/by-name/boot_b").unwrap_or_default();
-            let init_boot_b = sha256_file("/dev/block/by-name/init_boot_b").unwrap_or_default();
+            let slot = crate::boot_flash::detect_active_slot();
+            let boot_dev = crate::boot_flash::resolve_partition("boot", &slot);
+            let init_boot_dev = crate::boot_flash::resolve_partition("init_boot", &slot);
+            let boot_sha = sha256_file(&boot_dev.to_string_lossy()).unwrap_or_default();
+            let init_boot_sha = sha256_file(&init_boot_dev.to_string_lossy()).unwrap_or_default();
             let enforce = fs::read_to_string("/sys/fs/selinux/enforce")
                 .map(|s| {
                     if s.trim() == "1" {
@@ -174,14 +177,17 @@ fn handle_line(secrets: &Secrets, token: &[u8], line: &str, guard: &mut ReplayGu
             let module_count = list_modules(mod_dir).map(|v| v.len()).unwrap_or(0);
             let _ = sess.revert();
             format!(
-                "{{\"id\":\"{}\",\"ok\":true,\"api_version\":{},\"kernel_active\":true,\"selinux_mode\":\"{}\",\"kernelsu_active\":{},\"entry_id\":{},\"boot_b_sha256\":\"{}\",\"init_boot_b_sha256\":\"{}\",\"policy_count\":{},\"module_count\":{}}}",
+                "{{\"id\":\"{}\",\"ok\":true,\"api_version\":{},\"kernel_active\":true,\"selinux_mode\":\"{}\",\"kernelsu_active\":{},\"entry_id\":{},\"slot_suffix\":\"{}\",\"boot_sha256\":\"{}\",\"init_boot_sha256\":\"{}\",\"boot_b_sha256\":\"{}\",\"init_boot_b_sha256\":\"{}\",\"policy_count\":{},\"module_count\":{}}}",
                 crate::policy::json_escape(&id),
                 BRIDGE_API_VERSION,
                 enforce,
                 ksu_active,
                 secrets.entry_id,
-                boot_b,
-                init_boot_b,
+                crate::policy::json_escape(&slot),
+                boot_sha,
+                init_boot_sha,
+                boot_sha,
+                init_boot_sha,
                 policy_count,
                 module_count
             )

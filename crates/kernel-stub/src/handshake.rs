@@ -2011,13 +2011,27 @@ pub(crate) unsafe fn restore_opened_file_cred(
             }
         }
     }
-    // `alloc_empty_file` stores `f_cred` at `+0x80` and `cred+0` holds the 8-byte `usage` count.
+    // `alloc_empty_file` stores `f_cred` at `+0x80` and `cred+0` holds `usage`.
+    // Linux 6.6 uses 64-bit `atomic_long_t`; Linux 5.10/5.15/6.1 use 32-bit `atomic_t`
+    // (distinguished by `CredUid` offset: 8 vs 4).
     if cred_matches {
-        let old_usage = unsafe { &*(old_cred as *const AtomicI64) };
-        let init_usage = unsafe { &*(init_cred as *const AtomicI64) };
-        old_usage.fetch_add(1, Ordering::Release);
-        unsafe { write_u64_at(file, file_cred_off, old_cred) };
-        protocol::drop_shared_refcount(init_usage);
+        match cfg.offset_of_slot(OffsetSlot::CredUid.index()) {
+            Some(4) => {
+                let old_u32 = unsafe { &*(old_cred as *const core::sync::atomic::AtomicI32) };
+                let init_u32 = unsafe { &*(init_cred as *const core::sync::atomic::AtomicI32) };
+                old_u32.fetch_add(1, Ordering::Release);
+                unsafe { write_u64_at(file, file_cred_off, old_cred) };
+                protocol::drop_shared_refcount_i32(init_u32);
+            }
+            Some(off) if off >= 8 => {
+                let old_usage = unsafe { &*(old_cred as *const AtomicI64) };
+                let init_usage = unsafe { &*(init_cred as *const AtomicI64) };
+                old_usage.fetch_add(1, Ordering::Release);
+                unsafe { write_u64_at(file, file_cred_off, old_cred) };
+                protocol::drop_shared_refcount(init_usage);
+            }
+            _ => {}
+        }
     }
 }
 

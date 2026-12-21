@@ -40,6 +40,15 @@ jobs:
       - name: cargo test (release)
         run: cargo test --workspace --release
 
+      - name: 验证默认 release 不含 dev-entry
+        run: |
+          set +e
+          OUT=$(cargo run --release --locked -p pr-cli --bin pr-su -- --install-su 0 0 2>&1)
+          RC=$?
+          set -e
+          echo "$OUT"
+          test "$RC" -eq 78 || { echo "expected exit 78, got $RC"; exit 1; }
+          echo "$OUT" | grep -q "ENTRY_STATE=disabled" || { echo "missing ENTRY_STATE=disabled"; exit 1; }
       - name: no_std 目标 check
         run: |
           cargo check --target aarch64-unknown-none -p shared-abi -p crypto-kern
@@ -132,7 +141,7 @@ jobs:
           TEXT=$("$SIZE" stub.elf | awk 'NR==2 {print $1}')
           DATA=$("$SIZE" stub.elf | awk 'NR==2 {print $2}')
           BSS=$("$SIZE" stub.elf | awk 'NR==2 {print $3}')
-          test "$TEXT" -le 30720 || { echo "text 超过 30 KiB"; exit 1; }
+          test "$TEXT" -le 32768 || { echo "text 超过 32 KiB"; exit 1; }
           test "$DATA" -eq 0 || { echo "data 必须为 0（两段式落位）"; exit 1; }
           test "$BSS" -eq 0 || { echo "bss 必须为 0（两段式落位）"; exit 1; }
 
@@ -292,3 +301,24 @@ jobs:
         run: |
           python3 -m py_compile tools/mk_initramfs.py
           bash -n tools/qemu-smoke.sh
+
+  android:
+    name: Android 单元测试 / Lint / Debug 构建
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 配置 JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: 配置 Gradle 缓存
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: 执行 Android 测试、Lint 与 Debug 构建
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug --stacktrace

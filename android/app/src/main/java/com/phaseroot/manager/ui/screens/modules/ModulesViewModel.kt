@@ -209,7 +209,7 @@ class ModulesViewModel(
                             state.copy(
                                 isLoading = false,
                                 isRefreshing = false,
-                                removalAvailable = !repository.isMockMode(),
+                                removalAvailable = true,
                                 items = res.data.map { mod ->
                                     val previous = existing[mod.id]?.takeIf { it.module.version == mod.version }
                                     ModuleItemUi(
@@ -217,14 +217,10 @@ class ModulesViewModel(
                                         isRunning = previous?.isRunning ?: false,
                                         isRemoving = previous?.isRemoving ?: false,
                                         shakeCount = previous?.shakeCount ?: 0,
-                                        runEvidence = if (repository.isMockMode()) {
-                                            ModuleRunEvidence.SIMULATED
-                                        } else {
-                                            reconcileModuleEvidence(
-                                                previous?.runEvidence?.takeUnless { it == ModuleRunEvidence.SIMULATED },
-                                                mod.isDaemon, mod.running,
-                                            )
-                                        },
+                                        runEvidence = reconcileModuleEvidence(
+                                            previous?.runEvidence?.takeUnless { it == ModuleRunEvidence.SIMULATED },
+                                            mod.isDaemon, mod.running,
+                                        ),
                                     )
                                 },
                                 errorMessage = null,
@@ -276,7 +272,7 @@ class ModulesViewModel(
         val current = _uiState.value.items.firstOrNull { it.module.id == item.module.id } ?: return
         if (!current.module.enabled || current.isRunning || current.isRemoving) return
         val id = item.module.id
-        val simulated = repository.isMockMode()
+        val simulated = false
         updateModule(id) { it.copy(isRunning = true) }
         viewModelScope.launch {
             when (val res = repository.runModule(id)) {
@@ -353,7 +349,7 @@ class ModulesViewModel(
     fun confirmRemoval() {
         val state = _uiState.value
         val selected = state.pendingRemoval ?: return
-        if (!state.removalAvailable || state.removalInProgress || repository.isMockMode()) return
+        if (!state.removalAvailable || state.removalInProgress) return
         if (state.removalTarget() == null) {
             _uiState.update { it.copy(removalError = "模块状态已变化，请关闭并重新选择") }
             return

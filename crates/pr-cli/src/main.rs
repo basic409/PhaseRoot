@@ -20,6 +20,7 @@ use std::process::ExitCode;
 
 mod apk_sig;
 mod authorization;
+mod boot_flash;
 mod bridge;
 #[allow(dead_code)]
 mod client;
@@ -34,6 +35,7 @@ mod privacy;
 mod prop;
 mod safe_fs;
 mod selftest;
+mod sha1;
 mod sha256;
 mod subject_txn;
 mod sve;
@@ -111,7 +113,7 @@ fn usage_text() -> String {
          daemon   start|stop|status\n\
          policy   list|allow|deny|revoke|check|flush\n\
          mod      list|install|remove|run|stop|status|logs|boot-stage|selftest|inspect|foreign-list|runtime-version|sync-avc\n\
-         boot     install-hooks|status
+         boot     install-hooks|status|slot-info|dump|flash|restore|find-ksu-backup|reboot
          migrate  scan|clean --yes|keep [--root DIR]
 device   profile [--root DIR] [--state DIR]\n\
          sve      install|status|verify|tables|feed|clean|reconcile\n\
@@ -137,6 +139,9 @@ fn print_usage() {
 fn take_opt(args: &[String], name: &str) -> Option<String> {
     let mut i = 0;
     while i + 1 < args.len() {
+        if args[i] == "--" {
+            break;
+        }
         if args[i] == name {
             return Some(args[i + 1].clone());
         }
@@ -146,7 +151,9 @@ fn take_opt(args: &[String], name: &str) -> Option<String> {
 }
 
 fn has_flag(args: &[String], name: &str) -> bool {
-    args.iter().any(|a| a == name)
+    args.iter()
+        .take_while(|a| a.as_str() != "--")
+        .any(|a| a == name)
 }
 
 /// Raw arguments after `--`.
@@ -2868,7 +2875,14 @@ fn boot_stage_json(
 // ---------------------------------------------------------------- boot
 
 fn cmd_boot(args: &[String]) -> CmdResult {
-    with_elevation(args, || boot_inner(args))
+    // When invoked under external root (KernelSU / Magisk / APatch `su`), we are already euid 0
+    // and must execute directly without requiring PhaseRoot secrets; otherwise elevate through
+    // the PhaseRoot kernel handshake when credentials are available.
+    if libc_getuid() == 0 {
+        boot_inner(args)
+    } else {
+        with_elevation(args, || boot_inner(args))
+    }
 }
 
 fn boot_inner(args: &[String]) -> CmdResult {
@@ -3140,6 +3154,12 @@ fn boot_inner(args: &[String]) -> CmdResult {
             );
             Ok(())
         }
+        "slot-info" => boot_flash::cmd_slot_info(args),
+        "dump" => boot_flash::cmd_dump(args),
+        "flash" => boot_flash::cmd_flash(args),
+        "restore" => boot_flash::cmd_restore(args),
+        "find-ksu-backup" => boot_flash::cmd_find_ksu_backup(args),
+        "reboot" => boot_flash::cmd_reboot(args),
         other => Err(format!("unknown boot subcommand: {other}")),
     }
 }
@@ -3521,23 +3541,31 @@ fn cmd_daemon(args: &[String]) -> CmdResult {
             }
             // Device-bound sealed passphrase: the file on disk is ciphertext only, and the
             // wrapping key comes from the boot image, so no plaintext credential is persisted.
+            // For --pass-file, read it here (elevated) and pipe it over stdin so the daemon never
+            // rejects an app-owned (uid != 0) temp file via read_trusted_root_file.
             let sealed = take_opt(args, "--sealed");
-            let sealed_pass: Option<String> = match sealed.as_deref() {
-                Some(path) => {
-                    let blob =
-                        std::fs::read(path).map_err(|e| format!("read sealed {path}: {e}"))?;
-                    let secrets = load_secrets(args)?;
-                    let kek = pr_keys::derive_symmetric(
-                        &secrets.verify_key,
-                        b"phaseroot-seal-v1",
-                        b"passphrase",
-                    )
-                    .map_err(|e| format!("derive seal key: {e}"))?;
-                    let plain = pr_keys::open_symmetric(&kek, &blob, b"pr-pass-v1")
-                        .map_err(|e| format!("open sealed: {e}"))?;
-                    Some(String::from_utf8(plain).map_err(|_| "sealed pass not utf8")?)
+            let pipe_pass: Option<String> = if let Some(path) = sealed.as_deref() {
+                let blob = std::fs::read(path).map_err(|e| format!("read sealed {path}: {e}"))?;
+                let secrets = load_secrets(args)?;
+                let kek = pr_keys::derive_symmetric(
+                    &secrets.verify_key,
+                    b"phaseroot-seal-v1",
+                    b"passphrase",
+                )
+                .map_err(|e| format!("derive seal key: {e}"))?;
+                let plain = pr_keys::open_symmetric(&kek, &blob, b"pr-pass-v1")
+                    .map_err(|e| format!("open sealed: {e}"))?;
+                Some(String::from_utf8(plain).map_err(|_| "sealed pass not utf8")?)
+            } else if let Some(pf) = pass_file.as_deref() {
+                let raw =
+                    std::fs::read_to_string(pf).map_err(|e| format!("read pass-file {pf}: {e}"))?;
+                let pass = raw.trim_end_matches(['\n', '\r']).to_string();
+                if pass.is_empty() {
+                    return Err("empty passphrase".into());
                 }
-                None => None,
+                Some(pass)
+            } else {
+                None
             };
             let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
             let daemon = take_opt(args, "--daemon-bin")
@@ -3571,13 +3599,8 @@ fn cmd_daemon(args: &[String]) -> CmdResult {
             };
             // Write config to a root-only file so the command line only exposes argv[0].
             let mut conf = format!(
-                "salt={salt}\nsocket={socket}\npolicy={policy}\npub_out={}\npass_file={}\nname=hwmon\n",
+                "salt={salt}\nsocket={socket}\npolicy={policy}\npub_out={}\npass_file=\nname=hwmon\n",
                 pub_out,
-                if sealed_pass.is_some() {
-                    String::new()
-                } else {
-                    pass_file.clone().unwrap_or_default()
-                }
             );
             // Only emit the key when a path was given: an empty `secrets=` would make the daemon
             // treat an empty path as configured and log a misleading trust failure.
@@ -3621,7 +3644,7 @@ fn cmd_daemon(args: &[String]) -> CmdResult {
                     "--name",
                     "hwmon",
                 ]);
-                if sealed_pass.is_none() {
+                if pipe_pass.is_none() {
                     if let Some(pf) = &pass_file {
                         cmd.args(["--pass-file", pf]);
                     }
@@ -3630,9 +3653,9 @@ fn cmd_daemon(args: &[String]) -> CmdResult {
                     cmd.args(["--secrets", path]);
                 }
             }
-            if sealed_pass.is_some() {
+            if pipe_pass.is_some() {
                 cmd.stdin(std::process::Stdio::piped());
-            } else if pass_file.is_none() {
+            } else {
                 cmd.stdin(std::process::Stdio::inherit());
             }
             if let Some(parent) = Path::new(&socket).parent() {
@@ -3664,7 +3687,7 @@ fn cmd_daemon(args: &[String]) -> CmdResult {
             }
             let mut child = cmd.spawn().map_err(|e| format!("spawn daemon: {e}"))?;
             let pid = child.id();
-            if let Some(pass) = sealed_pass.as_deref() {
+            if let Some(pass) = pipe_pass.as_deref() {
                 use std::io::Write;
                 if let Some(mut stdin) = child.stdin.take() {
                     let _ = stdin.write_all(pass.as_bytes());
@@ -4039,6 +4062,34 @@ mod tests {
     fn take_opt_returns_none_without_value() {
         let args: Vec<String> = ["--uid"].iter().map(|s| s.to_string()).collect();
         assert!(super::take_opt(&args, "--uid").is_none());
+    }
+
+    #[test]
+    fn take_opt_stops_at_double_dash() {
+        let args: Vec<String> = [
+            "exec",
+            "--key64-stdin",
+            "--",
+            "prctl",
+            "daemon",
+            "start",
+            "--secrets",
+            "/data/adb/phaseroot/secrets",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(super::take_opt(&args, "--secrets"), None);
+        assert!(super::has_flag(&args, "--key64-stdin"));
+    }
+
+    #[test]
+    fn has_flag_stops_at_double_dash() {
+        let args: Vec<String> = ["exec", "--", "prctl", "--key64-stdin"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert!(!super::has_flag(&args, "--key64-stdin"));
     }
 
     #[test]
@@ -4772,5 +4823,13 @@ mod tests {
         assert_eq!(s1.entry_id, s2.entry_id);
         assert_eq!(s1.fast_fail_key, s2.fast_fail_key);
         assert_eq!(s1.verify_key, s2.verify_key);
+    }
+
+    #[test]
+    #[cfg(not(feature = "dev-entry"))]
+    fn default_build_disables_dev_entry() {
+        const {
+            assert!(!cfg!(feature = "dev-entry"));
+        }
     }
 }

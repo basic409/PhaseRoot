@@ -24,6 +24,8 @@ pub mod boottrigger;
 #[cfg(target_arch = "aarch64")]
 pub mod handshake;
 pub mod initrc;
+/// Load-time kernel module blacklist enforcement (anti-root vendor modules).
+pub mod modblock;
 /// Single-file redirect that serves the staged `init.rc` to init (pid 1) only.
 ///
 /// The pure admission policy is host-testable; the kernel entry points are `aarch64`-only.

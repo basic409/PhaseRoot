@@ -185,6 +185,7 @@ pub fn assemble(
         ),
         (SymSlot::ArchCopyFromUser, "__arch_copy_from_user"),
         (SymSlot::ArchCopyToUser, "__arch_copy_to_user"),
+        (SymSlot::ModuleBlacklist, "module_blacklist"),
     ];
     for (slot, name) in SYM_NAMES {
         let v = resolve_core_symbol(ks, name).unwrap_or(0);

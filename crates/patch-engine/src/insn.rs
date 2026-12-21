@@ -101,6 +101,25 @@ const MOV_OP: u32 = 0xAA00_03E0;
 const ADD_IMM_MASK: u32 = 0xFF80_0000;
 const ADD_IMM_OP: u32 = 0x9100_0000;
 
+/// `add xD, xN, xM{, lsl #s}` shifted register: `(insn & 0xFF20_0000) == 0x8B00_0000`.
+const ADD_REG_SHIFTED_MASK: u32 = 0xFF20_0000;
+const ADD_REG_SHIFTED_OP: u32 = 0x8B00_0000;
+
+/// `add xD, xN, wM{, uxtw/sxtw #s}` extended register: `(insn & 0xFFE0_0000) == 0x8B20_0000`.
+const ADD_REG_EXT_MASK: u32 = 0xFFE0_0000;
+const ADD_REG_EXT_OP: u32 = 0x8B20_0000;
+
+/// `ldar xT, [xN]` (acquire 64-bit load, no offset): `(insn & 0xFFFF_FC00) == 0xC8DF_FC00`.
+const LDAR_X_MASK: u32 = 0xFFFF_FC00;
+const LDAR_X_OP: u32 = 0xC8DF_FC00;
+
+/// `ldapr xT, [xN]` (ARMv8.3 RCpc acquire 64-bit load): `(insn & 0xFFFF_FC00) == 0xF8BF_C000`.
+const LDAPR_X_MASK: u32 = 0xFFFF_FC00;
+const LDAPR_X_OP: u32 = 0xF8BF_C000;
+
+/// `ret` instruction (`ret` / `ret x30`).
+const RET_X30: u32 = 0xD65F_03C0;
+
 /// `bl #imm26`: `(insn & 0xFC00_0000) == 0x9400_0000`.
 const BL_MASK: u32 = 0xFC00_0000;
 const BL_OP: u32 = 0x9400_0000;
@@ -433,20 +452,41 @@ fn trace(payload: &[u8], start: usize, end: usize) -> Vec<Access> {
             chain: Vec::new(),
         })
     });
+    // Snapshot of callee-saved registers x19..x28 (index 0..10) holding tracked provenance.
+    // Clang PGO/outlining (e.g. 6.6.77 seq_open / __fput) places an early-return epilogue
+    // (`ldp x20, x19, [sp, #...]; ret`) before the happy path; restoring the snapshot at
+    // `ret` prevents those epilogue `ldp`s from erasing provenance for the subsequent body.
+    let mut saved_callee: [Option<Provenance>; 10] = std::array::from_fn(|_| None);
+    // Track `add xD, xN, #imm` so a following `ldar xT, [xD]` (e.g. `get_task_cred` on 5.10/5.15)
+    // records the field access at `imm` instead of only propagating base provenance.
+    let mut pending_add_imm: [Option<(Provenance, u16)>; 32] = std::array::from_fn(|_| None);
     let end = end.min(payload.len());
     let mut p = start;
     while p + 4 <= end {
         let Some(insn) = rd_u32(payload, p) else {
             break;
         };
-        if insn & MRS_SP_EL0_MASK == MRS_SP_EL0_OP {
+        if insn == RET_X30 {
+            for (i, slot) in prov.iter_mut().enumerate().skip(19).take(10) {
+                if let Some(saved) = saved_callee[i - 19].clone() {
+                    *slot = Some(saved);
+                }
+            }
+            for slot in pending_add_imm.iter_mut() {
+                *slot = None;
+            }
+        } else if insn & MRS_SP_EL0_MASK == MRS_SP_EL0_OP {
             prov[(insn & 0x1F) as usize] = Some(Provenance {
                 root: Root::Task,
                 chain: Vec::new(),
             });
+            pending_add_imm[(insn & 0x1F) as usize] = None;
         } else if insn & BL_MASK == BL_OP {
             // Calls clobber all caller-saved registers (x0–x17); clear them to avoid stale provenance.
             for slot in prov.iter_mut().take(18) {
+                *slot = None;
+            }
+            for slot in pending_add_imm.iter_mut().take(18) {
                 *slot = None;
             }
         } else if insn & MOV_MASK == MOV_OP {
@@ -454,12 +494,65 @@ fn trace(payload: &[u8], start: usize, end: usize) -> Vec<Access> {
             let rd = (insn & 0x1F) as usize;
             // `mov xD, xzr` (rm == 31) clears provenance.
             prov[rd] = if rm == 31 { None } else { prov[rm].clone() };
+            pending_add_imm[rd] = if rm == 31 {
+                None
+            } else {
+                pending_add_imm[rm].clone()
+            };
+            if (19..29).contains(&rd) && prov[rd].is_some() {
+                saved_callee[rd - 19] = prov[rd].clone();
+            }
         } else if insn & ADD_IMM_MASK == ADD_IMM_OP {
             // `add xD, xN, #imm` takes an address rather than dereferencing: it still points
             // into the same object, so propagate `xN`'s provenance without appending an offset.
             let rn = ((insn >> 5) & 0x1F) as usize;
             let rd = (insn & 0x1F) as usize;
+            let imm12 = ((insn >> 10) & 0xFFF) as u16;
+            let sh = (insn >> 22) & 1;
             prov[rd] = prov[rn].clone();
+            pending_add_imm[rd] = if sh == 0 && imm12 != 0 {
+                prov[rn].clone().map(|base| (base, imm12))
+            } else {
+                None
+            };
+            if (19..29).contains(&rd) && prov[rd].is_some() {
+                saved_callee[rd - 19] = prov[rd].clone();
+            }
+        } else if (insn & ADD_REG_SHIFTED_MASK == ADD_REG_SHIFTED_OP)
+            || (insn & ADD_REG_EXT_MASK == ADD_REG_EXT_OP)
+        {
+            // `add xD, xN, xM{, lsl/sxtw/uxtw}` (e.g. `cap_capable` indexing `cap[]`):
+            // propagate base provenance without appending an offset.
+            let rn = ((insn >> 5) & 0x1F) as usize;
+            let rd = (insn & 0x1F) as usize;
+            prov[rd] = prov[rn].clone();
+            pending_add_imm[rd] = None;
+            if (19..29).contains(&rd) && prov[rd].is_some() {
+                saved_callee[rd - 19] = prov[rd].clone();
+            }
+        } else if (insn & LDAR_X_MASK == LDAR_X_OP) || (insn & LDAPR_X_MASK == LDAPR_X_OP) {
+            let rn = ((insn >> 5) & 0x1F) as usize;
+            let rt = (insn & 0x1F) as u8;
+            if let Some((base, imm)) = pending_add_imm[rn].clone() {
+                out.push(Access {
+                    root: base.root,
+                    chain: base.chain.clone(),
+                    offset: imm,
+                    width: Width::X,
+                    is_store: false,
+                    at: p,
+                    rt,
+                });
+                let mut chain = base.chain;
+                chain.push(imm);
+                prov[rt as usize] = Some(Provenance {
+                    root: base.root,
+                    chain,
+                });
+            } else {
+                prov[rt as usize] = None;
+            }
+            pending_add_imm[rt as usize] = None;
         } else if insn & LDR_X_MASK == LDR_X_OP {
             let (rn, rt, imm) = decode_mem(insn, 8);
             if let Some(base) = prov[rn as usize].clone() {
@@ -482,6 +575,7 @@ fn trace(payload: &[u8], start: usize, end: usize) -> Vec<Access> {
                 // Base provenance unknown -> destination is no longer a trackable pointer.
                 prov[rt as usize] = None;
             }
+            pending_add_imm[rt as usize] = None;
         } else if insn & STR_X_MASK == STR_X_OP {
             let (rn, rt, imm) = decode_mem(insn, 8);
             if let Some(base) = prov[rn as usize].clone() {
@@ -510,16 +604,101 @@ fn trace(payload: &[u8], start: usize, end: usize) -> Vec<Access> {
             }
             // 32-bit value is not a pointer: clear so subsequent `ldr x?,[xT,#imm]` won't misread it.
             prov[rt as usize] = None;
+            pending_add_imm[rt as usize] = None;
         } else if let Some((rt, rt2)) = ldp_targets(insn) {
             // `ldp` overwrites **two** registers; clearing only `Rt` leaves stale provenance in `Rt2`.
             prov[rt as usize] = None;
             prov[rt2 as usize] = None;
+            pending_add_imm[rt as usize] = None;
+            pending_add_imm[rt2 as usize] = None;
         } else if clobbers_rd(insn) {
-            prov[(insn & 0x1F) as usize] = None;
+            let rd = (insn & 0x1F) as usize;
+            prov[rd] = None;
+            pending_add_imm[rd] = None;
         }
         p += 4;
     }
     out
+}
+
+/// Scan forward from `at` (a `ldr xRt, [xN, #imm]` loading an indirect call target)
+/// to detect LLVM Jump-Table CFI (Linux 5.10/5.15: `-fsanitize=cfi` / `-fsanitize=kcfi` jump table).
+///
+/// Pattern before `blr x<rt>`:
+///   `adrp x9, __cfi_jt_page`; `add x9, x9, #lo12`; `sub x9, x<rt>, x9`; `extr x9, x9, x9, #12`
+///   `cmp x9, #imm`; `b.hs <slowpath>`
+/// Slowpath loads 64-bit `type_id` into `x0` (`movz`/`movk`) and calls `bl __cfi_slowpath[_diag]`.
+///
+/// Returns `Some(type_id)` when a jump-table check sequence is found before `blr x<rt>`.
+fn jt_cfi_id_after(payload: &[u8], at: usize, rt: u8, fn_end: usize) -> Option<u64> {
+    let limit = at.saturating_add(0x40).min(fn_end).min(payload.len());
+    let mut p = at + 4;
+    let mut saw_sub_ror = false;
+    let mut slowpath_target: Option<usize> = None;
+    while p + 4 <= limit {
+        let insn = rd_u32(payload, p)?;
+        // `blr x<rt>` -> stop scanning; no jump-table CFI before this call.
+        if (insn & BLR_MASK) == BLR_OP && ((insn >> 5) & 0x1F) as u8 == rt {
+            break;
+        }
+        // `extr xD, xD, xD, #imm` (ror #imm): `(insn & 0xFFE0_0000) == 0x93C0_0000`.
+        if (insn & 0xFFE0_0000) == 0x93C0_0000 {
+            let rd = (insn & 0x1F) as usize;
+            let rn = ((insn >> 5) & 0x1F) as usize;
+            let rm = ((insn >> 16) & 0x1F) as usize;
+            let imms = (insn >> 10) & 0x3F;
+            if rd == rn && rn == rm && (1..=16).contains(&imms) {
+                saw_sub_ror = true;
+            }
+        }
+        // `b.hs` / `b.cs` (cond = 0b000010 = 2): `(insn & 0xFF00_001F) == 0x5400_0002`.
+        if saw_sub_ror && (insn & 0xFF00_001F) == 0x5400_0002 {
+            let imm = ((insn >> 5) & 0x7FFFF) as i64;
+            let signed = if imm & (1 << 18) != 0 {
+                imm - (1 << 19)
+            } else {
+                imm
+            };
+            let target = (p as i64 + signed * 4) as usize;
+            if target >= at && target < fn_end && target < payload.len() {
+                slowpath_target = Some(target);
+                break;
+            }
+        }
+        p += 4;
+    }
+    let target = slowpath_target?;
+    // Parse the slowpath block to assemble 64-bit x0 type_id.
+    let slow_end = target.saturating_add(0x40).min(fn_end).min(payload.len());
+    let mut q = target;
+    let mut x0: Option<u64> = None;
+    while q + 4 <= slow_end {
+        let w = rd_u32(payload, q)?;
+        // `movz x0, #imm, lsl #shift`: `(w & 0xFF80_001F) == 0xD280_0000`
+        if (w & 0xFF80_001F) == 0xD280_0000 {
+            let imm = ((w >> 5) & 0xFFFF) as u64;
+            let sh = ((w >> 21) & 3) * 16;
+            x0 = Some(imm << sh);
+        } else if (w & 0xFF80_001F) == 0xF280_0000 {
+            // `movk x0, #imm, lsl #shift`
+            let imm = ((w >> 5) & 0xFFFF) as u64;
+            let sh = ((w >> 21) & 3) * 16;
+            let base = x0.unwrap_or(0);
+            x0 = Some((base & !(0xFFFFu64 << sh)) | (imm << sh));
+        } else if (w & 0xFF80_001F) == 0x9280_0000 {
+            // `movn x0, #imm, lsl #shift`
+            let imm = ((w >> 5) & 0xFFFF) as u64;
+            let sh = ((w >> 21) & 3) * 16;
+            x0 = Some(!(imm << sh));
+        } else if w & BL_MASK == BL_OP {
+            // Reached `bl __cfi_slowpath[_diag]` with x0 = type_id.
+            return x0;
+        } else if w == RET_X30 {
+            break;
+        }
+        q += 4;
+    }
+    None
 }
 
 /// Scan forward from `at` for a kCFI check sequence and return the extracted type hash.
@@ -589,6 +768,16 @@ pub enum Shape {
         /// Whether a store is required.
         is_store: bool,
     },
+    /// Memory access chain matching either 32-bit (`Width::W`, Linux 5.10–6.1 `kernel_cap_t.cap[]`)
+    /// or 64-bit (`Width::X`, Linux 6.3+ `u64 val`) load at the same root/depth.
+    AccessEitherWidth {
+        /// Origin root.
+        root: Root,
+        /// Hop count (`chain.len()`).
+        depth: usize,
+        /// Whether a store is required.
+        is_store: bool,
+    },
     /// `add xD, xN, #imm`: address-of rather than dereference (e.g., `task_struct->comm`).
     AddImm {
         /// Origin root.
@@ -596,8 +785,8 @@ pub enum Shape {
     },
     /// `str x0,[xR,#imm]` immediately following `bl <callee>` (timestamp store site).
     StoreAfterCall {
-        /// Callee symbol name.
-        callee: &'static str,
+        /// Candidate callee symbol names (first matching callee with hits wins).
+        callees: &'static [&'static str],
     },
     /// Derived from the **first offset** of another slot's 2-hop chain: `file->f_op` is the
     /// first hop of `f_op->unlocked_ioctl` / `f_op->release`.
@@ -643,6 +832,9 @@ pub enum Adjudicate {
     ExcludeW0MinusOne,
     /// Target field is shifted left by 32 bits into the return value (`tgid << 32` in `bpf_get_current_pid_tgid`).
     ShiftedLeft32,
+    /// Candidate that is the majority offset across the rule's anchors (rejects a stray false positive
+    /// when all other anchors agree on a single offset).
+    Majority,
 }
 
 /// Anchor rule for a single slot.
@@ -694,7 +886,7 @@ pub fn rules() -> Vec<Rule> {
                 "capable_wrt_inode_uidgid",
                 "__arm64_sys_getuid",
             ],
-            adjudicate: None,
+            adjudicate: Some(Adjudicate::Majority),
         },
         Rule {
             slot: TaskRealCred,
@@ -704,7 +896,7 @@ pub fn rules() -> Vec<Rule> {
                 width: Width::X,
                 is_store: false,
             },
-            min_sources: 2,
+            min_sources: 1,
             needs_kcfi: false,
             align: 8,
             anchors: &["revert_creds", "get_task_cred", "prepare_creds"],
@@ -717,7 +909,7 @@ pub fn rules() -> Vec<Rule> {
         Rule {
             slot: TaskStartTime,
             shape: StoreAfterCall {
-                callee: "ktime_get",
+                callees: &["ktime_get", "ktime_get_with_offset"],
             },
             min_sources: 1,
             needs_kcfi: false,
@@ -760,19 +952,18 @@ pub fn rules() -> Vec<Rule> {
         },
         Rule {
             slot: CredCapEff,
-            shape: Access {
+            shape: AccessEitherWidth {
                 root: Root::Arg(0),
                 depth: 0,
-                width: Width::X,
                 is_store: false,
             },
             min_sources: 1,
             needs_kcfi: false,
             align: 8,
-            // `cap_capable`'s `ldr x8,[x0,#0x40]` -> `lsr` -> `tst #1` tests the cap bit;
-            // the other candidate `0x90` (`user_ns`) is eliminated by `init_cred` static data.
+            // `cap_capable`'s `ldr x8,[x0,#0x40]` (6.3+) or `add x8,x0,w8,sxtw#2; ldr w8,[x8,#0x38]` (5.10-6.1)
+            // tests the cap bit; `init_cred` static data adjudicates the exact offset.
             anchors: &["cap_capable"],
-            // `init_cred+0x40 == CAP_FULL_SET` eliminates the other candidate `0x90` (`user_ns`).
+            // `init_cred+off == CAP_FULL_SET` eliminates `user_ns` and other pointer fields.
             adjudicate: Some(Adjudicate::StaticU64 {
                 base: "init_cred",
                 expect: 0x0000_01ff_ffff_ffff,
@@ -956,6 +1147,8 @@ pub struct AnchorScan {
     ///
     /// After adjudication, keep only the selected candidate's hash: other `f_op` members in the same function have their own type hashes.
     pub kcfi_by_candidate: BTreeMap<u16, u32>,
+    /// Candidate offset -> LLVM Jump-Table CFI type ID (Linux 5.10/5.15 `__cfi_slowpath[_diag]`).
+    pub jt_cfi_by_candidate: BTreeMap<u16, u64>,
 }
 
 /// Scan a single anchor function and return all candidate offsets.
@@ -971,6 +1164,17 @@ fn scan_anchor(
     end: usize,
     resolve: &dyn Fn(&str) -> Option<u64>,
 ) -> AnchorScan {
+    scan_anchor_for(payload, rule, "", start, end, resolve)
+}
+
+fn scan_anchor_for(
+    payload: &[u8],
+    rule: &Rule,
+    anchor: &str,
+    start: usize,
+    end: usize,
+    resolve: &dyn Fn(&str) -> Option<u64>,
+) -> AnchorScan {
     let mut scan = AnchorScan::default();
     match &rule.shape {
         Shape::Access {
@@ -979,8 +1183,14 @@ fn scan_anchor(
             width,
             is_store,
         } => {
+            let effective_root =
+                if rule.slot == OffsetSlot::TaskRealCred && anchor == "get_task_cred" {
+                    Root::Arg(0)
+                } else {
+                    *root
+                };
             for acc in trace(payload, start, end) {
-                if acc.root != *root
+                if acc.root != effective_root
                     || acc.chain.len() != *depth
                     || acc.width != *width
                     || acc.is_store != *is_store
@@ -992,7 +1202,7 @@ fn scan_anchor(
                 }
                 if rule.needs_kcfi {
                     // **Filter semantics**: besides function pointers, a function also performs other 2-hop dereferences
-                    // (e.g., `f_path.dentry->d_inode` in `__fput`), which do not carry kCFI.
+                    // (e.g., `f_path.dentry->d_inode` in `__fput`), which do not carry CFI.
                     // Aborting immediately would make any complex function fail; skip them here, and if none
                     // remain after scanning the entire function, the caller reports `NoKcfiSequence`.
                     match kcfi_hash_after(payload, acc.at, acc.rt) {
@@ -1000,8 +1210,28 @@ fn scan_anchor(
                             scan.kcfi_hashes.push(h);
                             scan.kcfi_by_candidate.entry(acc.offset).or_insert(h);
                         }
-                        None => continue,
+                        None => match jt_cfi_id_after(payload, acc.at, acc.rt, end) {
+                            Some(id) => {
+                                scan.jt_cfi_by_candidate.entry(acc.offset).or_insert(id);
+                            }
+                            None => continue,
+                        },
                     }
+                }
+                scan.candidates.entry(acc.offset).or_insert(acc.at);
+            }
+        }
+        Shape::AccessEitherWidth {
+            root,
+            depth,
+            is_store,
+        } => {
+            for acc in trace(payload, start, end) {
+                if acc.root != *root || acc.chain.len() != *depth || acc.is_store != *is_store {
+                    continue;
+                }
+                if acc.offset == 0 || acc.offset > MAX_REASONABLE_OFFSET {
+                    continue;
                 }
                 scan.candidates.entry(acc.offset).or_insert(acc.at);
             }
@@ -1036,6 +1266,12 @@ fn scan_anchor(
                     if prov[rn] == Some(*root) && imm != 0 && imm <= MAX_REASONABLE_OFFSET {
                         scan.candidates.entry(imm).or_insert(p);
                     }
+                } else if (insn & ADD_REG_SHIFTED_MASK == ADD_REG_SHIFTED_OP)
+                    || (insn & ADD_REG_EXT_MASK == ADD_REG_EXT_OP)
+                {
+                    let rn = ((insn >> 5) & 0x1F) as usize;
+                    let rd = (insn & 0x1F) as usize;
+                    prov[rd] = prov[rn];
                 } else if let Some((rt, rt2)) = ldp_targets(insn) {
                     // Consistent with `trace`: `ldp` clears both target registers.
                     prov[rt as usize] = None;
@@ -1046,38 +1282,44 @@ fn scan_anchor(
                 p += 4;
             }
         }
-        Shape::StoreAfterCall { callee } => {
-            let Some(callee_addr) = resolve(callee) else {
-                return scan;
-            };
-            let mut p = start;
-            while p + 4 <= end {
-                let Some(insn) = rd_u32(payload, p) else {
-                    break;
+        Shape::StoreAfterCall { callees } => {
+            for &callee in *callees {
+                let Some(callee_addr) = resolve(callee).and_then(|a| usize::try_from(a).ok())
+                else {
+                    continue;
                 };
-                if decode_bl(insn, p) == usize::try_from(callee_addr).ok() {
-                    // The immediately following `str x0,[xR,#imm]` is the timestamp store site.
-                    let mut q = p + 4;
-                    while q + 4 <= end && q <= p + 16 {
-                        let Some(next) = rd_u32(payload, q) else {
-                            break;
-                        };
-                        if next & STR_X_MASK == STR_X_OP {
-                            let (_rn, rt, imm) = decode_mem(next, 8);
-                            if rt == 0 && imm != 0 && imm <= MAX_REASONABLE_OFFSET {
-                                scan.candidates.entry(imm).or_insert(q);
+                let mut p = start;
+                while p + 4 <= end {
+                    let Some(insn) = rd_u32(payload, p) else {
+                        break;
+                    };
+                    if decode_bl(insn, p) == Some(callee_addr) {
+                        // The immediately following `str x0,[xR,#imm]` is the timestamp store site.
+                        let mut q = p + 4;
+                        while q + 4 <= end && q <= p + 16 {
+                            let Some(next) = rd_u32(payload, q) else {
+                                break;
+                            };
+                            if next & STR_X_MASK == STR_X_OP {
+                                let (_rn, rt, imm) = decode_mem(next, 8);
+                                if rt == 0 && imm != 0 && imm <= MAX_REASONABLE_OFFSET {
+                                    scan.candidates.entry(imm).or_insert(q);
+                                }
+                                break;
                             }
-                            break;
+                            q += 4;
                         }
-                        q += 4;
                     }
+                    p += 4;
                 }
-                p += 4;
+                if !scan.candidates.is_empty() {
+                    break;
+                }
             }
         }
         Shape::ChainHead { from } => {
             // Derive from the **first offset** of another slot's 2-hop chain: candidate = `chain[0]` at hit site.
-            // Requiring kCFI on the second hop guarantees this chain traverses a function-pointer table,
+            // Requiring CFI on the second hop guarantees this chain traverses a function-pointer table,
             // preventing unrelated 2-hop chains like `file->f_path.dentry->d_inode` from being mistaken for `f_op`.
             let Some(chain_rule) = rules().into_iter().find(|r| r.slot == *from) else {
                 return scan;
@@ -1090,10 +1332,12 @@ fn scan_anchor(
                     continue;
                 }
                 if !chain_rule.needs_kcfi {
-                    // 2-hop chain without kCFI filtering: candidate set is unreliable, skip.
+                    // 2-hop chain without CFI filtering: candidate set is unreliable, skip.
                     continue;
                 }
-                if kcfi_hash_after(payload, acc.at, acc.rt).is_none() {
+                if kcfi_hash_after(payload, acc.at, acc.rt).is_none()
+                    && jt_cfi_id_after(payload, acc.at, acc.rt, end).is_none()
+                {
                     continue;
                 }
                 let head = acc.chain[0];
@@ -1134,7 +1378,7 @@ pub fn survey(
                 continue;
             }
             let end = fn_end(payload, next_symbol, start);
-            let scan = scan_anchor(payload, &rule, start, end, resolve);
+            let scan = scan_anchor_for(payload, &rule, anchor, start, end, resolve);
             let cands: Vec<u16> = scan.candidates.keys().copied().collect();
             if !cands.is_empty() {
                 per_anchor.push((anchor.to_owned(), cands));
@@ -1193,10 +1437,10 @@ fn derive_one(
         }
 
         let end = fn_end(payload, next_symbol, start);
-        let mut scan = scan_anchor(payload, rule, start, end, resolve);
+        let mut scan = scan_anchor_for(payload, rule, anchor, start, end, resolve);
 
         if rule.needs_kcfi && scan.candidates.is_empty() {
-            // Scanned the entire function with no kCFI-guarded hit: wrong anchor selected.
+            // Scanned the entire function with no CFI-guarded hit: wrong anchor selected.
             return Err(InsnError::NoKcfiSequence {
                 slot: slot_name,
                 anchor: anchor.to_owned(),
@@ -1204,27 +1448,51 @@ fn derive_one(
         }
         any_anchor = true;
 
-        // Multiple candidates within one anchor: try cross-slot adjudication first; report ambiguity only if unresolved.
-        if scan.candidates.len() > 1 {
+        if matches!(rule.adjudicate, Some(Adjudicate::Majority)) && scan.candidates.len() > 1 {
+            // Defer to majority voting after all anchors of this rule are scanned.
+            for (off, at) in &scan.candidates {
+                found
+                    .entry(*off)
+                    .or_default()
+                    .push((anchor.to_owned(), *at));
+            }
+            continue;
+        }
+
+        // Cross-slot / static-data adjudication whenever configured (handles both single wrong-field
+        // candidates like `cred->user_ns` and multiple candidates like `f_op->fasync`).
+        if !scan.candidates.is_empty() {
             if let Some(adj) = &rule.adjudicate {
-                let Some(off) = adjudicate(payload, adj, &scan.candidates, resolve, settled) else {
-                    return Err(InsnError::Ambiguous {
-                        slot: slot_name,
-                        anchor: anchor.to_owned(),
-                        candidates: scan.candidates.keys().copied().collect(),
-                    });
-                };
-                let at = scan.candidates[&off];
-                // Keep only the **selected** candidate's hash: other `f_op` members in the same function
-                // (e.g., `fasync` in `__fput`) have their own type hashes, which would cause false mismatch errors.
-                scan.candidates.clear();
-                scan.candidates.insert(off, at);
-                scan.kcfi_hashes = scan
-                    .kcfi_by_candidate
-                    .get(&off)
-                    .copied()
-                    .into_iter()
-                    .collect();
+                if matches!(adj, Adjudicate::Majority) {
+                    // Single-candidate anchor passes through directly.
+                } else {
+                    let survivors = adjudicate(payload, adj, &scan.candidates, resolve, settled);
+                    match survivors.as_slice() {
+                        [one] => {
+                            let off = *one;
+                            let at = scan.candidates[&off];
+                            scan.candidates.clear();
+                            scan.candidates.insert(off, at);
+                            scan.kcfi_hashes = scan
+                                .kcfi_by_candidate
+                                .get(&off)
+                                .copied()
+                                .into_iter()
+                                .collect();
+                        }
+                        [] => {
+                            scan.candidates.clear();
+                            scan.kcfi_hashes.clear();
+                        }
+                        _ => {
+                            return Err(InsnError::Ambiguous {
+                                slot: slot_name,
+                                anchor: anchor.to_owned(),
+                                candidates: survivors,
+                            });
+                        }
+                    }
+                }
             }
         }
         hashes.extend_from_slice(&scan.kcfi_hashes);
@@ -1247,6 +1515,29 @@ fn derive_one(
             slot: slot_name,
             anchor_hit: any_anchor,
         });
+    }
+    if found.len() > 1 && matches!(rule.adjudicate, Some(Adjudicate::Majority)) {
+        // Majority vote across anchors (e.g. override_creds has a false-positive candidate
+        // while capable / capable_wrt_inode_uidgid / getuid all agree on the true offset).
+        let mut best: Option<(u16, usize)> = None;
+        let mut tie = false;
+        for (&off, ev) in &found {
+            let n = ev.len();
+            match best {
+                None => best = Some((off, n)),
+                Some((_, bn)) if n > bn => {
+                    best = Some((off, n));
+                    tie = false;
+                }
+                Some((_, bn)) if n == bn => tie = true,
+                _ => {}
+            }
+        }
+        if let Some((win, _)) = best {
+            if !tie {
+                found.retain(|&off, _| off == win);
+            }
+        }
     }
     if found.len() > 1 {
         return Err(InsnError::Conflict {
@@ -1289,17 +1580,19 @@ fn derive_one(
     })
 }
 
-/// Pick a unique solution among multiple candidates per [`Adjudicate`]; returns `None` if unresolved.
+/// Filter candidate offsets per [`Adjudicate`]; returns all surviving offsets.
 fn adjudicate(
     payload: &[u8],
     adj: &Adjudicate,
     candidates: &BTreeMap<u16, usize>,
     resolve: &dyn Fn(&str) -> Option<u64>,
     settled: &[Option<u16>; OFFSET_SLOT_COUNT],
-) -> Option<u16> {
-    let keep: Vec<u16> = match adj {
+) -> Vec<u16> {
+    match adj {
         Adjudicate::OffsetFrom { from, delta } => {
-            let base = settled[from.index()]?;
+            let Some(base) = settled[from.index()] else {
+                return Vec::new();
+            };
             candidates
                 .keys()
                 .copied()
@@ -1307,7 +1600,9 @@ fn adjudicate(
                 .collect()
         }
         Adjudicate::StaticU64 { base, expect } => {
-            let addr = resolve(base).and_then(|a| usize::try_from(a).ok())?;
+            let Some(addr) = resolve(base).and_then(|a| usize::try_from(a).ok()) else {
+                return Vec::new();
+            };
             candidates
                 .keys()
                 .copied()
@@ -1321,7 +1616,9 @@ fn adjudicate(
                 .collect()
         }
         Adjudicate::StaticBytes { base, expect } => {
-            let addr = resolve(base).and_then(|a| usize::try_from(a).ok())?;
+            let Some(addr) = resolve(base).and_then(|a| usize::try_from(a).ok()) else {
+                return Vec::new();
+            };
             candidates
                 .keys()
                 .copied()
@@ -1333,24 +1630,17 @@ fn adjudicate(
                 })
                 .collect()
         }
-        Adjudicate::ExcludeW0MinusOne => {
-            // Exclude candidates whose subsequent call site (argument setup after `ldr`) matches `fasync` semantics.
-            // The `file` root is given by `Arg(0)` in the rule table (`x0` of `__fput` is `struct file *`).
-            candidates
-                .iter()
-                .filter(|(_, at)| !is_fasync_call(payload, **at, Root::Arg(0)))
-                .map(|(off, _)| *off)
-                .collect()
-        }
+        Adjudicate::ExcludeW0MinusOne => candidates
+            .iter()
+            .filter(|(_, at)| !is_fasync_call(payload, **at, Root::Arg(0)))
+            .map(|(off, _)| *off)
+            .collect(),
         Adjudicate::ShiftedLeft32 => candidates
             .iter()
             .filter(|(_, at)| is_shifted_left_32(payload, **at))
             .map(|(off, _)| *off)
             .collect(),
-    };
-    match keep.as_slice() {
-        [one] => Some(*one),
-        _ => None,
+        Adjudicate::Majority => Vec::new(),
     }
 }
 
@@ -2128,7 +2418,7 @@ mod tests {
         let rule = Rule {
             slot: OffsetSlot::TaskStartTime,
             shape: Shape::StoreAfterCall {
-                callee: "ktime_get",
+                callees: &["ktime_get"],
             },
             min_sources: 1,
             needs_kcfi: false,
@@ -2236,7 +2526,7 @@ mod tests {
             delta: 8,
         };
         let pick = adjudicate(&[], &adj, &cands, &|_| None, &settled);
-        assert_eq!(pick, Some(0x818));
+        assert_eq!(pick, vec![0x818]);
     }
 
     #[test]
@@ -2252,7 +2542,7 @@ mod tests {
         };
         let resolve = |n: &str| (n == "init_cred").then_some(0u64);
         let pick = adjudicate(&payload, &adj, &cands, &resolve, &NO_SETTLED);
-        assert_eq!(pick, Some(0x40));
+        assert_eq!(pick, vec![0x40]);
     }
 
     #[test]
@@ -2265,7 +2555,7 @@ mod tests {
             from: OffsetSlot::TaskCred,
             delta: 8,
         };
-        assert_eq!(adjudicate(&[], &adj, &cands, &|_| None, &settled), None);
+        assert!(adjudicate(&[], &adj, &cands, &|_| None, &settled).is_empty());
     }
 
     #[test]
@@ -2569,7 +2859,7 @@ mod tests {
         );
         assert_eq!(
             pick,
-            Some(0x78),
+            vec![0x78],
             "the release chain has no mov w0,#-1, so it must be selected"
         );
     }

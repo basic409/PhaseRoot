@@ -17,18 +17,21 @@ pub mod initrc;
 pub mod inject;
 pub mod insn;
 pub mod kallsyms;
+pub mod ksu_ramdisk;
 pub mod ksymtab;
 pub mod pe;
 pub mod rox_map;
 pub mod scan;
 pub mod scratch;
 pub mod typehash;
+pub mod unpatch;
 
 pub use assemble::{assemble, AssembleError};
 pub use blob::{
     binary_size, build_blob, find_hash_slots, find_hook_symbols, find_replay_slot,
-    load_prebuilt_blob, write_hash_slots, write_orig_trampoline, write_replay_slot, BlobError,
-    HookElfOffsets,
+    load_prebuilt_blob, valid_block_modules, write_block_modules, write_cfi_allow_ids,
+    write_hash_slots, write_orig_trampoline, write_replay_slot, BlobError, HookElfOffsets,
+    BLOCK_MODULES_CAP, BLOCK_MODULES_MAX_LEN, DEFAULT_BLOCK_MODULES,
 };
 pub use bootimg::{BootError, BootHeader, BootImage};
 pub use entry::{screen, Replay, Verdict};
@@ -41,7 +44,14 @@ pub use inject::{
 };
 pub use insn::{derive, Derived, DerivedOffsets, InsnError};
 pub use kallsyms::{KallSym, Kallsyms, KallsymsError, KallsymsLayout};
+pub use ksu_ramdisk::{
+    inspect_ksu_boot, restore_ksu_boot, CpioArchive, CpioEntry, KsuInspectReport, KsuRamdiskError,
+    KsuRestoreReport,
+};
 pub use ksymtab::{Ksymtab, KsymtabError, SymEntry};
 pub use pe::PeImage;
 pub use scratch::{find_scratch, verify_scratch, Scratch, ScratchError};
-pub use typehash::{extract_type_hash, HashError, TypeHash};
+pub use typehash::{detect_cfi_scheme, extract_type_hash, CfiScheme, HashError, TypeHash};
+pub use unpatch::{
+    find_patch_config, unpatch_boot_image, unpatch_kernel, UnpatchError, UnpatchReport,
+};
