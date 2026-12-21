@@ -17,11 +17,11 @@ pub const BACKUP_DIR: &str = "/data/adb/phaseroot/boot_backups";
 
 /// Block-device ioctl `BLKGETSIZE64` (`_IOR(0x12, 114, size_t)` = `0x80081272`).
 #[cfg(unix)]
-const BLKGETSIZE64: libc::c_int = 0x8008_1272u32 as libc::c_int;
+const BLKGETSIZE64: libc::Ioctl = 0x8008_1272u32 as libc::Ioctl;
 
 /// Block-device ioctl `BLKFLSBUF` (`_IO(0x12, 97)` = `0x1261`).
 #[cfg(unix)]
-const BLKFLSBUF: libc::c_int = 0x1261;
+const BLKFLSBUF: libc::Ioctl = 0x1261;
 
 fn valid_slot_suffix(s: &str) -> bool {
     s.is_empty() || s == "_a" || s == "_b"
