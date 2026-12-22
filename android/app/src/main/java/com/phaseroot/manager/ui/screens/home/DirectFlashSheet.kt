@@ -53,8 +53,10 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -70,6 +72,8 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.phaseroot.manager.ui.components.PhaseRootMark
@@ -82,6 +86,7 @@ import com.phaseroot.manager.util.BootInspectState
 import com.phaseroot.manager.util.InitBootCheckState
 import com.phaseroot.manager.util.KernelUpdateState
 import kotlinx.coroutines.launch
+import java.security.SecureRandom
 
 private data class PipelineStage(
     val index: Int,
@@ -98,6 +103,7 @@ private data class PipelineStage(
 fun DirectFlashSheet(
     state: HomeUiState,
     onStartDirectPatchAndFlash: () -> Unit,
+    onSavePassphraseAndFlash: (String) -> Unit = {},
     onProbeDirectFlash: () -> Unit,
     onOpenPowerAfterFlash: () -> Unit,
     onRequestRestoreStockBoot: () -> Unit,
@@ -114,13 +120,25 @@ fun DirectFlashSheet(
     var showDetails by remember { mutableStateOf(false) }
     var showRestoreConfirm by remember { mutableStateOf(false) }
     var copiedSha by remember { mutableStateOf(false) }
+    var inlinePassphrase by remember { mutableStateOf("") }
+    var inlinePassVisible by remember { mutableStateOf(false) }
+    var inlinePassCopied by remember { mutableStateOf(false) }
 
     val slotLabel = slotInfo?.bootPartitionName ?: "boot"
     val blocked = slotInfo?.isFlashBlockedByCheck == true
-    val canFlash = state.directRootAvailable &&
+    val needsPassphraseSetup = state.directRootAvailable &&
+        !state.patchSecretsReady &&
+        state.patchKeyFileName == null &&
+        !state.directFlashDone
+    val canFlashDirect = state.directRootAvailable &&
         (state.patchSecretsReady || state.patchKeyFileName != null) &&
         !state.isDirectFlashing &&
         !blocked
+    val canSavePassAndFlash = needsPassphraseSetup &&
+        inlinePassphrase.trim().isNotEmpty() &&
+        !state.isDirectFlashing &&
+        !blocked
+    val canFlash = canFlashDirect || canSavePassAndFlash
 
     val accent = when {
         state.directFlashError != null -> colors.statusDanger
@@ -945,15 +963,121 @@ fun DirectFlashSheet(
             // E. Unified Action Dock
             if (state.directRootAvailable) {
                 if (!state.directFlashDone) {
+                    if (needsPassphraseSetup) {
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = colors.surface2,
+                            border = BorderStroke(1.dp, colors.outlineSubtle),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Key,
+                                        contentDescription = null,
+                                        tint = colors.primary,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Text(
+                                        text = "设置访问口令",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = colors.textPrimary,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Text(
+                                        text = if (inlinePassCopied) "已复制" else "随机生成 / 复制",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = colors.primary,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .clickable {
+                                                val rng = SecureRandom()
+                                                val bytes = ByteArray(12)
+                                                rng.nextBytes(bytes)
+                                                val token = bytes.joinToString("") { "%02x".format(it) }
+                                                inlinePassphrase = token
+                                                inlinePassCopied = false
+                                            }
+                                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                                    )
+                                }
+                                OutlinedTextField(
+                                    value = inlinePassphrase,
+                                    onValueChange = {
+                                        inlinePassphrase = it
+                                        inlinePassCopied = false
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    singleLine = true,
+                                    placeholder = {
+                                        Text(
+                                            text = "输入或随机生成访问口令",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = colors.statusMuted,
+                                        )
+                                    },
+                                    visualTransformation = if (inlinePassVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                                    trailingIcon = {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            TextButton(
+                                                onClick = { inlinePassVisible = !inlinePassVisible },
+                                                modifier = Modifier.height(32.dp),
+                                            ) {
+                                                Text(
+                                                    text = if (inlinePassVisible) "隐藏" else "显示",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    maxLines = 1,
+                                                )
+                                            }
+                                            if (inlinePassphrase.isNotEmpty()) {
+                                                IconButton(
+                                                    onClick = {
+                                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                                        cm.setPrimaryClip(ClipData.newPlainText("phaseroot-pass", inlinePassphrase))
+                                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                        inlinePassCopied = true
+                                                    },
+                                                    modifier = Modifier.size(32.dp),
+                                                ) {
+                                                    Icon(
+                                                        imageVector = if (inlinePassCopied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                                                        contentDescription = "复制口令",
+                                                        tint = if (inlinePassCopied) colors.statusActive else colors.textSecondary,
+                                                        modifier = Modifier.size(15.dp),
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    },
+                                    shape = RoundedCornerShape(12.dp),
+                                )
+                                Text(
+                                    text = "该口令同时用于派生你的 PhaseRoot 私钥，刷入重启后需用同一口令连接；系统重启后无法找回，请妥善保存。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.textSecondary,
+                                )
+                            }
+                        }
+                    }
                     val ctaText = when {
                         state.isDirectFlashing -> state.directFlashStageTitle.ifBlank { "正在直接刷入分区…" }
                         blocked -> "预检未通过 · 已阻止刷写"
+                        needsPassphraseSetup -> "保存口令并刷入 $slotLabel"
                         slotInfo?.updateState == KernelUpdateState.UPDATE_AVAILABLE -> "更新内核载荷至 $slotLabel"
                         slotInfo?.updateState == KernelUpdateState.UP_TO_DATE -> "重新刷入 $slotLabel"
                         else -> "修补并刷入 $slotLabel"
                     }
                     val ctaContainer = when {
                         blocked -> colors.statusDanger.copy(alpha = 0.16f)
+                        needsPassphraseSetup -> colors.statusActive
                         slotInfo?.updateState == KernelUpdateState.UP_TO_DATE -> colors.surface2
                         else -> colors.statusActive
                     }
@@ -965,7 +1089,11 @@ fun DirectFlashSheet(
                     Button(
                         onClick = {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            onStartDirectPatchAndFlash()
+                            if (needsPassphraseSetup) {
+                                onSavePassphraseAndFlash(inlinePassphrase.trim())
+                            } else {
+                                onStartDirectPatchAndFlash()
+                            }
                         },
                         enabled = canFlash,
                         modifier = Modifier
@@ -1012,7 +1140,7 @@ fun DirectFlashSheet(
                             Spacer(modifier = Modifier.width(6.dp))
                             Text("重新检测分区状态")
                         }
-                    } else if (!state.patchSecretsReady && state.patchKeyFileName == null) {
+                    } else if (!state.patchSecretsReady && state.patchKeyFileName == null && !needsPassphraseSetup) {
                         Text(
                             text = "需先完成连接或关联凭据文件后才能修补并刷入。",
                             style = MaterialTheme.typography.bodySmall,

@@ -7,6 +7,7 @@ import kotlinx.coroutines.launch
 import java.io.File
 import com.phaseroot.manager.data.bridge.DirectKernelBridgeClient
 import com.phaseroot.manager.data.bridge.TokenStore
+import com.phaseroot.manager.data.model.BridgeResult
 import com.phaseroot.manager.data.repo.PhaseRootRepository
 import com.phaseroot.manager.util.AppIconCache
 import com.phaseroot.manager.util.AppPackageLoader
@@ -37,7 +38,15 @@ class AppContainer(application: Application) {
         tokenStore = tokenStore,
         directClient = directClient,
     )
-    val packageLoader: AppPackageLoader = AppPackageLoader(application)
+    val packageLoader: AppPackageLoader = AppPackageLoader(
+        application,
+        rootFallback = { userId ->
+            when (val res = repository.listInstalledAppsElevated(userId)) {
+                is BridgeResult.Success -> res.data
+                is BridgeResult.Error -> emptyList()
+            }
+        },
+    )
     val appIconCache: AppIconCache = AppIconCache(application)
     val bootPatchEngine: BootPatchEngine = BootPatchEngine(application)
 }
@@ -76,6 +85,12 @@ class PhaseRootApp : Application() {
                     }
                 }
                 runCatching { container.repository.reconcilePolicies() }
+                runCatching {
+                    val st = (container.repository.getBootPropStatus() as? BridgeResult.Success)?.data
+                    if (st != null && st.persisted && !st.hardened) {
+                        container.repository.propApplyPersisted()
+                    }
+                }
             }
         }
     }

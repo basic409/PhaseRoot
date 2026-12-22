@@ -16,8 +16,8 @@ android {
         applicationId = "com.phaseroot.manager"
         minSdk = 31
         targetSdk = 35
-        versionCode = 5
-        versionName = "0.1.0-beta4"
+        versionCode = 6
+        versionName = "0.1.0-beta5"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -30,14 +30,20 @@ android {
     val releaseKeystore = System.getenv("PHASEROOT_RELEASE_KEYSTORE")
         ?.takeIf { it.isNotBlank() }
         ?.let { file(it) }
+        ?: rootProject.file("keystore/beta.jks").takeIf { it.exists() && System.getenv("PHASEROOT_RELEASE_KEY_ALIAS").isNullOrBlank() }
         ?: rootProject.file("keystore/release.jks")
+    logger.lifecycle("Release signing keystore: ${releaseKeystore.absolutePath}")
     signingConfigs {
         if (releaseKeystore.exists()) {
             create("release") {
                 storeFile = releaseKeystore
                 storePassword = System.getenv("PHASEROOT_RELEASE_STORE_PASSWORD") ?: ""
-                keyAlias = System.getenv("PHASEROOT_RELEASE_KEY_ALIAS") ?: "phaseroot"
+                keyAlias = System.getenv("PHASEROOT_RELEASE_KEY_ALIAS")
+                    ?: if (releaseKeystore.name == "beta.jks") "phaseroot-beta" else "phaseroot"
                 keyPassword = System.getenv("PHASEROOT_RELEASE_KEY_PASSWORD") ?: ""
+                enableV1Signing = false
+                enableV2Signing = true
+                enableV3Signing = true
             }
         }
     }
@@ -88,6 +94,7 @@ val releaseSigningConfigured = (
     System.getenv("PHASEROOT_RELEASE_KEYSTORE")
         ?.takeIf { it.isNotBlank() }
         ?.let { file(it) }
+        ?: rootProject.file("keystore/beta.jks").takeIf { it.exists() && System.getenv("PHASEROOT_RELEASE_KEY_ALIAS").isNullOrBlank() }
         ?: rootProject.file("keystore/release.jks")
     ).exists()
 gradle.taskGraph.whenReady {

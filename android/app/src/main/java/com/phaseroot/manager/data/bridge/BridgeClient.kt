@@ -89,6 +89,12 @@ interface PhaseRootBridge {
     suspend fun propHarden(enable: Boolean): BridgeResult<com.phaseroot.manager.data.model.BootPropStatus> =
         BridgeResult.Error("EUNSUPPORTED", "当前连接不支持属性隐匿")
 
+    suspend fun propApplyPersisted(): BridgeResult<com.phaseroot.manager.data.model.BootPropStatus> =
+        BridgeResult.Error("EUNSUPPORTED", "当前连接不支持属性持久化对齐")
+
+    suspend fun listInstalledAppsElevated(userId: Int): BridgeResult<List<com.phaseroot.manager.util.InstalledAppInfo>> =
+        BridgeResult.Error("EUNSUPPORTED", "当前连接不支持提权应用列表查询")
+
     suspend fun stageModuleWebroot(moduleId: String, destDir: java.io.File): BridgeResult<java.io.File> =
         BridgeResult.Error("EUNSUPPORTED", "当前连接不支持 WebUI")
 

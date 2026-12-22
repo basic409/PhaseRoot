@@ -72,7 +72,7 @@ flowchart TB
 | `crates/patch-engine` | 离线镜像引擎：多 GKI 解析、符号/偏移推导、注入点筛选、重打包与 KernelSU ramdisk 清理 |
 | `crates/crypto-kern` / `crypto-host` / `pr-keys` | 零分配内核 HMAC、口令派生、P-256 签名封装与指纹 |
 | `crates/pr-daemon` / `pr-cli` | 授权守护进程与 `prctl` / `pr-su` / `pr-sve` 多入口二进制 |
-| `android/` · `module/` · `scripts/` | Manager 应用、TEESimulator 兼容模块示例与构建/运维脚本 |
+| `android/` · `scripts/` | Manager 应用与构建/运维脚本 |
 
 ## 核心设计
 
@@ -133,7 +133,7 @@ cargo build --release --locked -p pr-cli --bins --target aarch64-unknown-linux-m
 | [docs/SVE.md](docs/SVE.md) | 主体视图仿真（Subject View Emulation）、三张主体表、合成视图发布、路径归一化与隔离边界 |
 | [docs/USAGE.md](docs/USAGE.md) | `prctl` / `pr-daemon` 命令参考、部署、迁移与故障排查 |
 | [SECURITY.md](SECURITY.md) | 安全模型、攻击面处置、检测面现状与未闭合项 |
-| [module/teesim/](module/teesim/) | TEESimulator 兼容模块示例 |
+| [TEESimulator-PhaseRoot](https://github.com/basic409/TEESimulator-PhaseRoot) | TEESimulator PhaseRoot 下游分支（独立仓库，内置中英双语 WebUI） |
 
 ## 边界与许可证
 

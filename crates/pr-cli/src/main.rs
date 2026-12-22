@@ -76,6 +76,7 @@ fn main() -> ExitCode {
         "daemon" => with_elevation(&args, || cmd_daemon(rest)),
         "doctor" => cmd_doctor(rest),
         "prop" => cmd_prop(rest),
+        "apps" => with_elevation(&args, || cmd_apps(rest)),
         "service" => with_elevation(&args, || cmd_service(rest)),
         "entry" => cmd_entry(rest),
         "version" | "--version" | "-V" => {
@@ -248,38 +249,456 @@ fn cmd_entry_repair(args: &[String]) -> CmdResult {
     }
 }
 
+/// Patches the `SuConfig` slot inside a `pr-su` binary in place.
+///
+/// The magic is compared via XOR mask so the literal bytes `PRSU0001` do not appear in `prctl`.
+fn patch_su_entry_bytes(
+    bin: &mut [u8],
+    sys_nr: u64,
+    fast_fail_key: u64,
+    pubkey: &[u8],
+) -> Result<(), String> {
+    if sys_nr == 0 || fast_fail_key == 0 {
+        return Err("invalid sys_nr or fast_fail_key".into());
+    }
+    if !matches!(pubkey.len(), 64 | 65) {
+        return Err(format!(
+            "invalid pubkey length {} (expected 64 or 65)",
+            pubkey.len()
+        ));
+    }
+    const MASKED: [u8; 8] = [
+        b'P' ^ 0x5A,
+        b'R' ^ 0x5A,
+        b'S' ^ 0x5A,
+        b'U' ^ 0x5A,
+        b'0' ^ 0x5A,
+        b'0' ^ 0x5A,
+        b'0' ^ 0x5A,
+        b'1' ^ 0x5A,
+    ];
+    let mut hit: Option<usize> = None;
+    let mut i = 0usize;
+    while i + 8 <= bin.len() {
+        let mut ok = true;
+        for (j, &m) in MASKED.iter().enumerate() {
+            if (bin[i + j] ^ 0x5A) != m {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            if hit.is_some() {
+                return Err("su config slot missing or ambiguous".into());
+            }
+            hit = Some(i);
+            i += 8;
+        } else {
+            i += 1;
+        }
+    }
+    let off = hit.ok_or_else(|| "su config slot missing or ambiguous".to_string())?;
+    if !off.checked_add(96).is_some_and(|end| end <= bin.len()) {
+        return Err(format!(
+            "su config slot at {off} does not fit in the binary ({} bytes)",
+            bin.len()
+        ));
+    }
+    bin[off + 8..off + 16].copy_from_slice(&sys_nr.to_le_bytes());
+    bin[off + 16..off + 24].copy_from_slice(&fast_fail_key.to_le_bytes());
+    for b in &mut bin[off + 24..off + 89] {
+        *b = 0;
+    }
+    bin[off + 24..off + 24 + pubkey.len()].copy_from_slice(pubkey);
+    bin[off + 92..off + 96].copy_from_slice(&(pubkey.len() as u32).to_le_bytes());
+    Ok(())
+}
+
+#[cfg(all(unix, target_arch = "aarch64"))]
+fn pr_entry_fsetxattr(fd: i32, name: &[u8], value: &[u8]) -> isize {
+    unsafe {
+        client::raw_syscall6(
+            7, /* SYS_FSETXATTR */
+            fd as usize,
+            name.as_ptr() as usize,
+            value.as_ptr() as usize,
+            value.len(),
+            0,
+            0,
+        )
+    }
+}
+
+#[cfg(all(unix, target_arch = "aarch64"))]
+fn pr_entry_setxattr(path: &str, name: &[u8], value: &[u8]) -> isize {
+    let mut p = path.as_bytes().to_vec();
+    p.push(0);
+    unsafe {
+        client::raw_syscall6(
+            5, /* SYS_SETXATTR */
+            p.as_ptr() as usize,
+            name.as_ptr() as usize,
+            value.as_ptr() as usize,
+            value.len(),
+            0,
+            0,
+        )
+    }
+}
+
+#[cfg(all(unix, target_arch = "aarch64"))]
+fn pr_entry_fgetxattr(fd: i32, name: &[u8], buf: &mut [u8]) -> isize {
+    unsafe {
+        client::raw_syscall6(
+            10, /* SYS_FGETXATTR */
+            fd as usize,
+            name.as_ptr() as usize,
+            buf.as_mut_ptr() as usize,
+            buf.len(),
+            0,
+            0,
+        )
+    }
+}
+
+#[cfg(all(unix, target_arch = "aarch64"))]
+const PR_ENTRY_SELINUX_LABEL: &[u8] = b"u:object_r:system_file:s0\0";
+#[cfg(unix)]
+const PR_ENTRY_RUNTIME: &str = "/data/local/tmp/.pr_su";
+#[cfg(unix)]
+const PR_ENTRY_SIDECAR: &str = "/data/local/tmp/.pr_su.fingerprint";
+
+#[cfg(unix)]
+fn pr_entry_enter_mount_master() -> bool {
+    use std::os::unix::io::AsRawFd;
+    if let Ok(f) = std::fs::File::open("/proc/1/ns/mnt") {
+        let rc = unsafe {
+            client::raw_syscall6(
+                268, /* SYS_SETNS */
+                f.as_raw_fd() as usize,
+                client::CLONE_NEWNS,
+                0,
+                0,
+                0,
+                0,
+            )
+        };
+        rc == 0
+    } else {
+        false
+    }
+}
+
+#[cfg(unix)]
+fn pr_entry_cleanup_legacy_overlay() {
+    let Ok(mi) = std::fs::read_to_string("/proc/self/mountinfo") else {
+        return;
+    };
+    for line in mi.lines() {
+        let mut cols = line.split_whitespace();
+        let mp = cols.nth(4).unwrap_or("");
+        if mp == "/product/bin" || mp == "/dev/.pr_su_stage" {
+            let mut t = mp.as_bytes().to_vec();
+            t.push(0);
+            let _ = unsafe {
+                client::raw_syscall6(
+                    client::SYS_UMOUNT2,
+                    t.as_ptr() as usize,
+                    2, /* MNT_DETACH */
+                    0,
+                    0,
+                    0,
+                    0,
+                )
+            };
+        }
+    }
+}
+
+#[cfg(unix)]
+fn pr_entry_verify_file(path: &str, expected: &[u8]) -> Result<(), String> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    #[cfg(target_arch = "aarch64")]
+    use std::os::unix::io::AsRawFd;
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| format!("open {path}: {e}"))?;
+    let meta = f.metadata().map_err(|e| format!("fstat {path}: {e}"))?;
+    if !meta.file_type().is_file() || meta.uid() != 0 {
+        return Err(format!("{path}: untrusted owner/type"));
+    }
+    if meta.mode() & 0o777 != 0o755 {
+        return Err(format!(
+            "{path}: mode={:o} (expected 755)",
+            meta.mode() & 0o777
+        ));
+    }
+    let mut actual = Vec::new();
+    f.read_to_end(&mut actual)
+        .map_err(|e| format!("read {path}: {e}"))?;
+    if actual != expected {
+        return Err(format!("{path}: content mismatch"));
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut buf = [0u8; 64];
+        let n = pr_entry_fgetxattr(f.as_raw_fd(), b"security.selinux\0", &mut buf);
+        if n <= 0 {
+            return Err(format!("{path}: fgetxattr rc={n}"));
+        }
+        let raw = &buf[..n as usize];
+        let label = raw.strip_suffix(&[0]).unwrap_or(raw);
+        let want = PR_ENTRY_SELINUX_LABEL
+            .strip_suffix(&[0])
+            .unwrap_or(PR_ENTRY_SELINUX_LABEL);
+        if label != want {
+            return Err(format!(
+                "{path}: label mismatch: {}",
+                String::from_utf8_lossy(label)
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn pr_entry_write_atomic(
+    target: &str,
+    bytes: &[u8],
+    mode: u32,
+    set_label: bool,
+) -> Result<(), String> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::os::unix::io::AsRawFd;
+    let mut rnd = [0u8; 8];
+    let suffix = if getrandom::getrandom(&mut rnd).is_ok() {
+        rnd.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    } else {
+        format!("{:x}", std::process::id())
+    };
+    let tmp = format!("{target}.{suffix}.tmp");
+    {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true)
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .custom_flags(libc::O_NOFOLLOW);
+        let mut f = opts
+            .open(&tmp)
+            .map_err(|e| format!("create_new {tmp}: {e}"))?;
+        if let Err(e) = f.write_all(bytes).and_then(|_| f.sync_all()) {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("write {tmp}: {e}"));
+        }
+        if unsafe { libc::fchmod(f.as_raw_fd(), mode as libc::mode_t) } != 0 {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("fchmod {tmp}: {}", std::io::Error::last_os_error()));
+        }
+        #[cfg(target_arch = "aarch64")]
+        if set_label {
+            let rc =
+                pr_entry_fsetxattr(f.as_raw_fd(), b"security.selinux\0", PR_ENTRY_SELINUX_LABEL);
+            if rc != 0 {
+                drop(f);
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("fsetxattr {tmp}: rc={rc}"));
+            }
+        }
+        let _ = set_label;
+        if f.seek(SeekFrom::Start(0)).is_err() {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("seek {tmp}"));
+        }
+        let meta = f.metadata().map_err(|e| format!("fstat {tmp}: {e}"))?;
+        if !meta.file_type().is_file() || meta.uid() != 0 || (meta.mode() & 0o777) != mode {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("untrusted staged file {tmp}"));
+        }
+        let mut readback = Vec::new();
+        f.read_to_end(&mut readback)
+            .map_err(|e| format!("readback {tmp}: {e}"))?;
+        if readback != bytes {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("{tmp}: content verification failed"));
+        }
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(target) {
+        if meta.file_type().is_symlink() {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("refusing to replace symlink: {target}"));
+        }
+    }
+    if let Err(e) = std::fs::rename(&tmp, target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("rename -> {target}: {e}"));
+    }
+    let _ = std::fs::set_permissions(target, std::fs::Permissions::from_mode(mode));
+    #[cfg(target_arch = "aarch64")]
+    if set_label {
+        let _ = pr_entry_setxattr(target, b"security.selinux\0", PR_ENTRY_SELINUX_LABEL);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn pr_entry_repair_existing(
+    target: &str,
+    expected: &[u8],
+    set_label: bool,
+) -> Result<bool, String> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let Ok(meta) = std::fs::symlink_metadata(target) else {
+        return Ok(false);
+    };
+    if !meta.file_type().is_file() || meta.uid() != 0 {
+        return Ok(false);
+    }
+    let mut f = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(target)
+    {
+        Ok(f) => f,
+        Err(_) => return Ok(false),
+    };
+    let mut actual = Vec::new();
+    if f.read_to_end(&mut actual).is_err() || actual != expected {
+        return Ok(false);
+    }
+    if meta.mode() & 0o777 != 0o755 {
+        let _ = std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o755));
+    }
+    #[cfg(target_arch = "aarch64")]
+    if set_label {
+        let _ = pr_entry_setxattr(target, b"security.selinux\0", PR_ENTRY_SELINUX_LABEL);
+    }
+    let _ = (set_label, pr_entry_verify_file);
+    Ok(true)
+}
+
+#[cfg(unix)]
+fn pr_entry_sidecar_ok(expected_fp: &str) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = std::fs::symlink_metadata(PR_ENTRY_SIDECAR) else {
+        return false;
+    };
+    if !meta.file_type().is_file() || meta.uid() != 0 || (meta.mode() & 0o777) != 0o600 {
+        return false;
+    }
+    std::fs::read_to_string(PR_ENTRY_SIDECAR)
+        .map(|s| s.trim() == expected_fp)
+        .unwrap_or(false)
+}
+
+#[cfg(unix)]
+fn install_entry_inner(args: &[String]) -> Result<(), String> {
+    let secrets = load_secrets(args)?;
+    let state = state_dir(args);
+    let src = take_opt(args, "--src")
+        .or_else(|| take_opt(args, "--entry"))
+        .unwrap_or_else(|| "/data/local/tmp/pr-mtfix/pr-su".to_string());
+
+    let mut bin = std::fs::read(&src).map_err(|e| format!("read {src}: {e}"))?;
+    if bin.is_empty() {
+        return Err(format!("{src}: empty"));
+    }
+
+    let session = client::PhaseRootSession::open(&secrets)?;
+    let sys_nr = session.sys_nr() as u64;
+    let need_elevate = client::current_euid() != 0;
+    if need_elevate {
+        session.elevate().map_err(|e| format!("elevate: {e}"))?;
+    }
+    let res = (|| -> Result<(), String> {
+        // Read the public key after elevation: `/data/adb/phaseroot/keys/pub.hex` is root-only (0600).
+        let pub_hex_path = state.join("keys").join("pub.hex");
+        let pub_raw = std::fs::read_to_string(&pub_hex_path).map_err(|e| {
+            format!(
+                "refusing to install unbound entry: read {}: {e}",
+                pub_hex_path.display()
+            )
+        })?;
+        let pubkey = verify::hex_decode(pub_raw.trim())
+            .map_err(|e| format!("invalid pubkey hex in {}: {e}", pub_hex_path.display()))?;
+        if !matches!(pubkey.len(), 64 | 65) {
+            return Err(format!(
+                "invalid pubkey length {} in {} (expected 64 or 65)",
+                pubkey.len(),
+                pub_hex_path.display()
+            ));
+        }
+        patch_su_entry_bytes(&mut bin, sys_nr, secrets.fast_fail_key, &pubkey)?;
+
+        let _ = pr_entry_enter_mount_master();
+        pr_entry_cleanup_legacy_overlay();
+
+        let backup = state.join("bin").join("su");
+        let backup_str = backup.display().to_string();
+        if let Some(parent) = backup.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        if !pr_entry_repair_existing(&backup_str, &bin, true)? {
+            pr_entry_write_atomic(&backup_str, &bin, 0o755, true)?;
+        }
+
+        let fp = format!("len={} sha256={}", bin.len(), sha256::sha256_hex(&bin));
+        if pr_entry_sidecar_ok(&fp) && pr_entry_repair_existing(PR_ENTRY_RUNTIME, &bin, true)? {
+            pr_entry_verify_file(PR_ENTRY_RUNTIME, &bin)?;
+        } else {
+            pr_entry_write_atomic(PR_ENTRY_RUNTIME, &bin, 0o755, true)?;
+            pr_entry_verify_file(PR_ENTRY_RUNTIME, &bin)?;
+            write_private_file(Path::new(PR_ENTRY_SIDECAR), fp.as_bytes())?;
+        }
+        Ok(())
+    })();
+    if need_elevate {
+        let _ = session.revert();
+    }
+    res
+}
+
 fn cmd_entry(args: &[String]) -> CmdResult {
     let sub = args.first().map(|s| s.as_str()).unwrap_or("");
     if sub == "repair" {
         return cmd_entry_repair(args);
     }
     if sub != "install" {
-        return Err("expected: entry install|repair --secrets S [--entry PATH]".into());
+        return Err("expected: entry install|repair --secrets S [--src PATH] [--state DIR]".into());
     }
-    let secrets = load_secrets(args)?;
-    let entry =
-        take_opt(args, "--entry").unwrap_or_else(|| "/data/local/tmp/pr-mtfix/pr-su".to_string());
-    let nr = secrets.syscall_nr().to_string();
-    let key = secrets.fast_fail_key.to_string();
-    let session = client::PhaseRootSession::open(&secrets)?;
-    session.elevate().map_err(|e| format!("elevate: {e}"))?;
-    let out = std::process::Command::new(&entry)
-        .arg("--install-su")
-        .arg(&nr)
-        .arg(&key)
-        .output()
-        .map_err(|e| format!("spawn {entry}: {e}"));
-    let _ = session.revert();
-    let out = out?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    print!("{text}");
-    if out.status.success() {
-        Ok(())
-    } else {
-        Err(format!(
-            "entry install failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        ))
+    #[cfg(unix)]
+    {
+        match install_entry_inner(args) {
+            Ok(()) => {
+                println!("ENTRY_STATE=confirmed");
+                Ok(())
+            }
+            Err(e) => {
+                println!("ENTRY_STATE=failed reason={e}");
+                Err(e)
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = args;
+        Err("entry install is unix-only".into())
     }
 }
 // ---------------------------------------------------------------- keygen / verify
@@ -1817,6 +2236,161 @@ fn policy_inner(args: &[String]) -> CmdResult {
 
 /// `prctl prop set <name> <value>`: corrects a boot property in place (updates `prop_info` only, leaving trie/area untouched).
 /// `prctl prop apply [--file <path>]`: batch-applies `name=value` lines, defaulting to `/data/adb/phaseroot/boot-props.conf`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InstalledAppEntry {
+    uid: u32,
+    package: String,
+    system: bool,
+}
+
+fn is_system_apk_path(path: &str) -> bool {
+    const PREFIXES: [&str; 9] = [
+        "/system/",
+        "/system_ext/",
+        "/product/",
+        "/vendor/",
+        "/odm/",
+        "/apex/",
+        "/my_system/",
+        "/my_product/",
+        "/my_heytap/",
+    ];
+    PREFIXES.iter().any(|p| path.starts_with(p))
+}
+
+/// Parses `cmd package list packages -U -f --user <u>` / `pm list packages -U -f` lines:
+/// `package:/data/app/.../base.apk=com.foo uid:10234`.
+fn parse_cmd_package_list_f(stdout: &str) -> Vec<InstalledAppEntry> {
+    let mut out = Vec::new();
+    for line in stdout.lines() {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix("package:") else {
+            continue;
+        };
+        let Some((apk_path, tail)) = rest.rsplit_once('=') else {
+            continue;
+        };
+        let mut parts = tail.split_whitespace();
+        let Some(pkg) = parts.next() else {
+            continue;
+        };
+        let mut uid_opt: Option<u32> = None;
+        for p in parts {
+            if let Some(v) = p.strip_prefix("uid:") {
+                if let Ok(u) = v.parse::<u32>() {
+                    uid_opt = Some(u);
+                }
+            }
+        }
+        if let Some(uid) = uid_opt {
+            let system = uid < 10_000 || is_system_apk_path(apk_path);
+            out.push(InstalledAppEntry {
+                uid,
+                package: pkg.to_string(),
+                system,
+            });
+        }
+    }
+    out
+}
+
+/// Parses `/data/system/packages.list` as a zero-binder fallback when `cmd`/`pm` is blocked.
+fn parse_packages_list(content: &str, user_id: u32) -> Vec<InstalledAppEntry> {
+    let mut out = Vec::new();
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(pkg) = parts.next() else {
+            continue;
+        };
+        let Some(app_id_str) = parts.next() else {
+            continue;
+        };
+        let Ok(app_id) = app_id_str.parse::<u32>() else {
+            continue;
+        };
+        let _debuggable = parts.next();
+        let data_dir = parts.next().unwrap_or("");
+        let seinfo = parts.next().unwrap_or("");
+        let uid = if app_id >= 10_000 {
+            user_id * 100_000 + (app_id % 100_000)
+        } else {
+            app_id
+        };
+        let system = app_id < 10_000
+            || seinfo.contains("platform")
+            || seinfo.contains("privapp")
+            || seinfo.contains("system")
+            || data_dir.starts_with("/system/")
+            || data_dir.starts_with("/system_ext/")
+            || data_dir.starts_with("/product/");
+        out.push(InstalledAppEntry {
+            uid,
+            package: pkg.to_string(),
+            system,
+        });
+    }
+    out
+}
+
+fn cmd_apps(args: &[String]) -> CmdResult {
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("list");
+    if sub != "list" {
+        return Err("expected: apps list [--user <u32>]".into());
+    }
+    let user: u32 = take_opt(args, "--user")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let user_s = user.to_string();
+    let mut entries: Vec<InstalledAppEntry> = Vec::new();
+    let attempts: [(&str, &[&str]); 2] = [
+        (
+            "/system/bin/cmd",
+            &["package", "list", "packages", "-U", "-f", "--user"],
+        ),
+        (
+            "/system/bin/pm",
+            &["list", "packages", "-U", "-f", "--user"],
+        ),
+    ];
+    for (program, prefix) in attempts {
+        let mut args: Vec<&str> = prefix.to_vec();
+        args.push(&user_s);
+        if let Ok(out) = std::process::Command::new(program).args(&args).output() {
+            if out.status.success() {
+                let parsed = parse_cmd_package_list_f(&String::from_utf8_lossy(&out.stdout));
+                if !parsed.is_empty() {
+                    entries = parsed;
+                    break;
+                }
+            }
+        }
+    }
+    if entries.is_empty() {
+        if let Ok(content) = std::fs::read_to_string("/data/system/packages.list") {
+            entries = parse_packages_list(&content, user);
+        }
+    }
+    entries.sort_by(|a, b| a.package.cmp(&b.package));
+    entries.dedup_by(|a, b| a.uid == b.uid && a.package == b.package);
+    let json: Vec<String> = entries
+        .iter()
+        .map(|e| {
+            format!(
+                "{{\"uid\":{},\"package\":\"{}\",\"system\":{}}}",
+                e.uid,
+                policy::json_escape(&e.package),
+                e.system
+            )
+        })
+        .collect();
+    println!("[{}]", json.join(","));
+    Ok(())
+}
+
 fn cmd_prop(args: &[String]) -> CmdResult {
     with_elevation(args, || {
         let sub = args.first().map(|s| s.as_str()).unwrap_or("");
@@ -1836,8 +2410,12 @@ fn cmd_prop(args: &[String]) -> CmdResult {
                 Ok(())
             }
             "apply" => {
-                let path = take_opt(args, "--file")
-                    .unwrap_or_else(|| "/data/adb/phaseroot/boot-props.conf".to_string());
+                let path = take_opt(args, "--file").unwrap_or_else(|| {
+                    state_dir(args)
+                        .join("boot-props.conf")
+                        .to_string_lossy()
+                        .into_owned()
+                });
                 let conf = std::path::Path::new(&path);
                 if !conf.is_file() {
                     eprintln!("prop: {path} does not exist, skipping the batch apply");
@@ -2092,12 +2670,19 @@ fn mod_inner(args: &[String]) -> CmdResult {
         "install" => {
             let src = args
                 .get(1)
-                .ok_or("expected: mod install <dir> [--dir <base>] [--l0-only]")?;
+                .ok_or("expected: mod install <dir> [--dir <base>] [--l0-only] [--replace]")?;
+            let replace = has_flag(args, "--replace");
             let meta = if has_flag(args, "--l0-only") {
-                modules::install_l0_module(&dir, Path::new(src))?
+                modules::install_module_with_replace(&dir, Path::new(src), true, replace)?
             } else {
-                modules::install_module(&dir, Path::new(src))?
+                modules::install_module_with_replace(&dir, Path::new(src), false, replace)?
             };
+            if let Some(sec) = optional_secrets(args)? {
+                let state = state_dir(args);
+                if let Err(e) = modules::sync_avc_allow_rules(&sec, &dir, &state) {
+                    eprintln!("mod install: avc_allow sync failed: {e}");
+                }
+            }
             println!("{}", meta.to_json());
             Ok(())
         }
@@ -2650,20 +3235,19 @@ fn mod_inner(args: &[String]) -> CmdResult {
             }
             // Boot property correction: run within the same elevation window to avoid opening a second session.
             // Updates `prop_info` only (sequence bits stay 0), leaving trie and area serial untouched.
-            let props_state = match prop::apply_conf(
-                std::path::Path::new("/dev/__properties__"),
-                std::path::Path::new("/data/adb/phaseroot/boot-props.conf"),
-            ) {
-                Ok(0) => "ok",
-                Ok(n) => {
-                    eprintln!("boot-stage: corrected {n} boot properties");
-                    "ok"
-                }
-                Err(e) => {
-                    eprintln!("boot-stage: boot property correction failed ({e})");
-                    "failed"
-                }
-            };
+            let props_conf = state_dir.join("boot-props.conf");
+            let props_state =
+                match prop::apply_conf(std::path::Path::new("/dev/__properties__"), &props_conf) {
+                    Ok(0) => "ok",
+                    Ok(n) => {
+                        eprintln!("boot-stage: corrected {n} boot properties");
+                        "ok"
+                    }
+                    Err(e) => {
+                        eprintln!("boot-stage: boot property correction failed ({e})");
+                        "failed"
+                    }
+                };
             let aborted = matches!(pending_state, policy::PendingState::Ok(ref u) if !u.is_empty());
             // Module stage is also three-state: read/enumeration failure must not be treated as "no modules".
             let boot_id = modules::current_boot_id()?;
@@ -3121,13 +3705,14 @@ fn boot_inner(args: &[String]) -> CmdResult {
                 policy::publish_allow_table(&path, &rules, &[])
                     .map_err(|e| format!("generating the kernel allow table failed: {e}"))?;
             }
+            let state = state_dir(args);
             std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir modules: {e}"))?;
-            // The path inside the hook must be stable: tmp gets cleaned, so default to `/data/adb/phaseroot/bin/prctl`
+            // The path inside the hook must be stable: tmp gets cleaned, so default to `<state>/bin/prctl`
             // and keep that copy identical to the current binary (otherwise the hook runs an older version with drifted semantics).
             let exe = match take_opt(args, "--prctl") {
                 Some(p) => PathBuf::from(p),
                 None => {
-                    let stable = PathBuf::from("/data/adb/phaseroot/bin/prctl");
+                    let stable = state.join("bin").join("prctl");
                     let current =
                         std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
                     let cur = std::fs::read(&current).ok();
@@ -3162,8 +3747,9 @@ fn boot_inner(args: &[String]) -> CmdResult {
             // kernel itself, but the ADMIN channel (grant/revoke without opening the Manager) only
             // exists while the daemon runs. The daemon detaches itself (own session + root cgroup),
             // so it survives the oneshot service that starts it.
-            let script = render_boot_sh(&exe, &dir);
-            let script_path = Path::new("/data/adb/phaseroot/boot.sh");
+            let script = render_boot_sh(&exe, &state);
+            let script_path_buf = state.join("boot.sh");
+            let script_path = script_path_buf.as_path();
             std::fs::write(script_path, script)
                 .map_err(|e| format!("write {}: {e}", script_path.display()))?;
             #[cfg(unix)]
@@ -4876,10 +5462,74 @@ mod tests {
     }
 
     #[test]
+    fn apps_list_parses_cmd_package_and_packages_list_fallback() {
+        let cmd_out = "package:/data/app/~~abc/com.foo-xyz/base.apk=com.foo uid:10234\npackage:/system/priv-app/Settings/Settings.apk=com.android.settings uid:1000\n";
+        let parsed = super::parse_cmd_package_list_f(cmd_out);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].uid, 10234);
+        assert!(!parsed[0].system);
+        assert!(parsed[1].system);
+
+        let plist = "com.example.app 10234 0 /data/user/0/com.example.app default:targetSdkVersion=35:partition=/data 0 1\ncom.android.systemui 10002 0 /data/user_de/0/com.android.systemui platform:privapp:targetSdkVersion=35 0 1\n";
+        let fallback = super::parse_packages_list(plist, 0);
+        assert_eq!(fallback.len(), 2);
+        assert_eq!(fallback[0].uid, 10234);
+        assert!(!fallback[0].system);
+        assert!(fallback[1].system);
+    }
+
+    #[test]
     #[cfg(not(feature = "dev-entry"))]
     fn default_build_disables_dev_entry() {
         const {
             assert!(!cfg!(feature = "dev-entry"));
         }
+    }
+
+    #[test]
+    fn patch_su_entry_bytes_updates_all_su_config_fields() {
+        let mut bin = vec![0u8; 200];
+        let off = 32usize;
+        bin[off..off + 8].copy_from_slice(b"PRSU0001");
+        let pubkey = vec![0xABu8; 65];
+        super::patch_su_entry_bytes(&mut bin, 232, 0x1122_3344_5566_7788, &pubkey).unwrap();
+        assert_eq!(
+            u64::from_le_bytes(bin[off + 8..off + 16].try_into().unwrap()),
+            232
+        );
+        assert_eq!(
+            u64::from_le_bytes(bin[off + 16..off + 24].try_into().unwrap()),
+            0x1122_3344_5566_7788
+        );
+        assert_eq!(&bin[off + 24..off + 89], &pubkey[..]);
+        assert_eq!(
+            u32::from_le_bytes(bin[off + 92..off + 96].try_into().unwrap()),
+            65
+        );
+    }
+
+    #[test]
+    fn patch_su_entry_bytes_rejects_invalid_inputs() {
+        let mut bin = vec![0u8; 200];
+        let off = 16usize;
+        bin[off..off + 8].copy_from_slice(b"PRSU0001");
+        let pubkey = vec![1u8; 65];
+        assert!(super::patch_su_entry_bytes(&mut bin, 0, 1, &pubkey).is_err());
+        assert!(super::patch_su_entry_bytes(&mut bin, 232, 0, &pubkey).is_err());
+        assert!(super::patch_su_entry_bytes(&mut bin, 232, 1, &[]).is_err());
+        assert!(super::patch_su_entry_bytes(&mut bin, 232, 1, &[0u8; 32]).is_err());
+        assert!(super::patch_su_entry_bytes(&mut bin, 232, 1, &[0u8; 66]).is_err());
+
+        let mut missing = vec![0u8; 200];
+        assert!(super::patch_su_entry_bytes(&mut missing, 232, 1, &pubkey).is_err());
+
+        let mut dup = vec![0u8; 200];
+        dup[16..24].copy_from_slice(b"PRSU0001");
+        dup[80..88].copy_from_slice(b"PRSU0001");
+        assert!(super::patch_su_entry_bytes(&mut dup, 232, 1, &pubkey).is_err());
+
+        let mut truncated = vec![0u8; 40];
+        truncated[16..24].copy_from_slice(b"PRSU0001");
+        assert!(super::patch_su_entry_bytes(&mut truncated, 232, 1, &pubkey).is_err());
     }
 }

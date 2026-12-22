@@ -42,6 +42,7 @@ import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -51,6 +52,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -65,6 +67,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.phaseroot.manager.data.model.CapabilityCatalog
@@ -80,9 +83,13 @@ import com.phaseroot.manager.ui.theme.PhaseRootThemeTokens
 fun CapConfigSheet(
     item: SuperuserAppItem,
     isBusy: Boolean,
+    isCompact: Boolean = true,
     sveGlobalEnabled: Boolean = false,
     sveMessage: String? = null,
+    sheetFeedback: String? = null,
+    sheetFeedbackIsError: Boolean = false,
     onToggleSve: (Boolean) -> Unit = {},
+    onEnableGlobalAndAppSve: (() -> Unit)? = null,
     onToggleAllowed: ((Boolean) -> Unit)? = null,
     onCapsChanged: ((Long) -> Unit)? = null,
     onSave: (allowed: Boolean, capsMask: Long) -> Unit,
@@ -102,16 +109,20 @@ fun CapConfigSheet(
         CapConfigContent(
             item = item,
             isBusy = isBusy,
+            isCompact = isCompact,
             sveGlobalEnabled = sveGlobalEnabled,
             sveMessage = sveMessage,
+            sheetFeedback = sheetFeedback,
+            sheetFeedbackIsError = sheetFeedbackIsError,
             onToggleSve = onToggleSve,
+            onEnableGlobalAndAppSve = onEnableGlobalAndAppSve,
             onToggleAllowed = onToggleAllowed,
             onCapsChanged = onCapsChanged,
             onSave = onSave,
             onRemove = onRemove,
             modifier = Modifier
                 .navigationBarsPadding()
-                .padding(horizontal = 20.dp)
+                .padding(horizontal = if (isCompact) 16.dp else 20.dp)
                 .padding(bottom = 24.dp),
         )
     }
@@ -122,9 +133,13 @@ fun CapConfigSheet(
 fun CapConfigContent(
     item: SuperuserAppItem,
     isBusy: Boolean,
+    isCompact: Boolean = true,
     sveGlobalEnabled: Boolean = false,
     sveMessage: String? = null,
+    sheetFeedback: String? = null,
+    sheetFeedbackIsError: Boolean = false,
     onToggleSve: (Boolean) -> Unit = {},
+    onEnableGlobalAndAppSve: (() -> Unit)? = null,
     onToggleAllowed: ((Boolean) -> Unit)? = null,
     onCapsChanged: ((Long) -> Unit)? = null,
     onSave: (allowed: Boolean, capsMask: Long) -> Unit,
@@ -188,11 +203,47 @@ fun CapConfigContent(
                 )
             }
 
+            AnimatedVisibility(
+                visible = !sheetFeedback.isNullOrBlank(),
+                enter = fadeIn(MotionSpecs.standardTween(160)) + expandVertically(),
+                exit = fadeOut(MotionSpecs.fastExitTween()) +
+                    shrinkVertically(MotionSpecs.drawerTween(MotionSpecs.EXIT_SHRINK_MS)),
+            ) {
+                val fbColor = if (sheetFeedbackIsError) colors.statusDanger else colors.statusActive
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = fbColor.copy(alpha = 0.12f),
+                    border = BorderStroke(1.dp, fbColor.copy(alpha = 0.36f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 10.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = if (sheetFeedbackIsError) Icons.Rounded.Info else Icons.Rounded.CheckCircle,
+                            contentDescription = null,
+                            tint = fbColor,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = sheetFeedback.orEmpty(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = fbColor,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+            }
+
             Spacer(modifier = Modifier.height(10.dp))
 
             val sveActive = item.emulatedView && sveGlobalEnabled && !allowed
             val sveRowAlphaState = animateFloatAsState(
-                targetValue = if (sveGlobalEnabled && !allowed) 1f else 0.56f,
+                targetValue = if ((sveGlobalEnabled && !allowed) || (!sveGlobalEnabled && !allowed)) 0.96f else 0.56f,
                 animationSpec = tween(if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else 180),
                 label = "sve_row_alpha",
             )
@@ -226,7 +277,7 @@ fun CapConfigContent(
                     val sveHint = when {
                         isBusy -> "正在更新 SVE..."
                         allowed -> "已授予 Root 的应用不适用 SVE"
-                        !sveGlobalEnabled -> "请先在「设置」中开启 SVE 总开关"
+                        !sveGlobalEnabled -> "全局 SVE 未开启，点右侧一键开启并启用"
                         else -> "为该应用启用独立视图与跨应用隐私隔离"
                     }
                     Crossfade(
@@ -249,7 +300,7 @@ fun CapConfigContent(
                         Column {
                             Spacer(modifier = Modifier.height(2.dp))
                             val msgText = sveMessage.orEmpty()
-                            val isOk = msgText.startsWith("已为") || msgText.startsWith("已关闭")
+                            val isOk = msgText.startsWith("已为") || msgText.startsWith("已关闭") || msgText.startsWith("已开启")
                             Text(
                                 text = msgText,
                                 style = MaterialTheme.typography.bodySmall,
@@ -259,16 +310,33 @@ fun CapConfigContent(
                     }
                 }
                 Spacer(modifier = Modifier.width(8.dp))
-                PhaseRootSwitch(
-                    checked = item.emulatedView && sveGlobalEnabled && !allowed,
-                    onCheckedChange = {
-                        if (!isBusy && sveGlobalEnabled && !allowed) {
-                            onToggleSve(it)
-                        }
-                    },
-                    enabled = !isBusy && sveGlobalEnabled && !allowed,
-                    contentDescriptionText = "启用 ${item.appName} 的 SVE",
-                )
+                if (!sveGlobalEnabled && !allowed) {
+                    FilledTonalButton(
+                        onClick = { if (!isBusy) onEnableGlobalAndAppSve?.invoke() },
+                        enabled = !isBusy && onEnableGlobalAndAppSve != null,
+                        modifier = Modifier.height(34.dp),
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                    ) {
+                        Text(
+                            text = "开启 SVE",
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                } else {
+                    PhaseRootSwitch(
+                        checked = item.emulatedView && sveGlobalEnabled && !allowed,
+                        onCheckedChange = {
+                            if (!isBusy && sveGlobalEnabled && !allowed) {
+                                onToggleSve(it)
+                            }
+                        },
+                        enabled = !isBusy && sveGlobalEnabled && !allowed,
+                        contentDescriptionText = "启用 ${item.appName} 的 SVE",
+                    )
+                }
             }
             }
 
@@ -287,16 +355,25 @@ fun CapConfigContent(
                     text = "能力掩码",
                     style = MaterialTheme.typography.labelMedium,
                     color = colors.textSecondary,
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier.padding(end = 8.dp),
                 )
                 Crossfade(
                     targetState = "0x${capsMask.toString(16)} · ${CapabilityCatalog.presetLabel(capsMask)}",
                     animationSpec = tween(if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else 200),
                     label = "caps_mask_text",
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
                 ) { maskLabel ->
                     Text(
                         text = maskLabel,
                         style = PhaseRootMonoStyle,
                         color = colors.textPrimary,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.End,
+                        modifier = Modifier.fillMaxWidth(),
                     )
                 }
             }
@@ -339,9 +416,11 @@ fun CapConfigContent(
                 )
             }
 
-            var showCapsDetail by remember(item.key) {
-                mutableStateOf(CapabilityCatalog.RESTRICTED_PRESETS_ENABLED)
+            var showCapsDetail by remember(item.key, isCompact) {
+                mutableStateOf(!isCompact && CapabilityCatalog.RESTRICTED_PRESETS_ENABLED)
             }
+            val selectedCapCount = CapabilityCatalog.commonCapabilities.count { (capsMask and it.mask) != 0L }
+            val totalCapCount = CapabilityCatalog.commonCapabilities.size
             val capsChevronRotState = animateFloatAsState(
                 targetValue = if (showCapsDetail) 180f else 0f,
                 animationSpec = if (reducedMotion) {
@@ -367,10 +446,29 @@ fun CapConfigContent(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = "细粒度 Linux Capabilities（${CapabilityCatalog.commonCapabilities.size} 项）",
+                    text = "细粒度 Linux Capabilities",
                     style = MaterialTheme.typography.titleSmall,
                     color = colors.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
                 )
+                Spacer(modifier = Modifier.width(8.dp))
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = colors.surface2,
+                    border = BorderStroke(1.dp, colors.outlineSubtle),
+                ) {
+                    Text(
+                        text = "$selectedCapCount/$totalCapCount 项",
+                        style = PhaseRootMonoStyle,
+                        color = colors.textSecondary,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                    )
+                }
+                Spacer(modifier = Modifier.width(6.dp))
                 Icon(
                     imageVector = Icons.Rounded.ExpandMore,
                     contentDescription = if (showCapsDetail) "收起能力列表" else "展开能力列表",
@@ -406,12 +504,11 @@ fun CapConfigContent(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .pressScale(enabled = interactive && !isBusy, pressedScale = 0.985f)
                                 .clip(RoundedCornerShape(12.dp))
                                 .background(rowBg)
                                 .then(
                                     if (interactive) {
-                                        Modifier.clickable {
+                                        Modifier.clickable(enabled = !isBusy) {
                                             val nextMask = if (checked) {
                                                 capsMask and cap.mask.inv()
                                             } else {
@@ -429,18 +526,7 @@ fun CapConfigContent(
                             Checkbox(
                                 checked = checked,
                                 enabled = interactive && !isBusy,
-                                onCheckedChange = if (interactive) {
-                                    { isChecked ->
-                                        val nextMask = if (isChecked) {
-                                            capsMask or cap.mask
-                                        } else {
-                                            capsMask and cap.mask.inv()
-                                        }
-                                        applyCapsMask(nextMask)
-                                    }
-                                } else {
-                                    null
-                                },
+                                onCheckedChange = null,
                                 colors = CheckboxDefaults.colors(
                                     checkedColor = colors.primary,
                                     uncheckedColor = colors.outlineSubtle,

@@ -6,6 +6,8 @@ import android.graphics.Color as AndroidColor
 import android.net.Uri
 import android.view.ViewGroup
 import android.webkit.JavascriptInterface
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -13,6 +15,8 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.displayCutout
@@ -166,6 +170,13 @@ fun ModuleWebUiOverlay(
     var loadError by remember(module.id) { mutableStateOf<String?>(null) }
     var isFullScreen by remember { mutableStateOf(false) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var pendingFileCallback by remember { mutableStateOf<ValueCallback<Array<Uri>>?>(null) }
+    val fileChooserLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        pendingFileCallback?.onReceiveValue(if (uri != null) arrayOf(uri) else null)
+        pendingFileCallback = null
+    }
 
     LaunchedEffect(module.id) {
         val dest = File(context.cacheDir, "webui/${module.id}")
@@ -304,6 +315,29 @@ fun ModuleWebUiOverlay(
                                                 .toString()
                                         }
                                         addJavascriptInterface(bridge, "ksu")
+                                        webChromeClient = object : WebChromeClient() {
+                                            override fun onShowFileChooser(
+                                                view: WebView?,
+                                                filePathCallback: ValueCallback<Array<Uri>>?,
+                                                params: FileChooserParams?,
+                                            ): Boolean {
+                                                pendingFileCallback?.onReceiveValue(null)
+                                                pendingFileCallback = filePathCallback
+                                                val mimeTypes = params?.acceptTypes
+                                                    ?.mapNotNull { it.trim().substringBefore(';').takeIf { t -> t.contains('/') } }
+                                                    ?.toTypedArray()
+                                                    ?.takeIf { it.isNotEmpty() }
+                                                    ?: arrayOf("*/*")
+                                                return runCatching {
+                                                    fileChooserLauncher.launch(mimeTypes)
+                                                    true
+                                                }.getOrElse {
+                                                    pendingFileCallback = null
+                                                    filePathCallback?.onReceiveValue(null)
+                                                    false
+                                                }
+                                            }
+                                        }
                                         webViewClient = object : WebViewClient() {
                                             override fun shouldOverrideUrlLoading(
                                                 view: WebView?,

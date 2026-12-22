@@ -12,13 +12,45 @@
 //! 4. Leave the `prop_area` header and area serial untouched so structural scans see no area modification.
 
 use std::fs::OpenOptions;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 
 /// Inline value buffer size in `prop_info` (Bionic: `PROP_VALUE_MAX` = 92).
 const INLINE_VALUE_MAX: usize = 92;
 /// Fixed header length of `prop_info`: serial(4) + value(92).
 const PROP_INFO_HEAD: usize = 4 + INLINE_VALUE_MAX;
+
+/// Validates a `prop_info` header at `serial_at` and returns its inline value length.
+///
+/// Accepts non-zero sequence bits up to a sanity bound so properties that were rewritten by
+/// another tool (e.g. resetprop/KernelSU before migration) can still be read and corrected;
+/// dirty bit 1 or an inconsistent inline NUL layout is rejected as a false match.
+fn valid_prop_info_header(bytes: &[u8], serial_at: usize) -> Option<usize> {
+    if serial_at.checked_add(PROP_INFO_HEAD)? > bytes.len() {
+        return None;
+    }
+    let serial = u32::from_le_bytes([
+        bytes[serial_at],
+        bytes[serial_at + 1],
+        bytes[serial_at + 2],
+        bytes[serial_at + 3],
+    ]);
+    let len = (serial >> 24) as usize;
+    let dirty = serial & 1;
+    let seq = serial & 0x00FF_FFFE;
+    if len > INLINE_VALUE_MAX || dirty != 0 || seq > 0x1000 {
+        return None;
+    }
+    let value_at = serial_at + 4;
+    let val = &bytes[value_at..value_at + INLINE_VALUE_MAX];
+    if val[..len].contains(&0) {
+        return None;
+    }
+    if len < INLINE_VALUE_MAX && val[len] != 0 {
+        return None;
+    }
+    Some(len)
+}
 
 /// Updates the `prop_info` matching `name` in `bytes` to `value`, returning the modified byte ranges.
 ///
@@ -49,17 +81,9 @@ pub fn patch_area_bytes(
             continue;
         }
         let serial_at = name_at - PROP_INFO_HEAD;
-        let old_serial = u32::from_le_bytes([
-            bytes[serial_at],
-            bytes[serial_at + 1],
-            bytes[serial_at + 2],
-            bytes[serial_at + 3],
-        ]);
-        // Sanity check: the high byte must equal the old value length (0 for empty) and sequence bits must be 0;
-        // otherwise this is not the entry we are looking for.
-        let old_len = (old_serial >> 24) as usize;
-        let old_seq = old_serial & 0x00FF_FFFE;
-        if old_len > INLINE_VALUE_MAX || old_seq != 0 {
+        // Sanity check: high byte must equal the old value length, dirty bit must be 0, and the
+        // inline buffer must match the declared length; otherwise this is not the entry we want.
+        if valid_prop_info_header(bytes, serial_at).is_none() {
             from = name_at + 1;
             continue;
         }
@@ -89,13 +113,19 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
-pub const BOOTLOADER_HARDEN_PROPS: [(&str, &str); 6] = [
+pub const BOOTLOADER_HARDEN_PROPS: [(&str, &str); 12] = [
     ("ro.boot.verifiedbootstate", "green"),
     ("ro.boot.flash.locked", "1"),
     ("ro.boot.vbmeta.device_state", "locked"),
     ("ro.boot.veritymode", "enforcing"),
     ("ro.boot.warranty_bit", "0"),
     ("ro.warranty_bit", "0"),
+    ("ro.secureboot.lockstate", "locked"),
+    ("vendor.boot.verifiedbootstate", "green"),
+    ("vendor.boot.vbmeta.device_state", "locked"),
+    ("ro.secureboot.devicelock", "1"),
+    ("ro.is_ever_orange", "0"),
+    ("sys.oem_unlock_allowed", "0"),
 ];
 
 #[cfg(unix)]
@@ -125,9 +155,91 @@ fn restore_fd_times(fd: i32, times: Option<[libc::timespec; 2]>) {
     }
 }
 
+#[cfg(unix)]
+fn open_noatime(path: &Path, write: bool) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    match OpenOptions::new()
+        .read(true)
+        .write(write)
+        .custom_flags(libc::O_NOATIME)
+        .open(path)
+    {
+        Ok(f) => Ok(f),
+        Err(e) if e.raw_os_error() == Some(libc::EPERM) => {
+            OpenOptions::new().read(true).write(write).open(path)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Writes patched `prop_info` slices directly into the page cache via `MAP_SHARED`.
+/// Unlike `write(2)` + `futimens(2)`, this avoids bumping `st_ctime` on Android tmpfs property areas.
+#[cfg(unix)]
+fn mmap_write_ranges(path: &Path, buf: &[u8], ranges: &[(usize, usize)]) -> std::io::Result<bool> {
+    use std::os::unix::io::AsRawFd;
+    if ranges.is_empty() {
+        return Ok(false);
+    }
+    let f = open_noatime(path, true)?;
+    let len = f.metadata()?.len() as usize;
+    if len == 0 || ranges.iter().any(|&(_, end)| end > len || end > buf.len()) {
+        return Ok(false);
+    }
+    let before_times = capture_fd_times(f.as_raw_fd());
+    let ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            f.as_raw_fd(),
+            0,
+        )
+    };
+    if ptr == libc::MAP_FAILED {
+        return Ok(false);
+    }
+    unsafe {
+        let base = ptr as *mut u8;
+        for &(start, end) in ranges {
+            if end <= start + 4 || end - start > PROP_INFO_HEAD {
+                continue;
+            }
+            // Write inline value bytes first, then publish the serial header last.
+            std::ptr::copy_nonoverlapping(
+                buf[start + 4..end].as_ptr(),
+                base.add(start + 4),
+                end - (start + 4),
+            );
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            if (base.add(start) as usize).is_multiple_of(4) {
+                let serial = u32::from_le_bytes([
+                    buf[start],
+                    buf[start + 1],
+                    buf[start + 2],
+                    buf[start + 3],
+                ]);
+                (base.add(start) as *mut u32).write_volatile(serial);
+            } else {
+                std::ptr::copy_nonoverlapping(buf[start..start + 4].as_ptr(), base.add(start), 4);
+            }
+        }
+        libc::munmap(ptr, len);
+    }
+    // On tmpfs (Android /dev/__properties__), MAP_SHARED does not update mtime/ctime, so
+    // we never call futimens (which itself would bump ctime). On ext4 (e.g. CI hosts),
+    // page_mkwrite updates mtime; restore mtime only when it actually changed.
+    if let (Some(before), Some(after)) = (before_times, capture_fd_times(f.as_raw_fd())) {
+        if before[1].tv_sec != after[1].tv_sec || before[1].tv_nsec != after[1].tv_nsec {
+            restore_fd_times(f.as_raw_fd(), Some(before));
+        }
+    }
+    Ok(true)
+}
+
 /// Modifies a single property by scanning all area files under `/dev/__properties__` and writing back matches.
 pub fn set_prop(area_dir: &Path, name: &str, value: &str) -> Result<usize, String> {
-    use std::os::unix::io::AsRawFd;
+    use std::io::Read as _;
     let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(area_dir)
         .map_err(|e| format!("read_dir {}: {e}", area_dir.display()))?
         .filter_map(|e| e.ok().map(|e| e.path()))
@@ -140,39 +252,85 @@ pub fn set_prop(area_dir: &Path, name: &str, value: &str) -> Result<usize, Strin
         .collect();
     files.sort();
     let mut changed = 0usize;
+    let mut opened_ok = 0usize;
+    let mut first_open_err: Option<String> = None;
     for path in files {
-        let mut f = match OpenOptions::new().read(true).write(true).open(&path) {
-            Ok(f) => f,
-            Err(_) => continue,
-        };
-        // Capture atime/mtime *before* reading the area file so `atime` is restored to its pre-read
-        // state on filesystems without `noatime`.
-        #[cfg(unix)]
-        let times = capture_fd_times(f.as_raw_fd());
         let mut buf = Vec::new();
-        if f.read_to_end(&mut buf).is_err() {
-            #[cfg(unix)]
-            restore_fd_times(f.as_raw_fd(), times);
+        #[cfg(unix)]
+        let read_ok = match open_noatime(&path, false) {
+            Ok(mut rf) => {
+                opened_ok += 1;
+                rf.read_to_end(&mut buf).is_ok()
+            }
+            Err(e) => {
+                if first_open_err.is_none() {
+                    first_open_err = Some(format!("open {}: {e}", path.display()));
+                }
+                false
+            }
+        };
+        #[cfg(not(unix))]
+        let read_ok = match std::fs::read(&path) {
+            Ok(bytes) => {
+                opened_ok += 1;
+                buf = bytes;
+                true
+            }
+            Err(e) => {
+                if first_open_err.is_none() {
+                    first_open_err = Some(format!("open {}: {e}", path.display()));
+                }
+                false
+            }
+        };
+        if !read_ok {
             continue;
         }
         if let Ok(ranges) = patch_area_bytes(&mut buf, name, value) {
-            let mut wrote = false;
-            for (start, end) in ranges {
-                if f.seek(SeekFrom::Start(start as u64)).is_ok()
-                    && f.write_all(&buf[start..end]).is_ok()
-                {
-                    wrote = true;
-                }
-            }
             #[cfg(unix)]
-            restore_fd_times(f.as_raw_fd(), times);
+            let wrote = match mmap_write_ranges(&path, &buf, &ranges) {
+                Ok(true) => true,
+                _ => {
+                    use std::os::unix::io::AsRawFd;
+                    let Ok(mut f) = OpenOptions::new().read(true).write(true).open(&path) else {
+                        continue;
+                    };
+                    let times = capture_fd_times(f.as_raw_fd());
+                    let mut ok = false;
+                    for &(start, end) in &ranges {
+                        if f.seek(SeekFrom::Start(start as u64)).is_ok()
+                            && f.write_all(&buf[start..end]).is_ok()
+                        {
+                            ok = true;
+                        }
+                    }
+                    restore_fd_times(f.as_raw_fd(), times);
+                    ok
+                }
+            };
+            #[cfg(not(unix))]
+            let wrote = {
+                let mut ok = false;
+                if let Ok(mut f) = OpenOptions::new().read(true).write(true).open(&path) {
+                    for &(start, end) in &ranges {
+                        if f.seek(SeekFrom::Start(start as u64)).is_ok()
+                            && f.write_all(&buf[start..end]).is_ok()
+                        {
+                            ok = true;
+                        }
+                    }
+                }
+                ok
+            };
             if wrote {
                 changed += 1;
             }
-        } else {
-            #[cfg(unix)]
-            restore_fd_times(f.as_raw_fd(), times);
         }
+    }
+    if changed == 0 && opened_ok == 0 {
+        return Err(first_open_err.unwrap_or_else(|| {
+            format!("no property area files writable in {}", area_dir.display())
+        }));
     }
     Ok(changed)
 }
@@ -184,6 +342,8 @@ pub fn unset_prop(area_dir: &Path, name: &str) -> Result<usize, String> {
 
 /// Reads a single inline property value directly from `/dev/__properties__`.
 pub fn read_prop_from_area(area_dir: &Path, name: &str) -> Option<String> {
+    #[cfg(unix)]
+    use std::io::Read as _;
     let entries = std::fs::read_dir(area_dir).ok()?;
     let mut needle = name.as_bytes().to_vec();
     needle.push(0);
@@ -196,6 +356,21 @@ pub fn read_prop_from_area(area_dir: &Path, name: &str) -> Option<String> {
         {
             continue;
         }
+        #[cfg(unix)]
+        let buf = {
+            let mut bytes = Vec::new();
+            if let Ok(mut rf) = open_noatime(&path, false) {
+                if rf.read_to_end(&mut bytes).is_err() {
+                    continue;
+                }
+            } else if let Ok(b) = std::fs::read(&path) {
+                bytes = b;
+            } else {
+                continue;
+            }
+            bytes
+        };
+        #[cfg(not(unix))]
         let Ok(buf) = std::fs::read(&path) else {
             continue;
         };
@@ -207,15 +382,7 @@ pub fn read_prop_from_area(area_dir: &Path, name: &str) -> Option<String> {
                 continue;
             }
             let serial_at = name_at - PROP_INFO_HEAD;
-            let serial = u32::from_le_bytes([
-                buf[serial_at],
-                buf[serial_at + 1],
-                buf[serial_at + 2],
-                buf[serial_at + 3],
-            ]);
-            let len = (serial >> 24) as usize;
-            let seq = serial & 0x00FF_FFFE;
-            if len <= INLINE_VALUE_MAX && seq == 0 {
+            if let Some(len) = valid_prop_info_header(&buf, serial_at) {
                 let val_bytes = &buf[serial_at + 4..serial_at + 4 + len];
                 return Some(String::from_utf8_lossy(val_bytes).into_owned());
             }
@@ -238,9 +405,8 @@ pub struct BootloaderStatus {
 /// Evaluates whether bootloader hardening is genuinely active by reading back all
 /// `BOOTLOADER_HARDEN_PROPS` from `area_dir`.
 ///
-/// The 3 core properties (`flash.locked`, `verifiedbootstate`, `vbmeta.device_state`) must exist
-/// and match their target values; every remaining property (`veritymode`, `ro.boot.warranty_bit`,
-/// `ro.warranty_bit`) that exists in the area must also match its target value.
+/// At least one of the 3 core properties (`flash.locked`, `verifiedbootstate`, `vbmeta.device_state`)
+/// must exist and every property present in the area must match its target value.
 pub fn evaluate_bootloader_status(area_dir: &Path) -> BootloaderStatus {
     let flash_locked = read_prop_from_area(area_dir, "ro.boot.flash.locked").unwrap_or_default();
     let verifiedbootstate =
@@ -249,8 +415,9 @@ pub fn evaluate_bootloader_status(area_dir: &Path) -> BootloaderStatus {
         read_prop_from_area(area_dir, "ro.boot.vbmeta.device_state").unwrap_or_default();
     let veritymode = read_prop_from_area(area_dir, "ro.boot.veritymode").unwrap_or_default();
 
-    let mut hardened =
-        flash_locked == "1" && verifiedbootstate == "green" && vbmeta_state == "locked";
+    let core_present =
+        !flash_locked.is_empty() || !verifiedbootstate.is_empty() || !vbmeta_state.is_empty();
+    let mut hardened = core_present;
     if hardened {
         for (name, expected) in BOOTLOADER_HARDEN_PROPS {
             if let Some(actual) = read_prop_from_area(area_dir, name) {
@@ -324,7 +491,12 @@ pub fn apply_conf(area_dir: &Path, conf: &Path) -> Result<usize, String> {
         };
         match set_prop(area_dir, name.trim(), value.trim()) {
             Ok(n) if n > 0 => applied += 1,
-            Ok(_) => errors.push(format!("{name}: not found in the property area")),
+            Ok(_) => {
+                eprintln!(
+                    "prop: {}: not found in the property area, skipping",
+                    name.trim()
+                );
+            }
             Err(e) => errors.push(format!("{name}: {e}")),
         }
     }
@@ -443,6 +615,76 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn accepts_and_resets_nonzero_sequence_bits() {
+        let mut area = fixture("ro.boot.flash.locked", "0");
+        // Simulate a property previously rewritten by another tool: length 1, sequence 1, dirty 0.
+        let serial = (1u32 << 24) | 2;
+        area[0..4].copy_from_slice(&serial.to_le_bytes());
+        let dir = std::env::temp_dir().join(format!("pr-prop-seq-read-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("u:object_r:test_prop:s0"), &area).unwrap();
+        assert_eq!(
+            super::read_prop_from_area(&dir, "ro.boot.flash.locked").as_deref(),
+            Some("0")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            patch_area_bytes(&mut area, "ro.boot.flash.locked", "1")
+                .unwrap()
+                .len(),
+            1
+        );
+        let new_serial = u32::from_le_bytes([area[0], area[1], area[2], area[3]]);
+        assert_eq!(new_serial & 0x00FF_FFFE, 0);
+        assert_eq!(new_serial >> 24, 1);
+        assert_eq!(&area[4..5], b"1");
+    }
+
+    #[test]
+    fn secureboot_lockstate_blocks_hardening_until_locked() {
+        let dir = std::env::temp_dir().join(format!("pr-prop-secureboot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut area = Vec::new();
+        area.extend_from_slice(&fixture("ro.boot.flash.locked", "1"));
+        area.extend_from_slice(&fixture("ro.boot.verifiedbootstate", "green"));
+        area.extend_from_slice(&fixture("ro.boot.vbmeta.device_state", "locked"));
+        area.extend_from_slice(&fixture("ro.secureboot.lockstate", "unlocked"));
+        let area_file = dir.join("u:object_r:test_prop:s0");
+        std::fs::write(&area_file, &area).unwrap();
+
+        assert!(!super::evaluate_bootloader_status(&dir).hardened);
+        assert_eq!(
+            super::set_prop(&dir, "ro.secureboot.lockstate", "locked").unwrap(),
+            1
+        );
+        assert!(super::evaluate_bootloader_status(&dir).hardened);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_vbmeta_device_state_is_tolerated_when_other_core_props_match() {
+        let dir = std::env::temp_dir().join(format!("pr-prop-vbmeta-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut area = Vec::new();
+        area.extend_from_slice(&fixture("ro.boot.flash.locked", "1"));
+        area.extend_from_slice(&fixture("ro.boot.verifiedbootstate", "green"));
+        let area_file = dir.join("u:object_r:test_prop:s0");
+        std::fs::write(&area_file, &area).unwrap();
+
+        let st = super::evaluate_bootloader_status(&dir);
+        assert!(st.hardened);
+        assert_eq!(st.vbmeta_state, "");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[cfg(unix)]
     #[test]
     fn set_prop_preserves_pre_read_atime_and_mtime() {
@@ -475,6 +717,82 @@ mod tests {
         let after = super::capture_fd_times(f.as_raw_fd()).unwrap();
         assert_eq!(after[0].tv_sec, 1_700_000_000);
         assert_eq!(after[1].tv_sec, 1_700_000_100);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expanded_bootloader_props_cover_vendor_and_oem_unlock_indicators() {
+        let names: Vec<&str> = super::BOOTLOADER_HARDEN_PROPS
+            .iter()
+            .map(|(k, _)| *k)
+            .collect();
+        for expected in [
+            "vendor.boot.verifiedbootstate",
+            "vendor.boot.vbmeta.device_state",
+            "ro.secureboot.devicelock",
+            "ro.is_ever_orange",
+            "sys.oem_unlock_allowed",
+        ] {
+            assert!(names.contains(&expected), "missing {expected}");
+        }
+    }
+
+    #[test]
+    fn apply_conf_skips_absent_property_without_failing() {
+        let dir = std::env::temp_dir().join(format!("pr-prop-conf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("u:object_r:test_prop:s0"),
+            fixture("ro.boot.flash.locked", "0"),
+        )
+        .unwrap();
+        let conf = dir.join("boot-props.conf");
+        std::fs::write(
+            &conf,
+            "ro.boot.flash.locked=1\nro.boot.not_present_on_this_device=green\n",
+        )
+        .unwrap();
+        let applied = super::apply_conf(&dir, &conf).unwrap();
+        assert_eq!(applied, 1);
+        assert_eq!(
+            super::read_prop_from_area(&dir, "ro.boot.flash.locked").as_deref(),
+            Some("1")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn set_prop_mmap_preserves_mtime_and_ctime() {
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::io::AsRawFd;
+        let dir = std::env::temp_dir().join(format!("pr-prop-mmap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let area_file = dir.join("u:object_r:test_prop:s0");
+        std::fs::write(&area_file, fixture("ro.boot.flash.locked", "0")).unwrap();
+
+        let before = std::fs::metadata(&area_file).unwrap();
+        assert_eq!(
+            super::set_prop(&dir, "ro.boot.flash.locked", "1").unwrap(),
+            1
+        );
+        let after = std::fs::metadata(&area_file).unwrap();
+        assert_eq!(after.mtime(), before.mtime());
+        assert_eq!(after.mtime_nsec(), before.mtime_nsec());
+        let f = std::fs::File::open(&area_file).unwrap();
+        let mut statfs: libc::statfs = unsafe { std::mem::zeroed() };
+        let is_tmpfs = unsafe { libc::fstatfs(f.as_raw_fd(), &mut statfs) } == 0
+            && (statfs.f_type as u64) == (libc::TMPFS_MAGIC as u64);
+        if is_tmpfs {
+            assert_eq!(after.ctime(), before.ctime());
+            assert_eq!(after.ctime_nsec(), before.ctime_nsec());
+        }
+        assert_eq!(
+            super::read_prop_from_area(&dir, "ro.boot.flash.locked").as_deref(),
+            Some("1")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -152,6 +152,7 @@ class HomeViewModel(
 ) : ViewModel() {
 
     private var migrationChecked = false
+    private var entryReconciledOnce = false
     private var lastDaemonAutoStartMs = 0L
     private var lastSilentDirectProbeMs = 0L
     @Volatile
@@ -252,6 +253,18 @@ class HomeViewModel(
                             }
                         }
                         checkMigrationOnce()
+                        if (status.daemonReady && !entryReconciledOnce) {
+                            entryReconciledOnce = true
+                            viewModelScope.launch {
+                                runCatching { repository.reconcilePolicies() }
+                                runCatching {
+                                    val st = (repository.getBootPropStatus() as? BridgeResult.Success)?.data
+                                    if (st != null && st.persisted && !st.hardened) {
+                                        repository.propApplyPersisted()
+                                    }
+                                }
+                            }
+                        }
                         val now = System.currentTimeMillis()
                         if (!_uiState.value.showSetupSheet &&
                             !_uiState.value.showDirectFlashSheet &&
@@ -273,6 +286,18 @@ class HomeViewModel(
                                 errorCode = res.code,
                                 errorMessage = res.message,
                             )
+                        }
+                        // Silent probe so KSU/root-migrated devices surface the direct migration path
+                        // on Home without requiring the user to enter a passphrase first.
+                        val now = System.currentTimeMillis()
+                        if (!_uiState.value.showSetupSheet &&
+                            !_uiState.value.showDirectFlashSheet &&
+                            !_uiState.value.isProbingBootSlot &&
+                            !_uiState.value.isDirectFlashing &&
+                            now - lastSilentDirectProbeMs >= DIRECT_PROBE_COOLDOWN_MS
+                        ) {
+                            lastSilentDirectProbeMs = now
+                            probeDirectFlashState(checkInitBoot = false)
                         }
                     }
                 }
@@ -510,6 +535,34 @@ class HomeViewModel(
                 connectFeedback = null,
                 connectFeedbackOk = null,
             )
+        }
+    }
+
+    /**
+     * Saves the passphrase as the user's private key (deriving kernel secrets) and immediately
+     * starts the one-click direct patch & flash in a single step — no separate setup sheet required.
+     */
+    fun savePassphraseAndStartDirectFlash(rawPassphrase: String) {
+        val cleaned = rawPassphrase.trim()
+        if (cleaned.isEmpty()) {
+            _uiState.update { it.copy(snackbarMessage = "访问口令不能为空") }
+            return
+        }
+        if (_uiState.value.isDirectFlashing) return
+        viewModelScope.launch {
+            val pair = repository.savePrivateKey(cleaned)
+            _uiState.update {
+                it.copy(
+                    rawKeyInput = pair.rawPrivateKey,
+                    patchSecretsReady = true,
+                )
+            }
+            // Ensure the channel is ready before launching.
+            if (activeDirectChannel == null) {
+                probeDirectFlashState(checkInitBoot = true, delayMs = 120L)
+                delay(450L)
+            }
+            startDirectPatchAndFlash()
         }
     }
 
@@ -771,6 +824,7 @@ class HomeViewModel(
                     // The daemon signs root grants: start it while the passphrase is available.
                     var status = res.data
                     var daemonNote = ""
+                    var entryWarning: String? = null
                     if (!status.daemonReady && raw.isNotEmpty()) {
                         val started = repository.startDaemon(raw)
                         if (started is BridgeResult.Success) {
@@ -786,6 +840,14 @@ class HomeViewModel(
                             daemonNote = " · 授权服务已通过已保存口令启动"
                         } else {
                             daemonNote = " · 已保存口令无法解封，请重新输入"
+                        }
+                    }
+                    if (status.daemonReady) {
+                        entryReconciledOnce = true
+                        val reconcile = repository.reconcilePolicies()
+                        if (reconcile is BridgeResult.Success && !reconcile.data.entryPrepared) {
+                            entryWarning = reconcile.data.entryError ?: "入口程序未就绪"
+                            daemonNote += " · 入口准备提示：$entryWarning"
                         }
                     }
                     _uiState.update {

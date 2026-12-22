@@ -26,6 +26,8 @@ data class ModuleZipPreview(
     val requires: List<String> = emptyList(),
     /** Execution SELinux domain declared in the manifest (requires pre-run verification). */
     val secontext: String? = null,
+    /** Whether the module declares `trusted_avc=true` (kernel AVC allow). */
+    val trustedAvc: Boolean = false,
 ) {
     /**
      * Pre-install compatibility verdict, aligned with the CLI capability table:
@@ -45,6 +47,7 @@ data class ModuleZipPreview(
                 moduleType == "l1" -> "不可用：缺少能力 native-inject"
                 missing.isNotEmpty() -> "不可用：缺少能力 " + missing.joinToString(", ")
                 secontext != null || requires.contains("selinux-domain") -> "需运行前验证（域切换）"
+                trustedAvc -> "可用（L0 · 内核 AVC 放行）"
                 else -> "可用（普通 L0）"
             }
         }
@@ -62,7 +65,7 @@ private const val MAX_EXPANDED_BYTES = 128L * 1024 * 1024
 private val moduleId = Regex("[A-Za-z][A-Za-z0-9_.-]{0,63}")
 private val decimal = Regex("[0-9]+")
 private val fields = setOf(
-    "id", "name", "version", "versionCode", "author", "description", "type", "requires", "secontext",
+    "id", "name", "version", "versionCode", "author", "description", "type", "requires", "secontext", "trusted_avc",
 )
 
 internal fun inspectModuleZip(input: InputStream, cacheDir: File): ModuleZipPreview {
@@ -219,6 +222,7 @@ private fun parseManifest(text: String): ModuleZipPreview {
         moduleType = type,
         requires = requires,
         secontext = values["secontext"]?.takeIf { it.isNotEmpty() },
+        trustedAvc = values["trusted_avc"]?.trim()?.lowercase() in setOf("1", "true", "yes", "on"),
     )
 }
 

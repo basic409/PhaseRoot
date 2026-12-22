@@ -231,22 +231,52 @@ fun SettingsScreen(
                         val bootPropSubtitle = when {
                             state.bootPropStatus.persisted && state.bootPropStatus.hardened ->
                                 "已生效 · 引导状态已对齐"
-                            state.bootPropStatus.persisted && !state.bootPropStatus.hardened ->
-                                "已开启持久化，但部分属性尚未生效，可点击重试"
+                            state.bootPropStatus.persisted && !state.bootPropStatus.hardened -> {
+                                val diag = buildList {
+                                    if (state.bootPropStatus.flashLocked.isNotBlank()) add("locked=${state.bootPropStatus.flashLocked}")
+                                    if (state.bootPropStatus.verifiedBootState.isNotBlank()) add("vbs=${state.bootPropStatus.verifiedBootState}")
+                                    if (state.bootPropStatus.vbmetaState.isNotBlank()) add("vbmeta=${state.bootPropStatus.vbmetaState}")
+                                    if (state.bootPropStatus.verityMode.isNotBlank()) add("verity=${state.bootPropStatus.verityMode}")
+                                }.joinToString(" · ")
+                                if (diag.isNotBlank()) {
+                                    "已开启持久化，但部分属性尚未生效（$diag），可点击重试"
+                                } else {
+                                    "已开启持久化，但部分属性尚未生效，可点击重试"
+                                }
+                            }
                             state.bootPropStatus.hardened ->
                                 "本次运行有效 · 重启后恢复默认"
-                            else ->
-                                "保持系统引导状态属性一致，降低环境检测干扰。"
+                            else -> {
+                                val diag = buildList {
+                                    if (state.bootPropStatus.flashLocked.isNotBlank()) add("locked=${state.bootPropStatus.flashLocked}")
+                                    if (state.bootPropStatus.verifiedBootState.isNotBlank()) add("vbs=${state.bootPropStatus.verifiedBootState}")
+                                    if (state.bootPropStatus.vbmetaState.isNotBlank()) add("vbmeta=${state.bootPropStatus.vbmetaState}")
+                                    if (state.bootPropStatus.verityMode.isNotBlank()) add("verity=${state.bootPropStatus.verityMode}")
+                                }.joinToString(" · ")
+                                if (diag.isNotBlank()) {
+                                    "保持系统引导状态属性一致（当前 $diag）"
+                                } else {
+                                    "保持系统引导状态属性一致，降低环境检测干扰。"
+                                }
+                            }
                         }
                         SettingToggleRow(
                             title = "Bootloader 属性隐藏",
                             subtitle = bootPropSubtitle,
-                            checked = state.bootPropStatus.persisted && state.bootPropStatus.hardened,
+                            checked = state.bootPropStatus.persisted,
                             isBusy = state.isPropBusy,
                             onCheckedChange = {
                                 if (!state.isPropBusy) viewModel.setBootPropHardened(it)
                             },
                         )
+                        if (state.bootPropStatus.persisted && !state.bootPropStatus.hardened && !state.isPropBusy) {
+                            TextButton(
+                                onClick = viewModel::reapplyBootProps,
+                                modifier = Modifier.pressScale(),
+                            ) {
+                                Text("立即重试对齐")
+                            }
+                        }
                     }
                 }
             }

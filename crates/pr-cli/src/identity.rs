@@ -89,36 +89,66 @@ pub struct CmdPackageOracle {
 impl Default for CmdPackageOracle {
     fn default() -> Self {
         Self {
-            program: "cmd".into(),
+            program: "/system/bin/cmd".into(),
         }
     }
 }
 
 impl CmdPackageOracle {
-    fn run(&self, args: &[&str]) -> Result<String, IdentityError> {
-        let out = Command::new(&self.program)
+    fn run_program(program: &str, args: &[&str]) -> Result<String, IdentityError> {
+        let out = Command::new(program)
             .args(args)
             .output()
-            .map_err(|e| {
-                IdentityError::Probe(format!("{} {}: {e}", self.program, args.join(" ")))
-            })?;
+            .map_err(|e| IdentityError::Probe(format!("{program} {}: {e}", args.join(" "))))?;
         if !out.status.success() {
-            return Err(IdentityError::Probe(format!(
-                "{} {} exited with {:?}",
-                self.program,
-                args.join(" "),
-                out.status.code()
-            )));
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let detail = if stderr.is_empty() {
+                format!(
+                    "{program} {} exited with {:?}",
+                    args.join(" "),
+                    out.status.code()
+                )
+            } else {
+                format!(
+                    "{program} {} exited with {:?}: {stderr}",
+                    args.join(" "),
+                    out.status.code()
+                )
+            };
+            return Err(IdentityError::Probe(detail));
         }
         String::from_utf8(out.stdout)
             .map_err(|e| IdentityError::Probe(format!("non-utf8 output: {e}")))
+    }
+
+    fn run(&self, args: &[&str]) -> Result<String, IdentityError> {
+        match Self::run_program(&self.program, args) {
+            Ok(out) => Ok(out),
+            Err(e) => {
+                if self.program == "/system/bin/cmd" {
+                    if let IdentityError::Probe(msg) = &e {
+                        if msg.contains("No such file") || msg.contains("not found") {
+                            return Self::run_program("cmd", args);
+                        }
+                    }
+                }
+                Err(e)
+            }
+        }
     }
 }
 
 impl IdentityOracle for CmdPackageOracle {
     fn lookup(&self, user_id: u32, package: &str) -> Result<PackageIdentity, IdentityError> {
         let user = user_id.to_string();
-        let listing = self.run(&["package", "list", "packages", "-U", "--user", &user])?;
+        let listing = self
+            .run(&["package", "list", "packages", "-U", "--user", &user])
+            .or_else(|_| {
+                Self::run_program(
+                    "/system/bin/pm",
+                    &["list", "packages", "-U", "--user", &user],
+                )
+            })?;
         let pairs = parse_uid_map(&listing);
         let uid = pairs
             .iter()
@@ -135,7 +165,9 @@ impl IdentityOracle for CmdPackageOracle {
         let (sig_tokens, past_sig_tokens) = parse_signatures(&dump)
             .ok_or_else(|| IdentityError::Probe("signatures line not found".into()))?;
         // Certificate set comes from the APK Signing Block; fail explicitly without fallback if unavailable.
-        let path_out = self.run(&["package", "path", package])?;
+        let path_out = self
+            .run(&["package", "path", package])
+            .or_else(|_| Self::run_program("/system/bin/pm", &["path", package]))?;
         let apk = parse_package_path(&path_out)
             .ok_or_else(|| IdentityError::CertsUnavailable("package path not found".into()))?;
         let sig_certs = crate::apk_sig::cert_digests(std::path::Path::new(&apk))

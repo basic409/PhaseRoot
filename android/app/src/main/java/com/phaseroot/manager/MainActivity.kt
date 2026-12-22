@@ -267,7 +267,7 @@ private fun PhaseRootRootShell(container: AppContainer) {
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .navigationBarsPadding()
-                        .padding(horizontal = 24.dp, vertical = 14.dp),
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
                 )
             }
         }
@@ -441,15 +441,15 @@ private fun FloatingCapsuleDock(
         modifier = modifier
             .widthIn(max = 368.dp)
             .fillMaxWidth()
-            .height(62.dp)
+            .height(60.dp)
             .graphicsLayer {
                 this.shadowElevation = 20.dp.toPx()
-                this.shape = RoundedCornerShape(31.dp)
+                this.shape = RoundedCornerShape(30.dp)
                 this.clip = false
                 this.ambientShadowColor = dockShadow
                 this.spotShadowColor = dockShadow
             },
-        shape = RoundedCornerShape(31.dp),
+        shape = RoundedCornerShape(30.dp),
         color = dockSurface,
         border = BorderStroke(1.dp, dockRimBrush),
         tonalElevation = 0.dp,

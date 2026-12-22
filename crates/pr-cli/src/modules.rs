@@ -3,6 +3,7 @@
 
 use std::fs;
 #[cfg(unix)]
+#[allow(unused_imports)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 // `Stdio` is only used on Unix targets; allow unused on host builds.
@@ -2278,18 +2279,21 @@ pub fn read_module_logs(base_dir: &Path, id: &str, max_bytes: usize) -> (String,
     )
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn install_module(base_dir: &Path, src_dir: &Path) -> Result<ModuleMeta, String> {
-    install_module_with_options(base_dir, src_dir, false)
+    install_module_with_replace(base_dir, src_dir, false, false)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn install_l0_module(base_dir: &Path, src_dir: &Path) -> Result<ModuleMeta, String> {
-    install_module_with_options(base_dir, src_dir, true)
+    install_module_with_replace(base_dir, src_dir, true, false)
 }
 
-fn install_module_with_options(
+pub fn install_module_with_replace(
     base_dir: &Path,
     src_dir: &Path,
     l0_only: bool,
+    replace: bool,
 ) -> Result<ModuleMeta, String> {
     if src_dir.is_symlink() || !src_dir.is_dir() {
         return Err("invalid module source directory".into());
@@ -2309,9 +2313,6 @@ fn install_module_with_options(
         fs::symlink_metadata(src_dir.join("webroot").join("index.html")).is_ok_and(|m| m.is_file());
     if l0_only {
         meta.check_requirements()?;
-        if meta.trusted_avc {
-            return Err("trusted_avc is not supported for ZIP installation".into());
-        }
         for reserved in [
             "run",
             "remove",
@@ -2347,42 +2348,169 @@ fn install_module_with_options(
     {
         return Err("destination inside module source".into());
     }
-    fs::create_dir(&dst_dir).map_err(|e| format!("new module directory required: {e}"))?;
-    // Tighten module directory permissions: `run_uninstall_hook` requires the module directory and hook script
-    // to be root-owned and not world-writable, or it refuses to run the hook. `create_dir` inherits the process umask,
-    // which under a permissive parent like `/data/adb/phaseroot` (0777) would yield 0777 and break uninstall hooks.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&dst_dir, fs::Permissions::from_mode(0o755))
-            .map_err(|e| format!("set module directory permissions: {e}"))?;
+    let existing = fs::symlink_metadata(&dst_dir).is_ok();
+    if existing && !replace {
+        return Err(format!(
+            "new module directory required: {}",
+            dst_dir.display()
+        ));
     }
-    // An incomplete installation must never be scheduled.
-    let installing = dst_dir.join(".pr-installing");
-    if let Err(e) = fs::File::create_new(&installing)
-        .map_err(|e| e.to_string())
-        .and_then(|_| create_module_data(&dst_dir))
-        .and_then(|_| copy_dir_all(src_dir, &dst_dir))
-        .and_then(|_| {
+    let mut preserved_data: Option<PathBuf> = None;
+    if existing && replace {
+        if has_entry(&dst_dir, ".pr-installing") || has_entry(&dst_dir, ".pr-removing") {
+            return Err(format!("module '{}' is busy; retry later", meta.id));
+        }
+        if module_runtime(base_dir, &meta.id).running {
+            return Err(format!("stop module '{}' before upgrading it", meta.id));
+        }
+        let old_data = dst_dir.join("data");
+        if fs::symlink_metadata(&old_data).is_ok() {
+            validate_module_data(&dst_dir)?;
+            let staged_tmp = base_dir.join(format!(
+                ".pr-data-preserve-{}-{}",
+                meta.id,
+                std::process::id()
+            ));
+            if let Some(name) = staged_tmp.file_name().and_then(|n| n.to_str()) {
+                let _ = crate::safe_fs::remove_entry_beneath_dirfd(base_dir, name);
+            }
+            fs::rename(&old_data, &staged_tmp)
+                .map_err(|e| format!("preserve existing module data/: {e}"))?;
+            preserved_data = Some(staged_tmp);
+        }
+    }
+    let target_dir = if existing {
+        base_dir.join(format!(".pr-upgrade-{}-{}", meta.id, std::process::id()))
+    } else {
+        dst_dir.clone()
+    };
+    if existing {
+        if let Some(name) = target_dir.file_name().and_then(|n| n.to_str()) {
+            let _ = crate::safe_fs::remove_entry_beneath_dirfd(base_dir, name);
+        }
+    }
+    let publish = || -> Result<(), String> {
+        fs::create_dir(&target_dir).map_err(|e| format!("new module directory required: {e}"))?;
+        // Tighten module directory permissions: `run_uninstall_hook` requires the module directory and hook script
+        // to be root-owned and not world-writable, or it refuses to run the hook. `create_dir` inherits the process umask,
+        // which under a permissive parent like `/data/adb/phaseroot` (0777) would yield 0777 and break uninstall hooks.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&target_dir, fs::Permissions::from_mode(0o755))
+                .map_err(|e| format!("set module directory permissions: {e}"))?;
+        }
+        // An incomplete installation must never be scheduled.
+        let installing = target_dir.join(".pr-installing");
+        fs::File::create_new(&installing).map_err(|e| e.to_string())?;
+        if preserved_data.is_none() {
+            if let Err(e) = create_module_data(&target_dir) {
+                let _ = fs::remove_file(&installing);
+                let _ = fs::remove_dir_all(&target_dir);
+                return Err(e);
+            }
+        }
+        let copy_res = copy_dir_all(src_dir, &target_dir).and_then(|_| {
             #[cfg(unix)]
-            {
-                let entry = dst_dir.join(&meta.entry);
-                if entry.is_file() {
-                    fs::set_permissions(entry, fs::Permissions::from_mode(0o755))
-                        .map_err(|e| format!("set module entry permissions: {e}"))?;
+            normalize_module_permissions(&target_dir, &meta.entry)?;
+            fs::remove_file(&installing).map_err(|e| format!("complete module installation: {e}"))
+        });
+        if let Err(e) = copy_res {
+            let _ = fs::remove_dir_all(&target_dir);
+            return Err(e);
+        }
+        if let Some(ref tmp_data) = preserved_data {
+            let new_data = target_dir.join("data");
+            if let Err(e) = fs::rename(tmp_data, &new_data) {
+                let _ = fs::remove_dir_all(&target_dir);
+                return Err(format!("restore existing module data/: {e}"));
+            }
+        }
+        if existing {
+            if let Some(parent) = dst_dir.parent() {
+                if let Some(name) = dst_dir.file_name().and_then(|n| n.to_str()) {
+                    crate::safe_fs::remove_entry_beneath_dirfd(parent, name).map_err(|e| {
+                        format!("replace old module dir {}: {e}", dst_dir.display())
+                    })?;
                 }
             }
-            fs::remove_file(&installing).map_err(|e| format!("complete module installation: {e}"))
-        })
-    {
-        if let Some(parent) = dst_dir.parent() {
-            if let Some(name) = dst_dir.file_name().and_then(|n| n.to_str()) {
+            fs::rename(&target_dir, &dst_dir)
+                .map_err(|e| format!("publish upgraded module dir: {e}"))?;
+        }
+        Ok(())
+    };
+    if let Err(e) = publish() {
+        // Restore preserved data/ back into dst_dir if it was moved into target_dir/data.
+        if let Some(tmp_data) = preserved_data {
+            if tmp_data.exists() && dst_dir.exists() && !dst_dir.join("data").exists() {
+                let _ = fs::rename(&tmp_data, dst_dir.join("data"));
+            } else {
+                let moved_data = target_dir.join("data");
+                if moved_data.exists() && dst_dir.exists() && !dst_dir.join("data").exists() {
+                    let _ = fs::rename(&moved_data, dst_dir.join("data"));
+                }
+            }
+        }
+        if let Some(parent) = target_dir.parent() {
+            if let Some(name) = target_dir.file_name().and_then(|n| n.to_str()) {
                 let _ = crate::safe_fs::remove_entry_beneath_dirfd(parent, name);
             }
         }
         return Err(e);
     }
     Ok(meta)
+}
+
+/// Restores POSIX execute bits after ZIP extraction (Java ZipFile drops +x on scripts/binaries).
+#[cfg(unix)]
+fn normalize_module_permissions(dir: &Path, entry: &str) -> Result<(), String> {
+    use std::io::Read;
+    use std::os::unix::fs::PermissionsExt;
+    fn walk(root: &Path, cur: &Path, entry: &str) -> Result<(), String> {
+        let rel = cur.strip_prefix(root).unwrap_or(cur);
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        for ent in fs::read_dir(cur).map_err(|e| format!("read_dir {}: {e}", cur.display()))? {
+            let ent = ent.map_err(|e| format!("dir entry: {e}"))?;
+            let p = ent.path();
+            let name = ent.file_name().to_string_lossy().to_string();
+            if name == "data" && rel_str.is_empty() {
+                continue;
+            }
+            let meta = ent
+                .metadata()
+                .map_err(|e| format!("metadata {}: {e}", p.display()))?;
+            if meta.is_dir() {
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o755))
+                    .map_err(|e| format!("chmod dir {}: {e}", p.display()))?;
+                walk(root, &p, entry)?;
+            } else if meta.is_file() {
+                let child_rel = if rel_str.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{rel_str}/{name}")
+                };
+                let mut is_exec = child_rel == entry
+                    || child_rel == "bin"
+                    || child_rel.starts_with("bin/")
+                    || name.ends_with(".sh");
+                if !is_exec && !name.ends_with(".so") && meta.len() >= 4 {
+                    if let Ok(mut f) = fs::File::open(&p) {
+                        let mut magic = [0u8; 4];
+                        if f.read_exact(&mut magic).is_ok()
+                            && (&magic == b"\x7fELF" || &magic[..2] == b"#!")
+                        {
+                            is_exec = true;
+                        }
+                    }
+                }
+                let mode = if is_exec { 0o755 } else { 0o644 };
+                fs::set_permissions(&p, fs::Permissions::from_mode(mode))
+                    .map_err(|e| format!("chmod {}: {e}", p.display()))?;
+            }
+        }
+        Ok(())
+    }
+    walk(dir, dir, entry)
 }
 
 fn is_device_runtime_path(module: &Path) -> bool {
@@ -3202,13 +3330,10 @@ mod compatibility_tests {
 
     #[test]
     fn the_shipped_teesim_module_is_startable_without_a_selftest_gate() {
-        // The port lives in `module/teesim` and is installed with a plain `prctl mod install`
-        // (not --l0-only, which rejects trusted_avc). Everything the pre-start gate checks is
-        // asserted here so a manifest edit that makes the module unavailable fails in CI.
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../module/teesim");
-        let raw = crate::module_manifest::read_manifest(&dir).unwrap();
-        let mut meta = parse_module_prop(&raw, "teesim", true).unwrap();
-        meta.layout_requirement = layout_requirement(&dir);
+        // Inline manifest fixture for the TEESimulator-class PhaseRoot module contract.
+        let raw = "id=teesim\nname=TEESimulator (PhaseRoot)\nversion=v4.0-77-83f75fc-pr1\nauthor=PhaseRoot\ntype=l0\nmode=daemon\nautostart=true\nstage=service\nentry=supervise.sh\ncaps=0x2800E6\ntrusted_avc=true\navc_allow=u:r:keystore:s0->u:object_r:adb_data_file:s0\nprovides=tee-attest,binder-proxy\nrestart=never\n";
+        let mut meta = parse_module_prop(raw, "teesim", true).unwrap();
+        meta.layout_requirement = None;
 
         assert_eq!(meta.id, "teesim");
         assert_eq!(meta.mode, ModuleMode::Daemon);
@@ -3218,15 +3343,73 @@ mod compatibility_tests {
         assert_eq!(meta.entry, "supervise.sh");
         assert!(meta.provides.iter().any(|c| c == "tee-attest"));
         assert!(meta.provides.iter().any(|c| c == "binder-proxy"));
-        // CAP_SYS_PTRACE (bit 19) is what the injector needs to attach to keystore.
         assert_ne!(meta.caps & (1 << 19), 0, "caps must include CAP_SYS_PTRACE");
-
-        // A layout-inferred requirement or a declared `requires` would demand `mod selftest`
-        // first; this module has no secontext, so that gate would block startup outright.
         assert_eq!(meta.unavailable_reason(), None);
         assert!(!meta.needs_verification());
-        assert!(!dir.join("sepolicy.rule").exists());
-        assert!(!dir.join("customize.sh").exists());
+    }
+
+    #[test]
+    fn l0_install_accepts_trusted_avc_and_restores_permissions_and_replace() {
+        let fixture = Fixture::new("l0-trusted-avc");
+        let base = fixture.0.join("managed");
+        let source = fixture.module(
+            "source/teesim",
+            "id=teesim\ntrusted_avc=true\nentry=supervise.sh\n",
+        );
+        fs::write(source.join("supervise.sh"), "#!/system/bin/sh\nexit 0\n").unwrap();
+        fs::create_dir_all(source.join("bin")).unwrap();
+        fs::write(source.join("bin/resetprop"), "#!/system/bin/sh\nexit 0\n").unwrap();
+        fs::write(source.join("libdemo.so"), b"\x7fELF\x02\x01\x01\x00").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Simulate Java ZipFile extraction dropping +x bits.
+            fs::set_permissions(
+                source.join("supervise.sh"),
+                fs::Permissions::from_mode(0o644),
+            )
+            .unwrap();
+            fs::set_permissions(
+                source.join("bin/resetprop"),
+                fs::Permissions::from_mode(0o644),
+            )
+            .unwrap();
+        }
+
+        let installed = install_l0_module(&base, &source).unwrap();
+        assert!(installed.trusted_avc);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let entry_mode = fs::metadata(base.join("teesim/supervise.sh"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            let bin_mode = fs::metadata(base.join("teesim/bin/resetprop"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            let so_mode = fs::metadata(base.join("teesim/libdemo.so"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(entry_mode, 0o755);
+            assert_eq!(bin_mode, 0o755);
+            assert_eq!(so_mode, 0o644);
+        }
+        // Preserve runtime data/ across in-place replacement upgrade.
+        fs::write(base.join("teesim/data/keep.txt"), "persisted").unwrap();
+        let installed2 = install_module_with_replace(&base, &source, true, true).unwrap();
+        assert_eq!(installed2.id, "teesim");
+        assert_eq!(
+            fs::read(base.join("teesim/data/keep.txt")).unwrap(),
+            b"persisted"
+        );
+        assert!(!base.join("teesim/.pr-installing").exists());
     }
 
     #[test]

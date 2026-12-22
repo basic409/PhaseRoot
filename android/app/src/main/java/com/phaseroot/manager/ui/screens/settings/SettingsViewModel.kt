@@ -59,7 +59,17 @@ class SettingsViewModel(
                     launch { repository.getSveStatus() }
                     launch {
                         when (val res = repository.getBootPropStatus()) {
-                            is BridgeResult.Success -> _uiState.update { it.copy(bootPropStatus = res.data) }
+                            is BridgeResult.Success -> {
+                                val st = res.data
+                                if (st.persisted && !st.hardened) {
+                                    when (val applied = repository.propApplyPersisted()) {
+                                        is BridgeResult.Success -> _uiState.update { it.copy(bootPropStatus = applied.data) }
+                                        is BridgeResult.Error -> _uiState.update { it.copy(bootPropStatus = st) }
+                                    }
+                                } else {
+                                    _uiState.update { it.copy(bootPropStatus = st) }
+                                }
+                            }
                             is BridgeResult.Error -> Unit
                         }
                     }
@@ -82,8 +92,38 @@ class SettingsViewModel(
     fun refreshBootPropStatus() {
         viewModelScope.launch {
             when (val res = repository.getBootPropStatus()) {
-                is BridgeResult.Success -> _uiState.update { it.copy(bootPropStatus = res.data) }
+                is BridgeResult.Success -> {
+                    val st = res.data
+                    if (st.persisted && !st.hardened) {
+                        reapplyBootProps()
+                    } else {
+                        _uiState.update { it.copy(bootPropStatus = st) }
+                    }
+                }
                 is BridgeResult.Error -> Unit
+            }
+        }
+    }
+
+    fun reapplyBootProps() {
+        if (_uiState.value.isPropBusy) return
+        _uiState.update { it.copy(isPropBusy = true) }
+        viewModelScope.launch {
+            when (val res = repository.propApplyPersisted()) {
+                is BridgeResult.Success -> _uiState.update {
+                    it.copy(
+                        isPropBusy = false,
+                        bootPropStatus = res.data,
+                        snackbarMessage = if (res.data.hardened) {
+                            "Bootloader 属性隐藏已对齐"
+                        } else {
+                            "部分 Bootloader 属性尚未生效，请查看日志排查"
+                        },
+                    )
+                }
+                is BridgeResult.Error -> _uiState.update {
+                    it.copy(isPropBusy = false, snackbarMessage = res.message)
+                }
             }
         }
     }

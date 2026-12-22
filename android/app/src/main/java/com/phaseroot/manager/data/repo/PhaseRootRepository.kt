@@ -154,6 +154,10 @@ class PhaseRootRepository(
 
     suspend fun setBootPropHardened(enable: Boolean) = activeBridge().propHarden(enable)
 
+    suspend fun propApplyPersisted() = activeBridge().propApplyPersisted()
+
+    suspend fun listInstalledAppsElevated(userId: Int) = activeBridge().listInstalledAppsElevated(userId)
+
     suspend fun stageModuleWebroot(moduleId: String, destDir: File) =
         activeBridge().stageModuleWebroot(moduleId, destDir)
 

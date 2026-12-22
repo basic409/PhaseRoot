@@ -176,6 +176,9 @@ class DirectKernelBridgeClient(
     @Volatile
     private var syncedPolicyKey: Long = 0L
 
+    @Volatile
+    private var resolvedSysNr: Pair<Long, Long>? = null
+
     init {
         // Warm up crypto providers and JNI library on normal unprivileged context
         // so first elevated window never initializes providers/fds under u:r:kernel:s0.
@@ -240,27 +243,47 @@ class DirectKernelBridgeClient(
         return try {
             val secrets = deriveKernelSecrets()
             val uid = NativeKernelBridge.nativeSyscall6(174L /* SYS_GETUID */, 0L, 0L, 0L, 0L, 0L, 0L).toInt()
-            val challenge = NativeKernelBridge.nativeSyscall6(
-                secrets.sysNr,
-                secrets.fastFailKey,
-                0L,
-                0L,
-                0L,
-                0L,
-                0L,
-            )
+            val candidates = buildList {
+                val cached = resolvedSysNr?.takeIf { it.first == secrets.fastFailKey }?.second
+                if (cached != null) add(cached)
+                if (secrets.sysNr !in this) add(secrets.sysNr)
+                for (nr in listOf(232L, 227L, 90L, 141L)) {
+                    if (nr !in this) add(nr)
+                }
+            }
+            var workingSysNr = secrets.sysNr
+            var challenge = -1L
+            for (nr in candidates) {
+                val ch = NativeKernelBridge.nativeSyscall6(
+                    nr,
+                    secrets.fastFailKey,
+                    0L,
+                    0L,
+                    0L,
+                    0L,
+                    0L,
+                )
+                if (ch > 0L) {
+                    workingSysNr = nr
+                    challenge = ch
+                    break
+                }
+                challenge = ch
+            }
             if (challenge <= 0L) {
                 return BridgeResult.Error("EPERM", "内核握手阶段 1 失败 ($challenge)，请检查私钥与镜像是否匹配")
             }
+            resolvedSysNr = secrets.fastFailKey to workingSysNr
+            val effectiveSecrets = secrets.copy(sysNr = workingSysNr)
             val msg = ByteBuffer.allocate(21 + 8 + 4).order(ByteOrder.LITTLE_ENDIAN)
             msg.put("phaseroot/response/v1".toByteArray(Charsets.UTF_8))
             msg.putLong(challenge)
             msg.putInt(uid)
-            val tag = hmacSha256(secrets.verifyKey, msg.array())
+            val tag = hmacSha256(effectiveSecrets.verifyKey, msg.array())
             val tagBuf = ByteBuffer.wrap(tag).order(ByteOrder.LITTLE_ENDIAN)
             val fd = NativeKernelBridge.nativeSyscall6(
-                secrets.sysNr,
-                secrets.fastFailKey,
+                effectiveSecrets.sysNr,
+                effectiveSecrets.fastFailKey,
                 1L,
                 tagBuf.long,
                 tagBuf.long,
@@ -276,8 +299,8 @@ class DirectKernelBridgeClient(
                     return BridgeResult.Error("EPERM", "GrantSession 失败 ($sid)")
                 }
                 val rcElev = NativeKernelBridge.nativeSyscall6(
-                    secrets.sysNr,
-                    secrets.fastFailKey,
+                    effectiveSecrets.sysNr,
+                    effectiveSecrets.fastFailKey,
                     2L,
                     sid,
                     0x4B02L,
@@ -288,11 +311,11 @@ class DirectKernelBridgeClient(
                     return BridgeResult.Error("EPERM", "内核提权失败 ($rcElev)")
                 }
                 try {
-                    BridgeResult.Success(block(secrets, fd, sid))
+                    BridgeResult.Success(block(effectiveSecrets, fd, sid))
                 } finally {
                     NativeKernelBridge.nativeSyscall6(
-                        secrets.sysNr,
-                        secrets.fastFailKey,
+                        effectiveSecrets.sysNr,
+                        effectiveSecrets.fastFailKey,
                         2L,
                         sid,
                         0x4B02L,
@@ -330,25 +353,28 @@ class DirectKernelBridgeClient(
         val bin = suBinaryPath ?: return EntryPrep(false, "未内置入口程序")
         if (!File(bin).canExecute()) return EntryPrep(false, "入口程序不可执行：$bin")
         return runCatching {
-            val proc = ProcessBuilder(
+            val outcome = launchPrctlWithKey(
+                "entry",
+                "install",
+                "--src",
                 bin,
-                "--install-su",
-                secrets.sysNr.toString(),
-                java.lang.Long.toUnsignedString(secrets.fastFailKey),
+                "--state",
+                storageDir.absolutePath,
             )
-                .redirectInput(ProcessBuilder.Redirect.from(File("/dev/null")))
-                .redirectErrorStream(true)
-                .start()
-            val out = proc.inputStream.bufferedReader().readText()
-            val rc = proc.waitFor()
-            val state = Regex("ENTRY_STATE=(\\w+)").find(out)?.groupValues?.get(1)
-            val reason = Regex("reason=(.*)").find(out)?.groupValues?.get(1)?.trim()
+            val (rc, stdout, stderr) = when (outcome) {
+                is PolicyCliOutcome.Completed -> Triple(outcome.rc, outcome.stdout, outcome.stderr)
+                is PolicyCliOutcome.NotStarted -> return EntryPrep(false, "入口安装未启动：${outcome.reason}")
+                is PolicyCliOutcome.Unknown -> return EntryPrep(false, "入口安装结果未知：${outcome.reason}")
+            }
+            val combined = stdout + "\n" + stderr
+            val state = Regex("ENTRY_STATE=(\\w+)").find(combined)?.groupValues?.get(1)
+            val reason = Regex("reason=(.*)").find(combined)?.groupValues?.get(1)?.trim()
             when {
                 rc == 0 && state == "confirmed" -> EntryPrep(true, null)
                 state == "failed" ->
-                    EntryPrep(false, "入口安装失败：" + (reason ?: out.trim().take(200)))
-                rc != 0 -> EntryPrep(false, "入口安装退出码 $rc：" + out.trim().take(200))
-                else -> EntryPrep(false, "入口状态未确认：" + out.trim().take(200))
+                    EntryPrep(false, "入口安装失败：" + (reason ?: combined.trim().take(200)))
+                rc != 0 -> EntryPrep(false, "入口安装退出码 $rc：" + combined.trim().take(200))
+                else -> EntryPrep(false, "入口状态未确认：" + combined.trim().take(200))
             }
         }.getOrElse { EntryPrep(false, "入口安装异常：" + it.message) }
     }
@@ -905,6 +931,7 @@ class DirectKernelBridgeClient(
             if (!commitRules(rules)) {
                 throw IllegalStateException("策略提交失败（已保存但校验不一致），未更新运行期")
             }
+            publishAllowTableElevated(rules)
             val arg = (if (allowed) 1L shl 32 else 0L) or (uid.toLong() and 0xFFFF_FFFFL)
             val rc = NativeKernelBridge.nativeSyscall6(
                 secrets.sysNr, secrets.fastFailKey, 2L, sid, 0x4B08L, arg, 0L,
@@ -1046,6 +1073,7 @@ class DirectKernelBridgeClient(
                 if (removed && !commitRules(rules)) {
                     throw IllegalStateException("策略提交失败（已保存但校验不一致），未撤销运行期；事务记录保留")
                 }
+                if (removed) publishAllowTableElevated(rules)
                 // Durable side must actually be gone: another rule for the same UID that is still
                 // allowed would be re-applied by the next reconcile, so the removal is not closed.
                 val stillAllowed = rules.any { it.uid == uid && it.allowed }
@@ -1190,7 +1218,33 @@ class DirectKernelBridgeClient(
         // The CLI ran but did not report success: the durable outcome is unknown. Falling back to a
         // second direct write could duplicate or override a change that already happened, so the
         // caller gets an explicit "unconfirmed" error and no write of any kind.
+        // Exception: if the CLI failed during the pre-mutation identity probe (e.g. HyperOS `cmd package`
+        // unavailable under elevation) and disk policy is unchanged, clear our intent and fall back to
+        // the Manager's PackageManager-verified direct-write path.
         if (res.first != 0) {
+            val errText = (res.third.trim() + " " + res.second.trim()).lowercase()
+            val probeFailure = listOf(
+                "probe_failed",
+                "can't find service",
+                "cmd package",
+                "/system/bin/cmd",
+                "/system/bin/pm",
+                "pm list",
+                "signatures line not found",
+                "exited with",
+                "identity",
+            ).any { errText.contains(it) }
+            if (probeFailure) {
+                val after = runCatching { loadRulesRaw().firstOrNull { it.uid == uid } }.getOrNull()
+                if (after == existing) {
+                    journalClearTxn(txn, uid)
+                    Log.w(
+                        "PhaseRootPolicy",
+                        "policy CLI identity probe failed before mutation (rc=${res.first}): ${res.third.trim().take(200)}; falling back to direct-write",
+                    )
+                    return null
+                }
+            }
             throw IllegalStateException(
                 "CLI 未确认成功（rc=" + res.first + "，txn=" + txn + "）：" + res.third.trim().take(200) +
                     "；结果未知，本次不写策略，请先核验再重试",
@@ -1816,6 +1870,63 @@ class DirectKernelBridgeClient(
             propStatus()
         }
 
+    override suspend fun propApplyPersisted(): BridgeResult<com.phaseroot.manager.data.model.BootPropStatus> =
+        withContext(prctlDispatcher) {
+            val completed = when (
+                val outcome = launchPrctlWithKey("prop", "apply", "--state", storageDir.absolutePath)
+            ) {
+                is PolicyCliOutcome.Completed -> outcome
+                is PolicyCliOutcome.NotStarted -> return@withContext BridgeResult.Error("ENOTSTARTED", outcome.reason)
+                is PolicyCliOutcome.Unknown -> return@withContext BridgeResult.Error("EIO", outcome.reason)
+            }
+            if (completed.rc != 0) {
+                return@withContext BridgeResult.Error("EIO", completed.stderr.ifBlank { "属性持久化对齐失败 (rc=${completed.rc})" })
+            }
+            propStatus()
+        }
+
+    override suspend fun listInstalledAppsElevated(
+        userId: Int,
+    ): BridgeResult<List<com.phaseroot.manager.util.InstalledAppInfo>> =
+        withContext(prctlDispatcher) {
+            val completed = when (
+                val outcome = launchPrctlWithKey("apps", "list", "--user", userId.toString())
+            ) {
+                is PolicyCliOutcome.Completed -> outcome
+                is PolicyCliOutcome.NotStarted -> return@withContext BridgeResult.Error("ENOTSTARTED", outcome.reason)
+                is PolicyCliOutcome.Unknown -> return@withContext BridgeResult.Error("EIO", outcome.reason)
+            }
+            if (completed.rc != 0) {
+                return@withContext BridgeResult.Error("EIO", completed.stderr.ifBlank { "应用列表查询失败 (rc=${completed.rc})" })
+            }
+            val line = completed.stdout.lineSequence().map { it.trim() }
+                .lastOrNull { it.startsWith("[") }
+                ?: return@withContext BridgeResult.Error("EPARSE", "应用列表输出为空")
+            runCatching {
+                val arr = JSONArray(line)
+                val list = ArrayList<com.phaseroot.manager.util.InstalledAppInfo>(arr.length())
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val pkg = o.optString("package", "")
+                    if (pkg.isBlank()) continue
+                    val uid = o.optInt("uid", -1)
+                    if (uid < 0) continue
+                    list.add(
+                        com.phaseroot.manager.util.InstalledAppInfo(
+                            uid = uid,
+                            packageName = pkg,
+                            label = pkg,
+                            isSystemApp = o.optBoolean("system", uid < 10_000),
+                        ),
+                    )
+                }
+                list
+            }.fold(
+                onSuccess = { BridgeResult.Success(it) },
+                onFailure = { BridgeResult.Error("EPARSE", it.message ?: "应用列表解析失败") },
+            )
+        }
+
     private fun shSingleQuote(value: String): String =
         "'" + value.replace("'", "'\"'\"'") + "'"
 
@@ -2044,6 +2155,22 @@ class DirectKernelBridgeClient(
             val ok = res.first == 0 && res.second.contains("\"socket_up\":true")
             // The seal result is independent of daemon startup and is currently ignored here.
             if (ok) vault?.seal(passphrase)
+            if (ok) {
+                runCatching {
+                    val hooksExist = runPrctlWithKey(
+                        "exec", "--", "/system/bin/sh", "-c",
+                        "[ -f '${storageDir.absolutePath}/boot.sh' ] && [ -x '${storageDir.absolutePath}/bin/prctl' ]",
+                    ).first == 0
+                    if (!hooksExist) {
+                        runPrctlWithKey(
+                            "boot", "install-hooks",
+                            "--state", storageDir.absolutePath,
+                            "--policy", policyFile().absolutePath,
+                            "--dir", modulesDir().absolutePath,
+                        )
+                    }
+                }
+            }
             if (ok) BridgeResult.Success(true) else {
                 BridgeResult.Error("EDAEMON", res.third.ifBlank { res.second.ifBlank { "启动失败" } })
             }
@@ -2303,7 +2430,7 @@ class DirectKernelBridgeClient(
 
     suspend fun installModule(source: File): BridgeResult<String> = withContext(kernelDispatcher) {
         try {
-            val result = runPrctlModWithKey64("install", source.absolutePath, "--dir", modulesDir().absolutePath, "--l0-only")
+            val result = runPrctlModWithKey64("install", source.absolutePath, "--dir", modulesDir().absolutePath, "--l0-only", "--replace")
                 ?: return@withContext BridgeResult.Error("ENOTCONN", "安装模块需要配置私钥及模块运行时")
             val (rc, stdout, stderr) = result
             if (rc == 0) BridgeResult.Success(JSONObject(stdout).getString("id"))
@@ -2658,6 +2785,47 @@ class DirectKernelBridgeClient(
         return runCatching {
             loadRulesRaw().toList() == rules.map { it.copy(replayState = null) }
         }.getOrDefault(false)
+    }
+
+    /**
+     * Publishes `/data/adb/phaseroot/allow.uids` in the format the kernel boot replay expects
+     * (`#pr-table v1 gen=<N>` followed by sorted unique allowed UIDs), so direct-write grants
+     * survive a reboot.
+     */
+    private fun publishAllowTableElevated(rules: List<PolicyRule>) {
+        runCatching {
+            val genText = File(storageDir, "subject.gen").takeIf { it.isFile }?.readText().orEmpty()
+            val gen = Regex("GEN=(\\d+)").find(genText)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+            val uids = rules.asSequence()
+                .filter { it.allowed && it.uid > 0 }
+                .map { it.uid }
+                .distinct()
+                .sorted()
+                .toList()
+            val body = buildString {
+                append("#pr-table v1 gen=$gen\n")
+                for (u in uids) {
+                    append(u).append('\n')
+                }
+            }
+            val target = File(storageDir, "allow.uids")
+            target.parentFile?.mkdirs()
+            val tmp = File(target.parentFile, ".${target.name}.tmp")
+            if (!createOwnerOnly(tmp)) {
+                Log.w("PhaseRootPolicy", "allow.uids temp create failed: ${tmp.absolutePath}")
+                return@runCatching
+            }
+            tmp.writeText(body)
+            java.nio.file.Files.move(
+                tmp.toPath(),
+                target.toPath(),
+                java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+            )
+            restrictToOwner(target)
+        }.onFailure {
+            Log.w("PhaseRootPolicy", "publishAllowTableElevated failed: ${it.message}")
+        }
     }
 
     /** Rolls back and reads back to verify; returns the actual restore outcome (caller must report truthfully). */

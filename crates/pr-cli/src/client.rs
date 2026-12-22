@@ -294,6 +294,10 @@ impl PhaseRootSession {
         self.fd
     }
 
+    pub fn sys_nr(&self) -> usize {
+        self.sys_nr
+    }
+
     pub fn ioctl_raw(&self, cmd: u32, arg: u64) -> isize {
         unsafe {
             raw_syscall6(

@@ -54,7 +54,6 @@ keystore/
 /android/parasite/
 /crates/pr-cli/src/bin/
 /tools/pr_smoke.c
-/module/teesim/NEEDS-AND-QUESTIONS.md
 
 # 本地临时/测试/截图 OCR 脚本
 /scripts/ocr_long_screenshot.py

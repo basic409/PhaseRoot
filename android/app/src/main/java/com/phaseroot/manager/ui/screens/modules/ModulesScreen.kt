@@ -534,7 +534,9 @@ fun ModulesScreen(
                         )
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
-                            text = "${preview.id} · v${preview.version}" + (preview.versionCode?.let { " ($it)" } ?: ""),
+                            text = "${preview.id} · " +
+                                (if (preview.version.startsWith("v", ignoreCase = true)) preview.version else "v${preview.version}") +
+                                (preview.versionCode?.let { " ($it)" } ?: ""),
                             style = PhaseRootMonoStyle,
                             color = colors.textSecondary,
                         )
@@ -573,7 +575,7 @@ fun ModulesScreen(
                             .padding(14.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        ModuleMetaRow("类型", preview.moduleType.toString())
+                        ModuleMetaRow("类型", preview.moduleType.uppercase())
                         if (preview.requires.isNotEmpty()) {
                             ModuleMetaRow("能力要求", preview.requires.joinToString(", "))
                         }

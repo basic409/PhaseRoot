@@ -512,6 +512,7 @@ fun HomeScreen(
         DirectFlashSheet(
             state = state,
             onStartDirectPatchAndFlash = { viewModel.startDirectPatchAndFlash(null) },
+            onSavePassphraseAndFlash = viewModel::savePassphraseAndStartDirectFlash,
             onProbeDirectFlash = { viewModel.probeDirectFlashState(checkInitBoot = true, delayMs = 0L) },
             onOpenPowerAfterFlash = viewModel::openPowerSheetFromFlash,
             onRequestRestoreStockBoot = viewModel::requestRestoreStockBoot,
@@ -549,6 +550,7 @@ private fun HeroKernelCard(
 
     val ringState = when {
         status != null && status.kernelActive -> KernelRingState.ACTIVE
+        status == null && state.directRootAvailable -> KernelRingState.DEGRADED
         state.errorCode == "EACCES" || state.errorCode == "EPERM" -> KernelRingState.ERROR
         else -> KernelRingState.DEGRADED
     }
@@ -560,9 +562,11 @@ private fun HeroKernelCard(
         KernelRingState.ERROR -> colors.statusDanger
     }
 
+    val migrationReady = status == null && state.directRootAvailable
     val titleText = when {
         status != null && status.kernelActive -> "内核已激活"
         status != null -> "内核未激活"
+        migrationReady -> "准备迁移至 PhaseRoot"
         state.errorCode == "EACCES" -> "口令校验失败"
         else -> "未连接"
     }
@@ -570,6 +574,7 @@ private fun HeroKernelCard(
     val subtitleText = when {
         status != null && status.kernelActive -> "已接入 ${status.bootPartitionName} · 点击管理连接与镜像"
         status != null -> "等待连接 · 点击配置口令或修补镜像"
+        migrationReady -> "已检测到 ${state.directRootChannelLabel ?: "外部 Root"} · 无需先输入口令，一键设置并刷入"
         state.errorMessage != null -> state.errorMessage
         else -> "点击配置访问口令或修补镜像"
     }
@@ -641,7 +646,7 @@ private fun HeroKernelCard(
                     modifier = Modifier
                         .fillMaxWidth()
                         .pressScale(pressedScale = 0.985f)
-                        .clickable { onOpenSetup(0) }
+                        .clickable { if (migrationReady) onOpenDirectFlash() else onOpenSetup(0) }
                         .padding(
                             start = 18.dp,
                             end = 18.dp,
@@ -695,6 +700,37 @@ private fun HeroKernelCard(
                                 tint = colors.textPrimary,
                                 modifier = Modifier.size(18.dp),
                             )
+                        }
+                    }
+
+                    if (migrationReady) {
+                        Spacer(modifier = Modifier.height(12.dp))
+                        Surface(
+                            onClick = onOpenDirectFlash,
+                            shape = RoundedCornerShape(12.dp),
+                            color = colors.statusActive.copy(alpha = 0.16f),
+                            border = BorderStroke(1.dp, colors.statusActive.copy(alpha = 0.42f)),
+                            modifier = Modifier.pressScale(),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.AutoFixHigh,
+                                    contentDescription = null,
+                                    tint = colors.statusActive,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                                Text(
+                                    text = "开始迁移刷入",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = colors.statusActive,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            }
                         }
                     }
 
@@ -1038,7 +1074,10 @@ private fun DeviceTelemetryCard(
                             text = "v${BuildConfig.VERSION_NAME}",
                             style = PhaseRootMonoStyle,
                             color = colors.textSecondary,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                         )
                     }
                     Surface(
@@ -1049,7 +1088,10 @@ private fun DeviceTelemetryCard(
                             text = telemetry.abi,
                             style = PhaseRootMonoStyle,
                             color = colors.textSecondary,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                         )
                     }
                 }

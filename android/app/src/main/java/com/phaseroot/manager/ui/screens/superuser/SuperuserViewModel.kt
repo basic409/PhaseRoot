@@ -69,6 +69,8 @@ data class SuperuserUiState(
     val busyKeys: Set<String> = emptySet(),
     val sveGlobalEnabled: Boolean = false,
     val sveSheetMessage: String? = null,
+    val sheetFeedback: String? = null,
+    val sheetFeedbackIsError: Boolean = false,
     val scrollToTopEvent: Int = 0,
     val recentlyPromotedKey: String? = null,
     val recentlyPromotedSeq: Int = 0,
@@ -195,7 +197,7 @@ class SuperuserViewModel(
 
     fun toggleSveForSelected(item: SuperuserAppItem, enabled: Boolean) {
         if (_uiState.value.isSheetBusy) return
-        _uiState.update { it.copy(isSheetBusy = true, sveSheetMessage = null) }
+        _uiState.update { it.copy(isSheetBusy = true, sveSheetMessage = null, sheetFeedback = null) }
         viewModelScope.launch {
             when (val res = repository.setSveUid(item.uid, enabled)) {
                 is BridgeResult.Success -> {
@@ -214,26 +216,106 @@ class SuperuserViewModel(
                         val updatedItems = st.items.map {
                             if (it.uid == item.uid) it.copy(emulatedView = effective) else it
                         }
+                        val selected = st.selectedForSheet?.let { sel ->
+                            if (sel.uid == item.uid) sel.copy(emulatedView = effective) else sel
+                        }
                         st.withDerived(items = updatedItems).copy(
                             isSheetBusy = false,
-                            selectedForSheet = st.selectedForSheet?.let { sel ->
-                                if (sel.uid == item.uid) sel.copy(emulatedView = effective) else sel
-                            },
+                            selectedForSheet = selected,
                             sveSheetMessage = msg,
+                            sheetFeedback = if (selected?.key == item.key) msg else st.sheetFeedback,
+                            sheetFeedbackIsError = if (selected?.key == item.key) !confirmed else st.sheetFeedbackIsError,
                             snackbarMessage = msg,
                         )
                     }
                 }
                 is BridgeResult.Error -> {
                     val msg = res.message.ifBlank { "更新 SVE 状态失败" }
-                    _uiState.update {
-                        it.copy(
+                    _uiState.update { st ->
+                        val inSheet = st.selectedForSheet?.key == item.key
+                        st.copy(
                             isSheetBusy = false,
                             sveSheetMessage = msg,
+                            sheetFeedback = if (inSheet) msg else st.sheetFeedback,
+                            sheetFeedbackIsError = if (inSheet) true else st.sheetFeedbackIsError,
                             snackbarMessage = msg,
                         )
                     }
                 }
+            }
+        }
+    }
+
+    /** One-tap fix when the global SVE switch is still off: enables SVE globally then for this app. */
+    fun enableGlobalAndAppSve(item: SuperuserAppItem) {
+        if (_uiState.value.isSheetBusy) return
+        _uiState.update { it.copy(isSheetBusy = true, sveSheetMessage = null, sheetFeedback = null) }
+        viewModelScope.launch {
+            try {
+                when (val globalRes = repository.setSveEnabled(true)) {
+                    is BridgeResult.Error -> {
+                        val msg = globalRes.message.ifBlank { "开启全局 SVE 失败" }
+                        _uiState.update { st ->
+                            st.copy(
+                                isSheetBusy = false,
+                                sveSheetMessage = msg,
+                                sheetFeedback = msg,
+                                sheetFeedbackIsError = true,
+                                snackbarMessage = msg,
+                            )
+                        }
+                        return@launch
+                    }
+                    is BridgeResult.Success -> {
+                        _uiState.update { it.copy(sveGlobalEnabled = true) }
+                    }
+                }
+                when (val uidRes = repository.setSveUid(item.uid, true)) {
+                    is BridgeResult.Success -> {
+                        val confirmed = uidRes.data.runtime == "confirmed"
+                        val effective = if (confirmed) {
+                            uidRes.data.view
+                        } else {
+                            item.uid in effectiveSveUids(repository.sveStatus.value)
+                        }
+                        val msg = if (confirmed && effective) {
+                            "已开启全局 SVE，并为 ${item.appName} 启用 SVE"
+                        } else {
+                            "已开启全局 SVE，但 ${item.appName} 尚未被内核确认（runtime=${uidRes.data.runtime}，disk=${uidRes.data.disk}）"
+                        }
+                        _uiState.update { st ->
+                            val updatedItems = st.items.map {
+                                if (it.uid == item.uid) it.copy(emulatedView = effective) else it
+                            }
+                            val selected = st.selectedForSheet?.let { sel ->
+                                if (sel.uid == item.uid) sel.copy(emulatedView = effective) else sel
+                            }
+                            st.withDerived(items = updatedItems).copy(
+                                isSheetBusy = false,
+                                selectedForSheet = selected,
+                                sveSheetMessage = msg,
+                                sheetFeedback = if (selected?.key == item.key) msg else st.sheetFeedback,
+                                sheetFeedbackIsError = if (selected?.key == item.key) !(confirmed && effective) else st.sheetFeedbackIsError,
+                                snackbarMessage = msg,
+                            )
+                        }
+                    }
+                    is BridgeResult.Error -> {
+                        val msg = uidRes.message.ifBlank { "为 ${item.appName} 开启 SVE 失败" }
+                        _uiState.update { st ->
+                            val inSheet = st.selectedForSheet?.key == item.key
+                            st.copy(
+                                isSheetBusy = false,
+                                sveSheetMessage = msg,
+                                sheetFeedback = if (inSheet) msg else st.sheetFeedback,
+                                sheetFeedbackIsError = if (inSheet) true else st.sheetFeedbackIsError,
+                                snackbarMessage = msg,
+                            )
+                        }
+                    }
+                }
+            } finally {
+                _uiState.update { it.copy(isSheetBusy = false) }
             }
         }
     }
@@ -332,7 +414,7 @@ class SuperuserViewModel(
                             sortSuperuserItems(merged) to stale
                         }
 
-                        if (staleUninstalledAllowed.isNotEmpty()) {
+                        if (staleUninstalledAllowed.isNotEmpty() && installed.count { !isManagerPackage(it.packageName) } >= 5) {
                             viewModelScope.launch {
                                 for (stale in staleUninstalledAllowed) {
                                     repository.removePolicy(stale.uid, stale.packageName)
@@ -462,7 +544,15 @@ class SuperuserViewModel(
                                 promotedAtMs = if (r.rule.allowed) it.promotedAtMs else 0L,
                             )
                         }
-                        _uiState.update { it.copy(snackbarMessage = "${previousItem.appName}：" + r.message) }
+                        val msg = "${previousItem.appName}：" + r.message
+                        _uiState.update { st ->
+                            val inSheet = st.selectedForSheet?.key == item.key
+                            st.copy(
+                                snackbarMessage = msg,
+                                sheetFeedback = if (inSheet) msg else st.sheetFeedback,
+                                sheetFeedbackIsError = if (inSheet) r.pendingRevoke else st.sheetFeedbackIsError,
+                            )
+                        }
                     }
                     is BridgeResult.Error -> {
                         val unconfirmed = res.message.contains("待确认") ||
@@ -478,7 +568,14 @@ class SuperuserViewModel(
                                 replayReason = if (unconfirmed) res.message else previousItem.replayReason,
                             )
                         }
-                        _uiState.update { it.copy(snackbarMessage = res.message) }
+                        _uiState.update { st ->
+                            val inSheet = st.selectedForSheet?.key == item.key
+                            st.copy(
+                                snackbarMessage = res.message,
+                                sheetFeedback = if (inSheet) res.message else st.sheetFeedback,
+                                sheetFeedbackIsError = if (inSheet) true else st.sheetFeedbackIsError,
+                            )
+                        }
                     }
                 }
             } finally {
@@ -529,7 +626,15 @@ class SuperuserViewModel(
                                 replayReason = if (r.pendingRevoke) "运行期撤销待确认" else null,
                             )
                         }
-                        _uiState.update { it.copy(snackbarMessage = "${currentItem.appName}：" + r.message) }
+                        val msg = "${currentItem.appName}：" + r.message
+                        _uiState.update { st ->
+                            val inSheet = st.selectedForSheet?.key == item.key
+                            st.copy(
+                                snackbarMessage = msg,
+                                sheetFeedback = if (inSheet) msg else st.sheetFeedback,
+                                sheetFeedbackIsError = if (inSheet) r.pendingRevoke else st.sheetFeedbackIsError,
+                            )
+                        }
                     }
                     is BridgeResult.Error -> {
                         updateItem(item.key, resort = false) {
@@ -540,7 +645,14 @@ class SuperuserViewModel(
                                 shakeCount = it.shakeCount + 1,
                             )
                         }
-                        _uiState.update { it.copy(snackbarMessage = res.message) }
+                        _uiState.update { st ->
+                            val inSheet = st.selectedForSheet?.key == item.key
+                            st.copy(
+                                snackbarMessage = res.message,
+                                sheetFeedback = if (inSheet) res.message else st.sheetFeedback,
+                                sheetFeedbackIsError = if (inSheet) true else st.sheetFeedbackIsError,
+                            )
+                        }
                     }
                 }
             } finally {
@@ -584,12 +696,26 @@ class SuperuserViewModel(
     }
 
     fun openCapConfig(item: SuperuserAppItem) {
-        _uiState.update { it.copy(selectedForSheet = item, sveSheetMessage = null) }
+        _uiState.update {
+            it.copy(
+                selectedForSheet = item,
+                sveSheetMessage = null,
+                sheetFeedback = null,
+                sheetFeedbackIsError = false,
+            )
+        }
         viewModelScope.launch { repository.getSveStatus() }
     }
 
     fun dismissCapConfig() {
-        _uiState.update { it.copy(selectedForSheet = null, sveSheetMessage = null) }
+        _uiState.update {
+            it.copy(
+                selectedForSheet = null,
+                sveSheetMessage = null,
+                sheetFeedback = null,
+                sheetFeedbackIsError = false,
+            )
+        }
     }
 
     fun saveCapabilities(
@@ -648,6 +774,8 @@ class SuperuserViewModel(
                             st.withDerived(items = sorted).copy(
                                 isSheetBusy = false,
                                 selectedForSheet = nextSelected,
+                                sheetFeedback = if (st.selectedForSheet?.key == item.key) "${item.appName}：" + r.message else st.sheetFeedback,
+                                sheetFeedbackIsError = if (st.selectedForSheet?.key == item.key) r.pendingRevoke else st.sheetFeedbackIsError,
                                 snackbarMessage = "${item.appName}：" + r.message,
                                 scrollToTopEvent = if (promoted) st.scrollToTopEvent + 1 else st.scrollToTopEvent,
                                 recentlyPromotedKey = if (promoted) item.key else st.recentlyPromotedKey,
@@ -657,8 +785,14 @@ class SuperuserViewModel(
                     }
                     is BridgeResult.Error -> {
                         updateItem(item.key, resort = false) { it.copy(shakeCount = it.shakeCount + 1) }
-                        _uiState.update {
-                            it.copy(isSheetBusy = false, snackbarMessage = res.message)
+                        _uiState.update { st ->
+                            val inSheet = st.selectedForSheet?.key == item.key
+                            st.copy(
+                                isSheetBusy = false,
+                                snackbarMessage = res.message,
+                                sheetFeedback = if (inSheet) res.message else st.sheetFeedback,
+                                sheetFeedbackIsError = if (inSheet) true else st.sheetFeedbackIsError,
+                            )
                         }
                     }
                 }
@@ -696,6 +830,8 @@ class SuperuserViewModel(
                         st.withDerived(items = sortSuperuserItems(updated)).copy(
                             isSheetBusy = false,
                             selectedForSheet = null,
+                            sheetFeedback = if (st.selectedForSheet?.key == item.key) "${item.appName}：" + r.message else st.sheetFeedback,
+                            sheetFeedbackIsError = if (st.selectedForSheet?.key == item.key) r.pendingRevoke else st.sheetFeedbackIsError,
                             snackbarMessage = "${item.appName}：" + r.message,
                         )
                     }
@@ -710,9 +846,12 @@ class SuperuserViewModel(
                             replayReason = if (unconfirmed) res.message else it.replayReason,
                         )
                     }
-                    _uiState.update {
-                        it.copy(
+                    _uiState.update { st ->
+                        val inSheet = st.selectedForSheet?.key == item.key
+                        st.copy(
                             isSheetBusy = false,
+                            sheetFeedback = if (inSheet) res.message else st.sheetFeedback,
+                            sheetFeedbackIsError = if (inSheet) true else st.sheetFeedbackIsError,
                             snackbarMessage = res.message,
                         )
                     }

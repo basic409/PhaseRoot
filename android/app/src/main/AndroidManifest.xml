@@ -7,6 +7,7 @@
     <uses-permission
         android:name="android.permission.QUERY_ALL_PACKAGES"
         tools:ignore="QueryAllPackagesPermission" />
+    <uses-permission android:name="com.android.permission.GET_INSTALLED_APPS" />
 
     <!-- 模块开机自启：PhaseRoot 自有触发（App 直连 msync 入口），不依赖 KernelSU -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
