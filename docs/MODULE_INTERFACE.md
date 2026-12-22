@@ -42,6 +42,7 @@
 | `requires` | 逗号分隔能力名 | 声明依赖的能力；存在已启用的提供者模块时自动解锁 |
 | `restart` | `never`（默认；`on-failure` 暂未实现，声明时 fail-closed 拒绝） | daemon 监督策略元数据 |
 | `inject.stage` / `inject.entry` / `inject.abi` / `inject.scope` / `inject.loader` / `inject.target` | `type=l1` 专用 | 原生注入声明（由外部 Zygisk / LSPosed 加载器读取） |
+| `updateJson` | 可选，`http(s)://` URL（≤ 512 字符） | 模块作者可按需填写上游更新清单地址；不填则不参与自动更新检测。JSON 格式：`{ "version": "1.0.1", "versionCode": 101, "zipUrl": "...", "changelog": "..." }`（`changelog` 可为文本或 URL） |
 
 ---
 

@@ -28,6 +28,8 @@ data class ModuleZipPreview(
     val secontext: String? = null,
     /** Whether the module declares `trusted_avc=true` (kernel AVC allow). */
     val trustedAvc: Boolean = false,
+    /** Optional upstream update manifest URL (`updateJson`). */
+    val updateJson: String? = null,
 ) {
     /**
      * Pre-install compatibility verdict, aligned with the CLI capability table:
@@ -65,7 +67,7 @@ private const val MAX_EXPANDED_BYTES = 128L * 1024 * 1024
 private val moduleId = Regex("[A-Za-z][A-Za-z0-9_.-]{0,63}")
 private val decimal = Regex("[0-9]+")
 private val fields = setOf(
-    "id", "name", "version", "versionCode", "author", "description", "type", "requires", "secontext", "trusted_avc",
+    "id", "name", "version", "versionCode", "author", "description", "type", "requires", "secontext", "trusted_avc", "updateJson",
 )
 
 internal fun inspectModuleZip(input: InputStream, cacheDir: File): ModuleZipPreview {
@@ -212,6 +214,11 @@ private fun parseManifest(text: String): ModuleZipPreview {
         ?.map { it.trim() }
         ?.filter { it.isNotEmpty() }
         .orEmpty()
+    val updateJson = values["updateJson"]?.takeIf { it.isNotEmpty() }?.also { url ->
+        require(url.length <= 512 && url.none { it.isWhitespace() || it.isISOControl() } &&
+            (url.startsWith("https://") || url.startsWith("http://"))
+        ) { "module.prop 的 updateJson 必须为 http(s) URL（≤ 512 字符）" }
+    }
     return ModuleZipPreview(
         id = id,
         name = name,
@@ -223,6 +230,7 @@ private fun parseManifest(text: String): ModuleZipPreview {
         requires = requires,
         secontext = values["secontext"]?.takeIf { it.isNotEmpty() },
         trustedAvc = values["trusted_avc"]?.trim()?.lowercase() in setOf("1", "true", "yes", "on"),
+        updateJson = updateJson,
     )
 }
 

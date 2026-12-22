@@ -202,6 +202,8 @@ data class L0Module(
     val id: String,
     val name: String,
     val version: String,
+    val versionCode: Long? = null,
+    val updateJson: String? = null,
     val author: String,
     val description: String,
     val caps: Long,

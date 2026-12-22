@@ -16,9 +16,13 @@ import com.phaseroot.manager.data.model.moduleRunEvidence
 import com.phaseroot.manager.data.model.reconcileModuleEvidence
 import com.phaseroot.manager.data.repo.PhaseRootRepository
 import com.phaseroot.manager.ui.components.TerminalOutputData
+import com.phaseroot.manager.util.ModuleUpdateChecker
+import com.phaseroot.manager.util.ModuleUpdateInfo
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
+import java.net.HttpURLConnection
+import java.net.URL
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -54,6 +58,11 @@ data class ModulesUiState(
     val removalAvailable: Boolean = false,
     val removalError: String? = null,
     val removalInProgress: Boolean = false,
+    val moduleUpdates: Map<String, ModuleUpdateInfo> = emptyMap(),
+    val isCheckingUpdates: Boolean = false,
+    val activeUpdateInfo: ModuleUpdateInfo? = null,
+    val isDownloadingUpdate: Boolean = false,
+    val updateDownloadError: String? = null,
 )
 
 internal fun ModuleItemUi.canRemove(): Boolean = !isRunning && !isRemoving && !module.running
@@ -226,6 +235,7 @@ class ModulesViewModel(
                                 errorMessage = null,
                             )
                         }
+                        checkModuleUpdates(res.data)
                     }
                     is BridgeResult.Error -> {
                         _uiState.update {
@@ -416,6 +426,114 @@ class ModulesViewModel(
 
     suspend fun execModuleShell(moduleId: String, command: String) =
         repository.execModuleShell(moduleId, command)
+
+    fun checkModuleUpdates() {
+        checkModuleUpdates(_uiState.value.items.map { it.module })
+    }
+
+    private fun checkModuleUpdates(modules: List<L0Module>) {
+        val checkable = modules.filter { !it.updateJson.isNullOrBlank() }
+        if (checkable.isEmpty()) {
+            _uiState.update { it.copy(moduleUpdates = emptyMap(), isCheckingUpdates = false) }
+            return
+        }
+        val useMirror = repository.appPreferences.value.githubMirrorEnabled
+        viewModelScope.launch {
+            _uiState.update { it.copy(isCheckingUpdates = true) }
+            val found = withContext(Dispatchers.IO) {
+                val map = LinkedHashMap<String, ModuleUpdateInfo>()
+                for (mod in checkable) {
+                    runCatching { ModuleUpdateChecker.checkModuleUpdate(mod, useMirror = useMirror) }
+                        .getOrNull()
+                        ?.let { map[mod.id] = it }
+                }
+                map
+            }
+            _uiState.update { it.copy(moduleUpdates = found, isCheckingUpdates = false) }
+        }
+    }
+
+    fun openUpdateDialog(info: ModuleUpdateInfo) {
+        _uiState.update { it.copy(activeUpdateInfo = info, updateDownloadError = null) }
+    }
+
+    fun dismissUpdateDialog() {
+        if (_uiState.value.isDownloadingUpdate) return
+        _uiState.update { it.copy(activeUpdateInfo = null, updateDownloadError = null) }
+    }
+
+    fun downloadAndInstallUpdate(info: ModuleUpdateInfo) {
+        if (_uiState.value.isDownloadingUpdate) return
+        val useMirror = repository.appPreferences.value.githubMirrorEnabled
+        _uiState.update { it.copy(isDownloadingUpdate = true, updateDownloadError = null) }
+        viewModelScope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    val tmp = File(app.cacheDir, "module-update-${info.moduleId}.zip")
+                    try {
+                        downloadZip(info.zipUrl, tmp, useMirror)
+                        tmp.inputStream().use { input ->
+                            val preview = packageLibrary.preview(input)
+                            input.close()
+                            packageLibrary.save(tmp.inputStream(), preview.sha256)
+                            installPackage(preview.sha256)
+                        }
+                    } finally {
+                        runCatching { tmp.delete() }
+                    }
+                }
+                when (result) {
+                    is BridgeResult.Success -> {
+                        _uiState.update {
+                            it.copy(
+                                activeUpdateInfo = null,
+                                isDownloadingUpdate = false,
+                                snackbarMessage = "已更新 ${info.moduleName} 至 v${info.latestVersion}",
+                            )
+                        }
+                        refresh()
+                    }
+                    is BridgeResult.Error -> {
+                        _uiState.update { it.copy(isDownloadingUpdate = false, updateDownloadError = result.message) }
+                    }
+                }
+            } catch (e: Throwable) {
+                _uiState.update {
+                    it.copy(isDownloadingUpdate = false, updateDownloadError = e.message ?: "下载或更新失败")
+                }
+            }
+        }
+    }
+
+    private fun downloadZip(rawUrl: String, target: File, useMirror: Boolean) {
+        val direct = ModuleUpdateChecker.resolveUrl(rawUrl, useMirror = false)
+        val mirror = ModuleUpdateChecker.resolveUrl(rawUrl, useMirror = true)
+        val candidates = if (useMirror && mirror != direct) listOf(mirror, direct) else listOf(direct)
+        var lastErr: Throwable? = null
+        for (urlStr in candidates) {
+            var conn: HttpURLConnection? = null
+            try {
+                conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    instanceFollowRedirects = true
+                    connectTimeout = 10000
+                    readTimeout = 30000
+                    setRequestProperty("User-Agent", "PhaseRootManager/${com.phaseroot.manager.BuildConfig.VERSION_NAME}")
+                }
+                if (conn.responseCode !in 200..299) {
+                    lastErr = IOException("HTTP ${conn.responseCode}")
+                    continue
+                }
+                conn.inputStream.use { input -> target.outputStream().use { out -> input.copyTo(out) } }
+                return
+            } catch (t: Throwable) {
+                lastErr = t
+            } finally {
+                conn?.disconnect()
+            }
+        }
+        throw lastErr ?: IOException("无法下载更新包")
+    }
 
     fun clearSnackbar() {
         _uiState.update { it.copy(snackbarMessage = null) }

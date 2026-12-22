@@ -145,6 +145,8 @@ pub struct ModuleMeta {
     pub id: String,
     pub name: String,
     pub version: String,
+    pub version_code: Option<u32>,
+    pub update_json: Option<String>,
     pub author: String,
     pub description: String,
     pub caps: u64,
@@ -540,11 +542,20 @@ impl ModuleMeta {
             .map(|(s, d)| format!("\"{}->{}\"", json_escape(s), json_escape(d)))
             .collect::<Vec<_>>()
             .join(",");
+        let version_code_json = self
+            .version_code
+            .map_or_else(|| "null".to_string(), |n| n.to_string());
+        let update_json_json = self
+            .update_json
+            .as_ref()
+            .map_or_else(|| "null".to_string(), |u| format!("\"{}\"", json_escape(u)));
         format!(
-            "{{\"id\":\"{}\",\"name\":\"{}\",\"version\":\"{}\",\"author\":\"{}\",\"description\":\"{}\",\"caps\":{},\"caps_hex\":\"0x{:x}\",\"entry\":\"{}\",\"enabled\":{},\"mode\":\"{}\",\"autostart\":{},\"secontext\":{},\"trusted_avc\":{},\"avc_allow\":[{}],\"running\":{},\"pid\":{},\"has_webroot\":{},\"type\":\"{}\",\"requires\":[{}],\"abi\":{},\"inject_state\":\"{}\",\"inject\":{},\"inject_loader\":{},\"inject_target\":{},\"needs_verification\":{},\"layout_requirement\":{},\"unavailable\":{},\"unsupported_requirement\":{}}}",
+            "{{\"id\":\"{}\",\"name\":\"{}\",\"version\":\"{}\",\"version_code\":{},\"update_json\":{},\"author\":\"{}\",\"description\":\"{}\",\"caps\":{},\"caps_hex\":\"0x{:x}\",\"entry\":\"{}\",\"enabled\":{},\"mode\":\"{}\",\"autostart\":{},\"secontext\":{},\"trusted_avc\":{},\"avc_allow\":[{}],\"running\":{},\"pid\":{},\"has_webroot\":{},\"type\":\"{}\",\"requires\":[{}],\"abi\":{},\"inject_state\":\"{}\",\"inject\":{},\"inject_loader\":{},\"inject_target\":{},\"needs_verification\":{},\"layout_requirement\":{},\"unavailable\":{},\"unsupported_requirement\":{}}}",
             json_escape(&self.id),
             json_escape(&self.name),
             json_escape(&self.version),
+            version_code_json,
+            update_json_json,
             json_escape(&self.author),
             json_escape(&self.description),
             self.caps,
@@ -653,6 +664,8 @@ pub fn parse_module_prop(raw: &str, dir_name: &str, enabled: bool) -> Result<Mod
     let mut id = dir_name.to_string();
     let mut name = dir_name.to_string();
     let mut version = "1.0.0".to_string();
+    let mut version_code: Option<u32> = None;
+    let mut update_json: Option<String> = None;
     let mut author = "unknown".to_string();
     let mut description = String::new();
     let mut caps = 0x0020_0002u64; // CAP_DAC_OVERRIDE | CAP_SYS_ADMIN
@@ -717,6 +730,24 @@ pub fn parse_module_prop(raw: &str, dir_name: &str, enabled: bool) -> Result<Mod
             "id" if !v.is_empty() => id = v.to_string(),
             "name" if !v.is_empty() => name = v.to_string(),
             "version" if !v.is_empty() => version = v.to_string(),
+            "versionCode" if !v.is_empty() => {
+                if !v.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err("versionCode must be a decimal u32".into());
+                }
+                version_code = Some(
+                    v.parse::<u32>()
+                        .map_err(|_| "versionCode exceeds u32".to_string())?,
+                );
+            }
+            "updateJson" if !v.is_empty() => {
+                if v.len() > 512
+                    || v.chars().any(|c| c.is_whitespace() || c.is_control())
+                    || !(v.starts_with("https://") || v.starts_with("http://"))
+                {
+                    return Err("updateJson must be an http(s) URL (<= 512 chars)".into());
+                }
+                update_json = Some(v.to_string());
+            }
             "author" => author = v.to_string(),
             "description" => description = v.to_string(),
             "caps" => {
@@ -901,6 +932,8 @@ pub fn parse_module_prop(raw: &str, dir_name: &str, enabled: bool) -> Result<Mod
         id,
         name,
         version,
+        version_code,
+        update_json,
         author,
         description,
         caps,
@@ -4084,6 +4117,41 @@ mod compatibility_tests {
             .contains("\"avc_allow\":[\"u:r:keystore:s0->u:object_r:adb_data_file:s0\""));
         assert!(parse_module_prop("id=bad\navc_allow=u:r:keystore:s0", "bad", true).is_err());
         assert!(parse_module_prop("id=bad\navc_allow=bad->u:r:keystore:s0", "bad", true).is_err());
+    }
+
+    #[test]
+    fn update_json_and_version_code_are_optional_and_validated() {
+        let plain = parse_module_prop("id=foo\nname=Foo\nversion=1.0.0\n", "foo", true).unwrap();
+        assert_eq!(plain.version_code, None);
+        assert_eq!(plain.update_json, None);
+        assert!(plain.to_json().contains("\"version_code\":null"));
+        assert!(plain.to_json().contains("\"update_json\":null"));
+
+        let with_update = parse_module_prop(
+            "id=phasetee\nname=PhaseTEE\nversion=1.0.1\nversionCode=101\nupdateJson=https://raw.githubusercontent.com/basic409/PhaseTEE/main/update.json\n",
+            "phasetee",
+            true,
+        )
+        .unwrap();
+        assert_eq!(with_update.version_code, Some(101));
+        assert_eq!(
+            with_update.update_json.as_deref(),
+            Some("https://raw.githubusercontent.com/basic409/PhaseTEE/main/update.json")
+        );
+        let json = with_update.to_json();
+        assert!(json.contains("\"version_code\":101"));
+        assert!(json.contains(
+            "\"update_json\":\"https://raw.githubusercontent.com/basic409/PhaseTEE/main/update.json\""
+        ));
+
+        assert!(
+            parse_module_prop("id=bad\nupdateJson=ftp://example.com/u.json\n", "bad", true)
+                .is_err()
+        );
+        assert!(
+            parse_module_prop("id=bad\nupdateJson=https://example.com/a b\n", "bad", true).is_err()
+        );
+        assert!(parse_module_prop("id=bad\nversionCode=abc\n", "bad", true).is_err());
     }
 
     #[test]

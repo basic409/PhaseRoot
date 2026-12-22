@@ -2,8 +2,12 @@
 package com.phaseroot.manager.ui.screens.modules
 
 import android.annotation.SuppressLint
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color as AndroidColor
+import android.graphics.drawable.Drawable
 import android.net.Uri
+import android.util.LruCache
 import android.view.ViewGroup
 import android.webkit.JavascriptInterface
 import android.webkit.ValueCallback
@@ -53,6 +57,7 @@ import com.phaseroot.manager.data.model.L0Module
 import com.phaseroot.manager.data.repo.PhaseRootRepository
 import com.phaseroot.manager.ui.theme.PhaseRootThemeTokens
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.net.URI
@@ -361,6 +366,40 @@ fun ModuleWebUiOverlay(
                                                         ByteArrayInputStream(ByteArray(0)),
                                                     )
                                                 }
+                                                val path = url?.path.orEmpty()
+                                                if (path.startsWith("/__pr_icon/")) {
+                                                    val pkg = path.removePrefix("/__pr_icon/").substringBefore('?')
+                                                    if (!ICON_PKG_RE.matches(pkg)) {
+                                                        return WebResourceResponse(
+                                                            "text/plain",
+                                                            "utf-8",
+                                                            400,
+                                                            "Bad Request",
+                                                            emptyMap(),
+                                                            ByteArrayInputStream(ByteArray(0)),
+                                                        )
+                                                    }
+                                                    val png = renderAppIconPng(ctx, pkg)
+                                                    return if (png != null) {
+                                                        WebResourceResponse(
+                                                            "image/png",
+                                                            null,
+                                                            200,
+                                                            "OK",
+                                                            mapOf("Cache-Control" to "max-age=3600"),
+                                                            ByteArrayInputStream(png),
+                                                        )
+                                                    } else {
+                                                        WebResourceResponse(
+                                                            "text/plain",
+                                                            "utf-8",
+                                                            404,
+                                                            "Not Found",
+                                                            emptyMap(),
+                                                            ByteArrayInputStream(ByteArray(0)),
+                                                        )
+                                                    }
+                                                }
                                                 val target = resolveSafeWebUiAsset(rootDir, url?.path)
                                                     ?: return WebResourceResponse(
                                                         "text/plain",
@@ -397,6 +436,29 @@ fun ModuleWebUiOverlay(
                 }
             }
         }
+
+private val ICON_PKG_RE = Regex("^[A-Za-z0-9_.]+$")
+private val iconCache = LruCache<String, ByteArray>(128)
+
+private fun renderAppIconPng(context: android.content.Context, pkg: String): ByteArray? {
+    iconCache.get(pkg)?.let { return it }
+    return try {
+        val drawable: Drawable = context.packageManager.getApplicationIcon(pkg)
+        val size = 96
+        val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+        drawable.setBounds(0, 0, size, size)
+        drawable.draw(canvas)
+        val out = ByteArrayOutputStream()
+        bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+        bmp.recycle()
+        val bytes = out.toByteArray()
+        iconCache.put(pkg, bytes)
+        bytes
+    } catch (_: Throwable) {
+        null
+    }
+}
 
 private fun mimeFor(name: String): String = when (name.substringAfterLast('.', "").lowercase()) {
     "html", "htm" -> "text/html"

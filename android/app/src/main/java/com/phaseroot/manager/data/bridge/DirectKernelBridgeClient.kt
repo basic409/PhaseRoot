@@ -1612,6 +1612,8 @@ class DirectKernelBridgeClient(
                 id = o.optString("id", ""),
                 name = o.optString("name", ""),
                 version = o.optString("version", ""),
+                versionCode = if (o.has("version_code") && !o.isNull("version_code")) o.optLong("version_code") else null,
+                updateJson = if (o.has("update_json") && !o.isNull("update_json")) o.optString("update_json").takeIf { it.isNotBlank() } else null,
                 author = o.optString("author", ""),
                 description = o.optString("description", ""),
                 caps = caps,
@@ -3493,6 +3495,8 @@ class DirectKernelBridgeClient(
                 var id = dir.name
                 var name = dir.name
                 var version = "1.0.0"
+                var versionCode: Long? = null
+                var updateJson: String? = null
                 var author = "unknown"
                 var description = ""
                 var caps = 0x200002L
@@ -3514,6 +3518,10 @@ class DirectKernelBridgeClient(
                         "id" -> if (v.isNotEmpty()) id = v
                         "name" -> if (v.isNotEmpty()) name = v
                         "version" -> if (v.isNotEmpty()) version = v
+                        "versionCode" -> versionCode = v.toLongOrNull()
+                        "updateJson" -> updateJson = v.takeIf {
+                            it.length <= 512 && (it.startsWith("https://") || it.startsWith("http://"))
+                        }
                         "author" -> author = v
                         "description" -> description = v
                         "caps" -> caps = parseCaps(v)
@@ -3550,6 +3558,8 @@ class DirectKernelBridgeClient(
                         id = id,
                         name = name,
                         version = version,
+                        versionCode = versionCode,
+                        updateJson = updateJson,
                         author = author,
                         description = description,
                         caps = caps,

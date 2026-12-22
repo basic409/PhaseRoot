@@ -55,6 +55,7 @@ import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.Inventory2
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -100,6 +101,8 @@ import com.phaseroot.manager.ui.components.StaggeredEntrance
 import com.phaseroot.manager.ui.components.TerminalSheet
 import com.phaseroot.manager.ui.components.horizontalShake
 import com.phaseroot.manager.ui.components.pressScale
+import com.phaseroot.manager.util.ModuleUpdateChecker
+import com.phaseroot.manager.util.ModuleUpdateInfo
 import com.phaseroot.manager.ui.motion.LocalReducedMotion
 import com.phaseroot.manager.ui.motion.LocalTabVisible
 import com.phaseroot.manager.ui.motion.MotionSpecs
@@ -181,43 +184,70 @@ fun ModulesScreen(
                     style = MaterialTheme.typography.headlineSmall,
                     color = colors.textPrimary,
                 )
-                Button(
-                    onClick = { zipPicker.launch(arrayOf("application/zip", "application/octet-stream")) },
-                    enabled = !state.isInspectingZip,
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
-                    modifier = Modifier
-                        .height(44.dp)
-                        .pressScale(enabled = !state.isInspectingZip),
-                    shape = RoundedCornerShape(14.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = colors.primary,
-                        contentColor = colors.onPrimary,
-                        disabledContainerColor = colors.surface2,
-                        disabledContentColor = colors.statusMuted,
-                    ),
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Crossfade(
-                        targetState = state.isInspectingZip,
-                        animationSpec = tween(
-                            if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else MotionSpecs.BUTTON_CROSSFADE_MS,
-                        ),
-                        label = "zip_import_crossfade",
-                    ) { inspecting ->
-                        if (inspecting) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
-                                strokeWidth = 2.dp,
-                                color = colors.onPrimary,
-                            )
-                        } else {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Add,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(17.dp),
+                    if (state.items.any { !it.module.updateJson.isNullOrBlank() }) {
+                        IconButton(
+                            onClick = viewModel::checkModuleUpdates,
+                            enabled = !state.isCheckingUpdates,
+                            modifier = Modifier.size(44.dp),
+                        ) {
+                            if (state.isCheckingUpdates) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp,
+                                    color = colors.primary,
                                 )
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text(text = "安装模块", style = MaterialTheme.typography.labelMedium)
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Rounded.Refresh,
+                                    contentDescription = "检查模块更新",
+                                    tint = colors.textSecondary,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
+                        }
+                    }
+                    Button(
+                        onClick = { zipPicker.launch(arrayOf("application/zip", "application/octet-stream")) },
+                        enabled = !state.isInspectingZip,
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+                        modifier = Modifier
+                            .height(44.dp)
+                            .pressScale(enabled = !state.isInspectingZip),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = colors.primary,
+                            contentColor = colors.onPrimary,
+                            disabledContainerColor = colors.surface2,
+                            disabledContentColor = colors.statusMuted,
+                        ),
+                    ) {
+                        Crossfade(
+                            targetState = state.isInspectingZip,
+                            animationSpec = tween(
+                                if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else MotionSpecs.BUTTON_CROSSFADE_MS,
+                            ),
+                            label = "zip_import_crossfade",
+                        ) { inspecting ->
+                            if (inspecting) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = colors.onPrimary,
+                                )
+                            } else {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Add,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(17.dp),
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(text = "安装模块", style = MaterialTheme.typography.labelMedium)
+                                }
                             }
                         }
                     }
@@ -346,9 +376,12 @@ fun ModulesScreen(
                                                 )
                                             },
                                         ) {
+                                            val updateInfo = state.moduleUpdates[item.module.id]?.takeIf { it.hasUpdate }
                                             ModuleCard(
                                                 item = item,
                                                 allowRemoval = state.removalAvailable && !state.removalInProgress,
+                                                updateInfo = updateInfo,
+                                                onUpdateClick = { updateInfo?.let { viewModel.openUpdateDialog(it) } },
                                                 onToggle = { enabled -> viewModel.toggleModule(item, enabled) },
                                                 onRun = { viewModel.runModule(item) },
                                                 onStop = { viewModel.stopModule(item) },
@@ -394,9 +427,12 @@ fun ModulesScreen(
                                                 )
                                             },
                                         ) {
+                                            val updateInfo = state.moduleUpdates[item.module.id]?.takeIf { it.hasUpdate }
                                             ModuleCard(
                                                 item = item,
                                                 allowRemoval = state.removalAvailable && !state.removalInProgress,
+                                                updateInfo = updateInfo,
+                                                onUpdateClick = { updateInfo?.let { viewModel.openUpdateDialog(it) } },
                                                 onToggle = { enabled -> viewModel.toggleModule(item, enabled) },
                                                 onRun = { viewModel.runModule(item) },
                                                 onStop = { viewModel.stopModule(item) },
@@ -607,6 +643,9 @@ fun ModulesScreen(
                             ModuleMetaRow("能力要求", preview.requires.joinToString(", "))
                         }
                         ModuleMetaRow("兼容结论", preview.compatNote)
+                        preview.updateJson?.takeIf { it.isNotEmpty() }?.let {
+                            ModuleMetaRow("更新源（可选）", it)
+                        }
                         preview.author?.takeIf { it.isNotEmpty() }?.let {
                             ModuleMetaRow("作者", it)
                         }
@@ -661,6 +700,116 @@ fun ModulesScreen(
                         ),
                     ) {
                         Text(if (preview.installable) "安装模块" else "不可安装")
+                    }
+                }
+            }
+        }
+    }
+
+    state.activeUpdateInfo?.let { upd ->
+        val updateContext = androidx.compose.ui.platform.LocalContext.current
+        val updateSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = viewModel::dismissUpdateDialog,
+            sheetState = updateSheetState,
+            containerColor = colors.surface1,
+            contentColor = colors.textPrimary,
+            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp)
+                    .navigationBarsPadding()
+                    .padding(bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = "${upd.moduleName} 更新",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = colors.textPrimary,
+                    )
+                    Text(
+                        text = "当前 v${upd.currentVersion} → 最新 v${upd.latestVersion}",
+                        style = PhaseRootMonoStyle,
+                        color = colors.textSecondary,
+                    )
+                }
+                if (upd.changelog.isNotBlank()) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = colors.surface2,
+                        border = BorderStroke(1.dp, colors.outlineSubtle),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = upd.changelog,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.textPrimary,
+                            modifier = Modifier.padding(14.dp),
+                        )
+                    }
+                }
+                state.updateDownloadError?.let { err ->
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(colors.statusDanger.copy(alpha = 0.14f))
+                            .padding(12.dp),
+                    ) {
+                        Text(text = err, style = MaterialTheme.typography.bodySmall, color = colors.statusDanger)
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            runCatching {
+                                updateContext.startActivity(
+                                    android.content.Intent(
+                                        android.content.Intent.ACTION_VIEW,
+                                        android.net.Uri.parse(upd.zipUrl),
+                                    )
+                                )
+                            }
+                        },
+                        enabled = !state.isDownloadingUpdate,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .pressScale(enabled = !state.isDownloadingUpdate),
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, colors.outlineSubtle),
+                    ) {
+                        Text("浏览器下载", color = colors.textPrimary)
+                    }
+                    Button(
+                        onClick = { viewModel.downloadAndInstallUpdate(upd) },
+                        enabled = !state.isDownloadingUpdate,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .pressScale(enabled = !state.isDownloadingUpdate),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = colors.primary,
+                            contentColor = colors.onPrimary,
+                        ),
+                    ) {
+                        if (state.isDownloadingUpdate) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = colors.onPrimary,
+                            )
+                        } else {
+                            Text("下载并更新")
+                        }
                     }
                 }
             }
@@ -807,6 +956,8 @@ fun ModulesScreen(
 private fun ModuleCard(
     item: ModuleItemUi,
     allowRemoval: Boolean,
+    updateInfo: ModuleUpdateInfo? = null,
+    onUpdateClick: () -> Unit = {},
     onToggle: (Boolean) -> Unit,
     onRun: () -> Unit,
     onStop: () -> Unit,
@@ -905,6 +1056,47 @@ private fun ModuleCard(
             mod.unsupportedRequirement?.let { requirement ->
                 Spacer(modifier = Modifier.height(6.dp))
                 Text("运行时不支持 $requirement", style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
+            }
+
+            updateInfo?.let { upd ->
+                Spacer(modifier = Modifier.height(10.dp))
+                Surface(
+                    onClick = onUpdateClick,
+                    shape = RoundedCornerShape(12.dp),
+                    color = colors.primary.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, colors.primary.copy(alpha = 0.38f)),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(colors.primary),
+                            )
+                            Text(
+                                text = "发现新版本 v${upd.latestVersion}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = colors.primary,
+                            )
+                        }
+                        Text(
+                            text = "查看更新",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.primary,
+                        )
+                    }
+                }
             }
 
             AnimatedVisibility(
