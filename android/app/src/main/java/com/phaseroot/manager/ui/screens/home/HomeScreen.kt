@@ -811,7 +811,7 @@ private fun HeroKernelCard(
                     Box(
                         modifier = Modifier
                             .size(32.dp)
-                            .clip(RoundedCornerShape(8.dp))
+                            .clip(CircleShape)
                             .background(colors.surface2),
                         contentAlignment = Alignment.Center,
                     ) {
@@ -828,7 +828,7 @@ private fun HeroKernelCard(
                     Spacer(modifier = Modifier.height(12.dp))
                     Surface(
                         onClick = onOpenDirectFlash,
-                        shape = RoundedCornerShape(8.dp),
+                        shape = RoundedCornerShape(999.dp),
                         color = colors.primaryBg,
                         border = null,
                         modifier = Modifier.pressScale(),
@@ -872,22 +872,11 @@ private fun HeroKernelCard(
                                 tint = if (status.daemonReady) colors.statusActive else colors.statusDanger,
                             )
                             if (state.bootSlotInfo?.updateState == KernelUpdateState.UPDATE_AVAILABLE) {
-                                Surface(
+                                StatusBadge(
+                                    label = "内核可更新",
+                                    tint = colors.statusDegraded,
                                     onClick = onOpenDirectFlash,
-                                    shape = RoundedCornerShape(6.dp),
-                                    color = colors.statusDegraded.copy(alpha = 0.14f),
-                                    tonalElevation = 0.dp,
-                                    shadowElevation = 0.dp,
-                                    border = null,
-                                    modifier = Modifier.pressScale(),
-                                ) {
-                                    Text(
-                                        text = "内核可更新",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = colors.statusDegraded,
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                                    )
-                                }
+                                )
                             } else if (status.kernelsuActive) {
                                 StatusBadge(label = "KernelSU 共存", tint = colors.statusDegraded)
                             }
@@ -1327,18 +1316,32 @@ private fun SpecCell(
 private fun StatusBadge(
     label: String,
     tint: Color,
+    onClick: (() -> Unit)? = null,
 ) {
-    Surface(
-        shape = RoundedCornerShape(999.dp),
-        color = tint.copy(alpha = 0.14f),
-        tonalElevation = 0.dp,
-        shadowElevation = 0.dp,
-        border = null,
+    val badgeModifier = if (onClick != null) {
+        Modifier
+            .pressScale(pressedScale = 0.96f)
+            .clip(RoundedCornerShape(999.dp))
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onClick,
+            )
+    } else {
+        Modifier
+    }
+    Box(
+        modifier = badgeModifier
+            .clip(RoundedCornerShape(999.dp))
+            .background(tint.copy(alpha = 0.14f)),
+        contentAlignment = Alignment.Center,
     ) {
         Text(
             text = label,
             style = MaterialTheme.typography.labelMedium,
             color = tint,
+            maxLines = 1,
+            softWrap = false,
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
         )
     }
