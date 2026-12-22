@@ -1088,6 +1088,97 @@ fn stub_avc_denied_v61_handles_strict_fast_pass_and_rust_dispatch() {
 }
 
 #[test]
+fn stub_avc_denied_v64_handles_strict_fast_pass_and_rust_dispatch() {
+    let Some((mut blob, syms)) = load_stub_and_syms() else {
+        return;
+    };
+    let orig_va = prepare_orig_trampoline(&mut blob, &syms, "__orig_avc_denied");
+
+    // 1. AVC_STRICT (w6 bit 0 = 1): fast pass-through to __orig_avc_denied without calling Rust.
+    let mut cpu = Cpu::new(&blob);
+    cpu.daif = 0;
+    cpu.x[0] = 0x11;
+    cpu.x[6] = 1;
+    cpu.x[18] = 0xCAFE_1818;
+    cpu.x[30] = ORIG_X30;
+    cpu.pc = syms["__stub_avc_denied_v64"];
+    let exit_pc =
+        cpu.step_until_exit(|_, target| panic!("strict mode must not call Rust: 0x{target:x}"));
+    assert_eq!(exit_pc, RESUME_PC);
+    assert_eq!(cpu.sp, STACK_TOP - 0x130);
+    assert_eq!(cpu.x[18], 0xCAFE_1818);
+    assert_eq!(cpu.daif, 0);
+    let _ = orig_va;
+
+    // 2. Non-strict allow: calls rust_avc_denied(ssid=w0, tsid=w1, tclass=w2, requested=w3, flags=w6, avd=x7) and returns 0.
+    let mut cpu = Cpu::new(&blob);
+    cpu.daif = 0;
+    cpu.x[0] = 0x11; // ssid
+    cpu.x[1] = 0x22; // tsid
+    cpu.x[2] = 0x33; // tclass
+    cpu.x[3] = 0x200; // requested
+    cpu.x[4] = 0xBBBB; // driver
+    cpu.x[5] = 0xCCCC; // xperm
+    cpu.x[6] = 0; // flags
+    cpu.x[7] = MEM_BASE + 0x18000; // avd
+    cpu.x[18] = 0xCAFE_1818;
+    cpu.x[29] = STACK_TOP + 0x40;
+    cpu.x[30] = ORIG_X30;
+    cpu.pc = syms["__stub_avc_denied_v64"];
+    let rust_body = syms["rust_avc_denied"];
+    let exit_pc = cpu.step_until_exit(|c, target| {
+        assert_eq!(target, rust_body);
+        assert_ne!(c.daif & 0x80, 0);
+        assert_eq!(
+            (
+                c.x[0] as u32,
+                c.x[1] as u32,
+                c.x[2] as u32,
+                c.x[3] as u32,
+                c.x[4] as u32,
+                c.x[5]
+            ),
+            (0x11, 0x22, 0x33, 0x200, 0, MEM_BASE + 0x18000)
+        );
+        c.x[18] = 0xDEAD_BAD0;
+        c.x[0] = 0;
+    });
+    assert_eq!(exit_pc, ORIG_X30);
+    assert_eq!(cpu.x[0], 0);
+    assert_eq!(cpu.sp, STACK_TOP);
+    assert_eq!(cpu.x[18], 0xCAFE_1818);
+    assert_eq!(cpu.x[29], STACK_TOP + 0x40);
+    assert_eq!(cpu.daif, 0);
+
+    // 3. Non-strict deny (-13): restores x0..x7 and branches to __orig_avc_denied.
+    let mut cpu = Cpu::new(&blob);
+    cpu.daif = 0;
+    cpu.x[0] = 0x11;
+    cpu.x[1] = 0x22;
+    cpu.x[2] = 0x33;
+    cpu.x[3] = 0x200;
+    cpu.x[4] = 0xBBBB;
+    cpu.x[5] = 0xCCCC;
+    cpu.x[6] = 0;
+    cpu.x[7] = MEM_BASE + 0x18000;
+    cpu.x[18] = 0xCAFE_1818;
+    cpu.x[30] = ORIG_X30;
+    cpu.pc = syms["__stub_avc_denied_v64"];
+    let exit_pc = cpu.step_until_exit(|c, target| {
+        assert_eq!(target, rust_body);
+        c.x[0] = (-13i64) as u64;
+    });
+    assert_eq!(exit_pc, RESUME_PC);
+    assert_eq!(cpu.x[0], 0x11);
+    assert_eq!(cpu.x[1], 0x22);
+    assert_eq!(cpu.x[6], 0);
+    assert_eq!(cpu.x[7], MEM_BASE + 0x18000);
+    assert_eq!(cpu.sp, STACK_TOP - 0x130);
+    assert_eq!(cpu.x[18], 0xCAFE_1818);
+    assert_eq!(cpu.daif, 0);
+}
+
+#[test]
 fn stub_cfi_slowpath_allows_only_matching_callback_ids() {
     let Some((mut blob, syms)) = load_stub_and_syms() else {
         return;

@@ -3751,13 +3751,24 @@ fn boot_inner(args: &[String]) -> CmdResult {
             let script = render_boot_sh(&exe, &state);
             let script_path_buf = state.join("boot.sh");
             let script_path = script_path_buf.as_path();
-            std::fs::write(script_path, script)
-                .map_err(|e| format!("write {}: {e}", script_path.display()))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ =
-                    std::fs::set_permissions(script_path, std::fs::Permissions::from_mode(0o700));
+            let existing = std::fs::read(script_path).ok();
+            if existing.as_deref() != Some(script.as_bytes()) {
+                let tmp_path = state.join("boot.sh.tmp");
+                std::fs::write(&tmp_path, script)
+                    .map_err(|e| format!("write {}: {e}", tmp_path.display()))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ =
+                        std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o700));
+                }
+                std::fs::rename(&tmp_path, script_path).map_err(|e| {
+                    format!(
+                        "rename {} -> {}: {e}",
+                        tmp_path.display(),
+                        script_path.display()
+                    )
+                })?;
             }
             println!(
                 "{{\"policy\":\"{}\",\"modules\":\"{}\",\"hook\":\"{}\"}}",

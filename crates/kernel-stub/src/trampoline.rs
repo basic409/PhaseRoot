@@ -379,7 +379,29 @@ __stub_avc_denied:
     ret
     .size  __stub_avc_denied, . - __stub_avc_denied
 
-    // 9-arg SELinux AVC allow hook for Linux 5.10/5.15/6.1 (`avc_denied` Shape B):
+    // 8-arg SELinux AVC allow entry hook for Linux >= 6.4 (`avc_denied` general shape):
+    // x0=ssid, w1=tsid, w2=tclass, w3=requested, x4=driver, w5=xperm, w6=flags, x7=avd
+    .globl __stub_avc_denied_v64
+    .type  __stub_avc_denied_v64,%function
+    .p2align 4
+__stub_avc_denied_v64:
+    .inst  0xd503245f                  // bti c
+    tbnz   w6, #0, __orig_avc_denied   // AVC_STRICT -> fast pass-through
+    mrs    x16, daif
+    msr    daifset, #2
+    stp    x29, x30, [sp, #-16]!
+    mov    x29, sp
+    stp    x16, x18, [sp, #-16]!
+    stp    x0, x1, [sp, #-16]!
+    stp    x2, x3, [sp, #-16]!
+    stp    x4, x5, [sp, #-16]!
+    stp    x6, x7, [sp, #-16]!
+    mov    w4, w6                      // flags
+    mov    x5, x7                      // avd
+    b      .Lavc_entry_call
+    .size  __stub_avc_denied_v64, . - __stub_avc_denied_v64
+
+    // 9-arg SELinux AVC allow hook for Linux 5.10/5.15/6.1/6.3 (`avc_denied` Shape B):
     // x0=state, w1=ssid, w2=tsid, w3=tclass, w4=requested, x5=driver, w6=xperm, w7=flags, [sp]=avd
     .globl __stub_avc_denied_v61
     .type  __stub_avc_denied_v61,%function
@@ -403,6 +425,7 @@ __stub_avc_denied_v61:
     mov    w3, w4                      // requested
     mov    w4, w7                      // flags
     ldr    x5, [sp, #96]               // avd
+.Lavc_entry_call:
     bl     rust_avc_denied
     cbnz   w0, .Lavc61_orig
     add    sp, sp, #64

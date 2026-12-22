@@ -633,6 +633,8 @@ pub struct HookElfOffsets {
     pub block_modules: usize,
     /// `__stub_avc_denied_v61` offset (9-arg `avc_denied` Shape B; 0 when absent).
     pub stub_avc_denied_v61: usize,
+    /// `__stub_avc_denied_v64` offset (8-arg `avc_denied` general entry hook; 0 when absent).
+    pub stub_avc_denied_v64: usize,
     /// `__orig_avc_denied` offset (Shape B stock resume trampoline; 0 when absent).
     pub orig_avc_denied: usize,
     /// `__cfi_allow_ids` offset inside blob (two 64-bit jump-table CFI IDs; 0 when absent).
@@ -695,6 +697,7 @@ pub fn find_hook_symbols(elf_path: &Path) -> Result<HookElfOffsets, BlobError> {
     let mut orig_finit_module = None;
     let mut block_modules = None;
     let mut stub_avc_denied_v61 = None;
+    let mut stub_avc_denied_v64 = None;
     let mut orig_avc_denied = None;
     let mut cfi_allow_ids = None;
     let mut stub_cfi_slowpath = None;
@@ -741,6 +744,7 @@ pub fn find_hook_symbols(elf_path: &Path) -> Result<HookElfOffsets, BlobError> {
                             "__orig_finit_module" => orig_finit_module = Some(st_value),
                             "__block_modules" => block_modules = Some(st_value),
                             "__stub_avc_denied_v61" => stub_avc_denied_v61 = Some(st_value),
+                            "__stub_avc_denied_v64" => stub_avc_denied_v64 = Some(st_value),
                             "__orig_avc_denied" => orig_avc_denied = Some(st_value),
                             "__cfi_allow_ids" => cfi_allow_ids = Some(st_value),
                             "__stub_cfi_slowpath" => stub_cfi_slowpath = Some(st_value),
@@ -790,6 +794,7 @@ pub fn find_hook_symbols(elf_path: &Path) -> Result<HookElfOffsets, BlobError> {
         orig_finit_module: orig_finit_module.unwrap_or(0),
         block_modules: block_modules.unwrap_or(0),
         stub_avc_denied_v61: stub_avc_denied_v61.unwrap_or(0),
+        stub_avc_denied_v64: stub_avc_denied_v64.unwrap_or(0),
         orig_avc_denied: orig_avc_denied.unwrap_or(0),
         cfi_allow_ids: cfi_allow_ids.unwrap_or(0),
         stub_cfi_slowpath: stub_cfi_slowpath.unwrap_or(0),

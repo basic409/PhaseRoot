@@ -129,6 +129,9 @@ class DirectKernelBridgeClient(
     @Volatile
     private var cachedSlotSuffix: String? = null
 
+    @Volatile
+    private var bootHooksSynced = false
+
     /** Clears cached partition hashes so the next status() reads fresh data after a flash/restore. */
     fun invalidatePartitionHashCache() {
         cachedBootBSha = null
@@ -828,6 +831,7 @@ class DirectKernelBridgeClient(
                 val entry = if (sync.aborted) {
                     EntryPrep(false, "账本损坏，已中止对账")
                 } else {
+                    runCatching { syncBootHooksIfNeeded() }
                     ensureSuInstalledElevated(secrets)
                 }
                 ReconcileResult(
@@ -2158,20 +2162,7 @@ class DirectKernelBridgeClient(
             // The seal result is independent of daemon startup and is currently ignored here.
             if (ok) vault?.seal(passphrase)
             if (ok) {
-                runCatching {
-                    val hooksExist = runPrctlWithKey(
-                        "exec", "--", "/system/bin/sh", "-c",
-                        "[ -f '${storageDir.absolutePath}/boot.sh' ] && [ -x '${storageDir.absolutePath}/bin/prctl' ]",
-                    ).first == 0
-                    if (!hooksExist) {
-                        runPrctlWithKey(
-                            "boot", "install-hooks",
-                            "--state", storageDir.absolutePath,
-                            "--policy", policyFile().absolutePath,
-                            "--dir", modulesDir().absolutePath,
-                        )
-                    }
-                }
+                runCatching { syncBootHooksIfNeeded(force = true) }
             }
             if (ok) BridgeResult.Success(true) else {
                 BridgeResult.Error("EDAEMON", res.third.ifBlank { res.second.ifBlank { "启动失败" } })
@@ -2185,6 +2176,28 @@ class DirectKernelBridgeClient(
             }
         }
     }
+    /**
+     * 幂等同步 `/data/adb/phaseroot/bin/prctl` 与 `boot.sh`（以及 hook 脚本内容）。
+     * `prctl boot install-hooks` 会按字节比对原子替换 `bin/prctl`，并在 `boot.sh` 内容变化时原子更新。
+     */
+    private fun syncBootHooksIfNeeded(force: Boolean = false) {
+        if (!force && bootHooksSynced) return
+        val res = runPrctlWithKey(
+            "boot", "install-hooks",
+            "--state", storageDir.absolutePath,
+            "--policy", policyFile().absolutePath,
+            "--dir", modulesDir().absolutePath,
+        )
+        if (res.first == 0) {
+            bootHooksSynced = true
+        } else {
+            Log.w(
+                "PhaseRootHooks",
+                "boot install-hooks failed (rc=${res.first}): ${res.third.ifBlank { res.second }}",
+            )
+        }
+    }
+
     /**
      * Start from the local Keystore vault only.
      *

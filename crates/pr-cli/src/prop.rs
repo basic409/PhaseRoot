@@ -113,7 +113,7 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
-pub const BOOTLOADER_HARDEN_PROPS: [(&str, &str); 12] = [
+pub const BOOTLOADER_HARDEN_PROPS: [(&str, &str); 15] = [
     ("ro.boot.verifiedbootstate", "green"),
     ("ro.boot.flash.locked", "1"),
     ("ro.boot.vbmeta.device_state", "locked"),
@@ -126,6 +126,9 @@ pub const BOOTLOADER_HARDEN_PROPS: [(&str, &str); 12] = [
     ("ro.secureboot.devicelock", "1"),
     ("ro.is_ever_orange", "0"),
     ("sys.oem_unlock_allowed", "0"),
+    ("ro.boot.secureboot", "1"),
+    ("ro.vendor.boot.warranty_bit", "0"),
+    ("ro.boot.realmebootstate", "green"),
 ];
 
 #[cfg(unix)]
@@ -732,6 +735,9 @@ mod tests {
             "ro.secureboot.devicelock",
             "ro.is_ever_orange",
             "sys.oem_unlock_allowed",
+            "ro.boot.secureboot",
+            "ro.vendor.boot.warranty_bit",
+            "ro.boot.realmebootstate",
         ] {
             assert!(names.contains(&expected), "missing {expected}");
         }

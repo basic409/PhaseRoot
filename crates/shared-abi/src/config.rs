@@ -35,8 +35,11 @@ impl PatchFlags {
     pub const L2_SEPOLICY: Self = Self(1 << 1);
     /// Allow persistent cred mode (restricted to explicitly authorized shell / L0 services).
     pub const PERSIST_CRED: Self = Self(1 << 2);
+    /// Linux <= 6.3 SELinux ABI: `avc_denied` and `security_context_str_to_sid` take `&selinux_state` as argument 0.
+    pub const SELINUX_STATE_ARG: Self = Self(1 << 3);
     /// Bitmask of defined flags; non-zero `flags & !KNOWN` indicates an image from a newer version.
-    pub const KNOWN: u16 = Self::L1_VFS.0 | Self::L2_SEPOLICY.0 | Self::PERSIST_CRED.0;
+    pub const KNOWN: u16 =
+        Self::L1_VFS.0 | Self::L2_SEPOLICY.0 | Self::PERSIST_CRED.0 | Self::SELINUX_STATE_ARG.0;
 
     /// Check whether all bits in `other` are set.
     pub const fn contains(self, other: Self) -> bool {

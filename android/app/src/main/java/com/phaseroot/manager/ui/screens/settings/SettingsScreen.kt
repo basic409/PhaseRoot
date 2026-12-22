@@ -281,13 +281,13 @@ fun SettingsScreen(
                     SettingsGroup(title = "安全与环境") {
                         val bootPropSubtitle = when {
                             state.bootPropStatus.persisted && state.bootPropStatus.hardened ->
-                                "已生效 · 引导状态已对齐"
+                                "已生效 · 引导属性已对齐（TEE 密钥证明需配合 PhaseTEE 模块）"
                             state.bootPropStatus.persisted && !state.bootPropStatus.hardened ->
                                 "部分引导属性尚未生效，可点击下方重试"
                             state.bootPropStatus.hardened ->
                                 "本次运行有效 · 重启后恢复默认"
                             else ->
-                                "保持系统引导状态属性一致，降低环境检测干扰"
+                                "隐藏 ro.boot.* 系统引导属性；TEE 硬件证明需配合 PhaseTEE 模块"
                         }
                         SettingToggleRow(
                             title = "Bootloader 属性隐藏",

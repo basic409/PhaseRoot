@@ -1154,26 +1154,14 @@ fn cmd_patch(args: &[String]) -> CmdResult {
         resume_rva: hook.resume as u64,
     };
 
-    // (1) `avc_denied`: two kernel shapes.
-    //     Shape A (6.6, 8-arg): `+0 = tbnz w6,#0`, `+0x24 = mov w0,#-13`, `+0x28 = ret`
-    //       -> single-instruction `b __stub_avc_denied` at `avc_rva + 0x24`.
-    //     Shape B (5.10/5.15/6.1, 9-arg): `tbnz w7,#0` within the first 16 instructions
-    //       -> entry hook via `plan_hook` to `__stub_avc_denied_v61` + `__orig_avc_denied`.
+    // (1) `avc_denied`: detect the target kernel's SELinux ABI dynamically across Linux
+    //     5.10 / 5.15 / 6.1 / 6.3 (9-arg, `w7`) and 6.4 / 6.6 / 6.12+ (8-arg, `w6`).
     let avc_rva = ks
         .value_of("avc_denied")
         .ok_or("kallsyms has no avc_denied")? as usize;
-    let rd_insn = |off: usize| -> Result<u32, Box<dyn std::error::Error>> {
-        let b = plain
-            .get(off..off + 4)
-            .ok_or_else(|| format!("instruction offset 0x{off:x} is out of bounds"))?;
-        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-    };
-    let avc_head = rd_insn(avc_rva)?;
-    let mut avc_hooked = false;
-    if avc_head == 0x3700_0126 {
-        let at24 = rd_insn(avc_rva + 0x24)?;
-        let at28 = rd_insn(avc_rva + 0x28)?;
-        if at24 == 0x1280_0180 && at28 == 0xD65F_03C0 {
+    let selinux_abi = patch_engine::detect_selinux_abi(plain, avc_rva)?;
+    match selinux_abi.avc_denied {
+        patch_engine::AvcDeniedShape::V64InlineDeny24 => {
             let avc_b = patch_engine::hook::encode_b(
                 avc_rva + 0x24,
                 hole.start + hook_offs.stub_avc_denied,
@@ -1185,20 +1173,34 @@ fn cmd_patch(args: &[String]) -> CmdResult {
                 expect: vec![0x1280_0180],
                 patch: vec![avc_b],
             });
-            avc_hooked = true;
         }
-    } else {
-        // Shape B: `tbnz w7, #0` (`(w & 0xFFF8_001F) == 0x3700_0007`) within first 16 insns.
-        let mut has_tbnz_w7 = false;
-        for i in 0..16usize {
-            if let Ok(w) = rd_insn(avc_rva + i * 4) {
-                if (w & 0xFFF8_001F) == 0x3700_0007 {
-                    has_tbnz_w7 = true;
-                    break;
-                }
+        patch_engine::AvcDeniedShape::V64EntryHook => {
+            if hook_offs.stub_avc_denied_v64 == 0 || hook_offs.orig_avc_denied == 0 {
+                return Err("stub.elf lacks __stub_avc_denied_v64 / __orig_avc_denied".into());
             }
+            let v =
+                patch_engine::entry::judge(plain, avc_rva, mcount.as_ref().map(|t| t.as_deref()));
+            let hp = patch_engine::plan_hook(
+                "avc_denied",
+                &v,
+                hole.start + hook_offs.stub_avc_denied_v64,
+                blob.len(),
+            )?;
+            patch_engine::write_orig_trampoline(
+                &mut blob,
+                hole.start,
+                hook_offs.orig_avc_denied,
+                hp.displaced,
+                hp.resume,
+            )?;
+            extra_hooks.push(patch_engine::ExtraHookPatch {
+                name: "avc_denied".to_string(),
+                at: hp.entry,
+                expect: hp.displaced.to_vec(),
+                patch: hp.insns.to_vec(),
+            });
         }
-        if has_tbnz_w7 {
+        patch_engine::AvcDeniedShape::V61EntryHook => {
             if hook_offs.stub_avc_denied_v61 == 0 || hook_offs.orig_avc_denied == 0 {
                 return Err("stub.elf lacks __stub_avc_denied_v61 / __orig_avc_denied".into());
             }
@@ -1223,15 +1225,17 @@ fn cmd_patch(args: &[String]) -> CmdResult {
                 expect: hp.displaced.to_vec(),
                 patch: hp.insns.to_vec(),
             });
-            avc_hooked = true;
         }
     }
-    if !avc_hooked {
-        return Err(format!(
-            "unsupported avc_denied shape (head=0x{avc_head:08x}): neither Shape A nor 9-arg Shape B matched"
-        )
-        .into());
-    }
+    let abi_flags: u16 = if selinux_abi.takes_selinux_state {
+        shared_abi::PatchFlags::SELINUX_STATE_ARG.0
+    } else {
+        0
+    };
+    println!(
+        "      SELinux ABI: {:?} (takes_selinux_state={}, abi_flags=0x{:04x})",
+        selinux_abi.avc_denied, selinux_abi.takes_selinux_state, abi_flags
+    );
 
     // (1b) Jump-Table CFI slowpath hook (`__cfi_slowpath` on 5.10, `__cfi_slowpath_diag` on 5.15).
     if let patch_engine::CfiScheme::JumpTable { slowpath_sym, .. } = cfi_scheme {
@@ -1521,6 +1525,7 @@ fn cmd_patch(args: &[String]) -> CmdResult {
     }
     cfg.set_stub_fingerprint(stub_fp);
     cfg.set_payload_version(payload_version);
+    cfg.flags |= abi_flags;
     cfg.seal();
 
     // Secret fields: merge the `secrets` read earlier (its `entry_id` already drove entry selection).
@@ -1530,7 +1535,7 @@ fn cmd_patch(args: &[String]) -> CmdResult {
     // Intentional safeguard against producing an image without derived secrets.
     if let Some(s) = &secrets {
         cfg.entry_id = s.entry_id;
-        cfg.flags = s.flags;
+        cfg.flags = s.flags | abi_flags;
         cfg.fast_fail_key = s.fast_fail_key;
         cfg.verify_key = s.verify_key;
         cfg.priv_dir_hash = s.priv_dir_hash;
@@ -1539,7 +1544,7 @@ fn cmd_patch(args: &[String]) -> CmdResult {
         println!(
             "      key material merged in (entry_id={}, flags=0x{:04x}, kdf_profile={})",
             s.entry_id,
-            s.flags,
+            cfg.flags,
             s.kdf_profile()
         );
     } else {

@@ -1044,6 +1044,24 @@ unsafe fn dispatch_cmd(
     }
 }
 
+fn trim_ws(mut s: &[u8]) -> &[u8] {
+    while let Some((&b, rest)) = s.split_first() {
+        if matches!(b, b' ' | b'\t' | b'\r') {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&b, rest)) = s.split_last() {
+        if matches!(b, b' ' | b'\t' | b'\r') {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    s
+}
+
 /// Parses one line of `/data/adb/phaseroot/avc.allow` (`src->dst` or `src dst`).
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn parse_avc_allow_pair(line: &[u8]) -> Option<(&[u8], &[u8])> {
@@ -1053,63 +1071,67 @@ pub(crate) fn parse_avc_allow_pair(line: &[u8]) -> Option<(&[u8], &[u8])> {
             && s.starts_with(b"u:")
             && s.iter().all(|&b| (0x21..=0x7E).contains(&b))
     };
-    let trimmed = {
-        let mut s = line;
-        while let Some((&b, rest)) = s.split_first() {
-            if matches!(b, b' ' | b'\t' | b'\r') {
-                s = rest;
-            } else {
-                break;
-            }
-        }
-        while let Some((&b, rest)) = s.split_last() {
-            if matches!(b, b' ' | b'\t' | b'\r') {
-                s = rest;
-            } else {
-                break;
-            }
-        }
-        s
-    };
+    let trimmed = trim_ws(line);
     if trimmed.is_empty() || trimmed.starts_with(b"#") {
         return None;
     }
-    if let Some(pos) = trimmed.windows(2).position(|w| w == b"->") {
-        let mut l = trimmed.get(..pos)?;
-        let mut r = trimmed.get(pos + 2..)?;
-        while let Some((&b, rest)) = l.split_last() {
-            if matches!(b, b' ' | b'\t') {
-                l = rest;
-            } else {
-                break;
-            }
-        }
-        while let Some((&b, rest)) = r.split_first() {
-            if matches!(b, b' ' | b'\t') {
-                r = rest;
-            } else {
-                break;
-            }
-        }
-        if valid_ctx(l) && valid_ctx(r) {
-            return Some((l, r));
-        }
-        return None;
-    }
-    let sep = trimmed.iter().position(|&b| matches!(b, b' ' | b'\t'))?;
-    let l = trimmed.get(..sep)?;
-    let mut r = trimmed.get(sep..)?;
-    while let Some((&b, rest)) = r.split_first() {
-        if matches!(b, b' ' | b'\t') {
-            r = rest;
-        } else {
-            break;
-        }
-    }
+    let (l, r) = if let Some(pos) = trimmed.windows(2).position(|w| w == b"->") {
+        let l = trim_ws(trimmed.get(..pos)?);
+        let r = trim_ws(trimmed.get(pos + 2..)?);
+        (l, r)
+    } else {
+        let sep = trimmed.iter().position(|&b| matches!(b, b' ' | b'\t'))?;
+        let l = trimmed.get(..sep)?;
+        let r = trim_ws(trimmed.get(sep..)?);
+        (l, r)
+    };
     if valid_ctx(l) && valid_ctx(r) {
         Some((l, r))
     } else {
         None
+    }
+}
+
+/// Resolves one SELinux context string to a kernel SID, adapting to both Linux <= 6.3
+/// (`security_context_str_to_sid(state, str, sid, gfp)`) and Linux >= 6.4
+/// (`security_context_str_to_sid(str, sid, gfp)`).
+#[cfg(target_arch = "aarch64")]
+unsafe fn resolve_selinux_sid(
+    ctx_to_sid_va: u64,
+    selinux_state_va: u64,
+    saved_x18: u64,
+    ctx: &[u8],
+) -> u32 {
+    let mut buf = [0u8; 96];
+    let Some(dst) = buf.get_mut(..ctx.len()) else {
+        return 0;
+    };
+    dst.copy_from_slice(ctx);
+    extern "C" {
+        fn call_kernel(target: u64, saved_x18: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> i64;
+    }
+    const GFP_KERNEL: u64 = 0x0cc0;
+    let mut sid: u32 = 0;
+    let (a0, a1, a2, a3) = if selinux_state_va != 0 {
+        (
+            selinux_state_va,
+            buf.as_ptr() as u64,
+            &mut sid as *mut u32 as u64,
+            GFP_KERNEL,
+        )
+    } else {
+        (
+            buf.as_ptr() as u64,
+            &mut sid as *mut u32 as u64,
+            GFP_KERNEL,
+            0,
+        )
+    };
+    let rc = unsafe { call_kernel(ctx_to_sid_va, saved_x18, a0, a1, a2, a3) };
+    if rc == 0 {
+        sid
+    } else {
+        0
     }
 }
 
@@ -1123,6 +1145,16 @@ unsafe fn reload_avc_rules(cfg: &PatchConfig, state: &State, saved_x18: u64) -> 
     let Some(ctx_to_sid_va) = cfg.symbol_va(SymSlot::SecurityContextStrToSid.index(), kernel_base)
     else {
         return -38; // -ENOSYS
+    };
+    let use_state_arg =
+        shared_abi::PatchFlags(cfg.flags).contains(shared_abi::PatchFlags::SELINUX_STATE_ARG);
+    let selinux_state_va = if use_state_arg {
+        let Some(va) = cfg.symbol_va(SymSlot::SelinuxState.index(), kernel_base) else {
+            return -38; // -ENOSYS
+        };
+        va
+    } else {
+        0
     };
     let mut buf = [0u8; 2048];
     let n = unsafe {
@@ -1141,10 +1173,6 @@ unsafe fn reload_avc_rules(cfg: &PatchConfig, state: &State, saved_x18: u64) -> 
     if n < 0 {
         return n;
     }
-    extern "C" {
-        fn call_kernel(target: u64, saved_x18: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> i64;
-    }
-    const GFP_KERNEL: u64 = 0x0cc0;
     let mut packed = [0u64; protocol::AVC_ALLOW_SLOTS];
     let mut count = 0usize;
     let data = buf.get(..n as usize).unwrap_or(&buf);
@@ -1155,44 +1183,14 @@ unsafe fn reload_avc_rules(cfg: &PatchConfig, state: &State, saved_x18: u64) -> 
         let Some((sctx, tctx)) = parse_avc_allow_pair(line) else {
             continue;
         };
-        let mut sbuf = [0u8; 96];
-        let mut tbuf = [0u8; 96];
-        if let Some(dst) = sbuf.get_mut(..sctx.len()) {
-            dst.copy_from_slice(sctx);
-        } else {
-            continue;
+        let mut sids = [0u32; 2];
+        for (i, ctx) in [sctx, tctx].into_iter().enumerate() {
+            sids[i] =
+                unsafe { resolve_selinux_sid(ctx_to_sid_va, selinux_state_va, saved_x18, ctx) };
         }
-        if let Some(dst) = tbuf.get_mut(..tctx.len()) {
-            dst.copy_from_slice(tctx);
-        } else {
-            continue;
-        }
-        let mut ssid: u32 = 0;
-        let mut tsid: u32 = 0;
-        let rc1 = unsafe {
-            call_kernel(
-                ctx_to_sid_va,
-                saved_x18,
-                sbuf.as_ptr() as u64,
-                &mut ssid as *mut u32 as u64,
-                GFP_KERNEL,
-                0,
-            )
-        };
-        if rc1 != 0 || ssid == 0 {
-            continue;
-        }
-        let rc2 = unsafe {
-            call_kernel(
-                ctx_to_sid_va,
-                saved_x18,
-                tbuf.as_ptr() as u64,
-                &mut tsid as *mut u32 as u64,
-                GFP_KERNEL,
-                0,
-            )
-        };
-        if rc2 != 0 || tsid == 0 {
+        let ssid = sids[0];
+        let tsid = sids[1];
+        if ssid == 0 || tsid == 0 {
             continue;
         }
         let val = ((ssid as u64) << 32) | (tsid as u64);

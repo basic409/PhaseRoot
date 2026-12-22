@@ -23,6 +23,7 @@ pub mod pe;
 pub mod rox_map;
 pub mod scan;
 pub mod scratch;
+pub mod selinux_abi;
 pub mod typehash;
 pub mod unpatch;
 
@@ -51,6 +52,7 @@ pub use ksu_ramdisk::{
 pub use ksymtab::{Ksymtab, KsymtabError, SymEntry};
 pub use pe::PeImage;
 pub use scratch::{find_scratch, verify_scratch, Scratch, ScratchError};
+pub use selinux_abi::{detect_selinux_abi, AvcDeniedShape, SelinuxKernelAbi};
 pub use typehash::{detect_cfi_scheme, extract_type_hash, CfiScheme, HashError, TypeHash};
 pub use unpatch::{
     find_patch_config, unpatch_boot_image, unpatch_kernel, UnpatchError, UnpatchReport,
