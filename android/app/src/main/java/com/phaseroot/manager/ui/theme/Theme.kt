@@ -15,8 +15,8 @@ import com.phaseroot.manager.data.model.ThemeMode
 private val DarkMaterialScheme = darkColorScheme(
     primary = DarkPrimary,
     onPrimary = DarkOnPrimary,
-    primaryContainer = DarkSurface2,
-    onPrimaryContainer = DarkTextPrimary,
+    primaryContainer = DarkPrimaryBg,
+    onPrimaryContainer = DarkPrimaryText,
     secondary = DarkStatusMuted,
     onSecondary = DarkTextPrimary,
     background = DarkSurface0,
@@ -26,7 +26,7 @@ private val DarkMaterialScheme = darkColorScheme(
     surfaceVariant = DarkSurface2,
     onSurfaceVariant = DarkTextSecondary,
     outline = DarkOutlineSubtle,
-    outlineVariant = DarkOutlineSubtle,
+    outlineVariant = DarkDivider,
     error = DarkStatusDanger,
     onError = DarkTextPrimary,
 )
@@ -34,8 +34,8 @@ private val DarkMaterialScheme = darkColorScheme(
 private val LightMaterialScheme = lightColorScheme(
     primary = LightPrimary,
     onPrimary = LightOnPrimary,
-    primaryContainer = LightSurface2,
-    onPrimaryContainer = LightTextPrimary,
+    primaryContainer = LightPrimaryBg,
+    onPrimaryContainer = LightPrimaryText,
     secondary = LightStatusMuted,
     onSecondary = LightOnPrimary,
     background = LightSurface0,
@@ -45,15 +45,15 @@ private val LightMaterialScheme = lightColorScheme(
     surfaceVariant = LightSurface2,
     onSurfaceVariant = LightTextSecondary,
     outline = LightOutlineSubtle,
-    outlineVariant = LightOutlineSubtle,
+    outlineVariant = LightDivider,
     error = LightStatusDanger,
     onError = LightOnPrimary,
 )
 
 val PhaseRootShapes = Shapes(
-    extraSmall = RoundedCornerShape(8.dp),
+    extraSmall = RoundedCornerShape(10.dp),
     small = RoundedCornerShape(14.dp),
-    medium = RoundedCornerShape(16.dp),
+    medium = RoundedCornerShape(18.dp),
     large = RoundedCornerShape(22.dp),
     extraLarge = RoundedCornerShape(28.dp),
 )
@@ -64,7 +64,7 @@ object PhaseRootThemeTokens {
 }
 
 /**
- * Locked monochrome tactical palette (Dark / Light / System) with smooth color morphing on theme switch.
+ * Ant Design 5.x palette (Dark / Light / System) with instant semantic token switching.
  */
 @Composable
 fun PhaseRootTheme(
@@ -77,15 +77,10 @@ fun PhaseRootTheme(
         ThemeMode.SYSTEM -> isSystemInDarkTheme()
     }
     val targetColors = if (darkTheme) DarkPhaseRootColors else LightPhaseRootColors
-
-    // ui-pro Theme Switch Guard (0ms): pass semantic tokens directly to staticCompositionLocalOf
-    // so Dark/Light switching is instantaneous without a 26-frame full-tree recomposition storm.
-    val semanticColors = targetColors
-
     val materialScheme = if (darkTheme) DarkMaterialScheme else LightMaterialScheme
 
     CompositionLocalProvider(
-        LocalPhaseRootColors provides semanticColors,
+        LocalPhaseRootColors provides targetColors,
     ) {
         MaterialTheme(
             colorScheme = materialScheme,

@@ -28,6 +28,7 @@ sealed class UpdateCheckResult {
 object GitHubUpdateChecker {
     private const val RELEASES_API_URL = "https://api.github.com/repos/basic409/PhaseRoot/releases?per_page=10"
     private const val DEFAULT_MIRROR_PREFIX = "https://gh-proxy.com/"
+    private val MIRROR_PREFIXES = listOf("https://gh-proxy.com/", "https://ghfast.top/")
 
     fun resolveDownloadUrl(
         info: AppUpdateInfo,
@@ -40,8 +41,24 @@ object GitHubUpdateChecker {
             if (it.isEmpty()) "" else if (it.endsWith("/")) it else "$it/"
         }
         if (trimmed.isEmpty() || raw.startsWith(trimmed)) return raw
+        if (!isMirrorableUrl(raw)) return raw
         return trimmed + raw
     }
+
+    internal fun candidateUrls(url: String, useMirror: Boolean): List<String> {
+        if (!isMirrorableUrl(url)) return listOf(url)
+        val mirrors = MIRROR_PREFIXES.map { prefix ->
+            if (url.startsWith(prefix)) url else prefix + url
+        }
+        return if (useMirror) {
+            (mirrors + url).distinct()
+        } else {
+            (listOf(url) + mirrors).distinct()
+        }
+    }
+
+    private fun isMirrorableUrl(url: String): Boolean =
+        url.startsWith("https://github.com/") || url.startsWith("https://raw.githubusercontent.com/")
 
     fun checkLatestRelease(
         currentVersion: String = BuildConfig.VERSION_NAME,
@@ -51,16 +68,18 @@ object GitHubUpdateChecker {
         val atomUrl = RELEASES_API_URL
             .replace("api.github.com/repos/", "github.com/")
             .substringBefore('?') + ".atom"
-        val normalizedMirror = if (useMirror) {
-            mirrorPrefix.trim().let { if (it.isEmpty()) "" else if (it.endsWith("/")) it else "$it/" }
-        } else {
-            ""
-        }
 
-        if (normalizedMirror.isNotEmpty()) {
-            val mirrorRes = fetchAtom(normalizedMirror + atomUrl, currentVersion)
-            if (mirrorRes is UpdateCheckResult.Success) return mirrorRes
-            return UpdateCheckResult.Error("镜像源连接失败，如已开启 VPN 请关闭「GitHub 镜像加速」直连")
+        if (useMirror) {
+            val normalizedMirror = mirrorPrefix.trim().let { if (it.isEmpty()) "" else if (it.endsWith("/")) it else "$it/" }
+            val mirrorPrefixes = if (normalizedMirror.isNotEmpty()) {
+                (listOf(normalizedMirror) + MIRROR_PREFIXES).distinct()
+            } else {
+                MIRROR_PREFIXES
+            }
+            for (prefix in mirrorPrefixes) {
+                val mirrorRes = fetchAtom(prefix + atomUrl, currentVersion)
+                if (mirrorRes is UpdateCheckResult.Success) return mirrorRes
+            }
         }
 
         // Default: direct GitHub REST API first
@@ -91,6 +110,14 @@ object GitHubUpdateChecker {
         // Fall back seamlessly to GitHub's public Atom feed which has no REST API rate limit.
         val atomRes = fetchAtom(atomUrl, currentVersion)
         if (atomRes is UpdateCheckResult.Success) return atomRes
+
+        // Final fallback: try mirror Atom feeds even when mirror toggle is off (e.g. GFW network).
+        if (!useMirror) {
+            for (prefix in MIRROR_PREFIXES) {
+                val mirrorRes = fetchAtom(prefix + atomUrl, currentVersion)
+                if (mirrorRes is UpdateCheckResult.Success) return mirrorRes
+            }
+        }
 
         val hint = when {
             apiCode == 403 || apiCode == 429 ->
@@ -178,7 +205,7 @@ object GitHubUpdateChecker {
             isPrerelease = best.prerelease,
             releaseNotes = best.notes,
             htmlUrl = best.htmlUrl,
-            apkDownloadUrl = null,
+            apkDownloadUrl = "https://github.com/basic409/PhaseRoot/releases/download/${best.tag}/PhaseRootManager-${best.tag}-arm64-v8a.apk",
             apkSizeBytes = 0L,
             hasUpdate = hasUpdate,
         )
@@ -195,8 +222,12 @@ object GitHubUpdateChecker {
     private fun htmlToReadableText(html: String): String {
         if (html.isBlank()) return ""
         return html
-            .replace(Regex("<li[^>]*>", RegexOption.IGNORE_CASE), "\n• ")
+            .replace(Regex("<h[1-3][^>]*>", RegexOption.IGNORE_CASE), "\n## ")
+            .replace(Regex("<h[4-6][^>]*>", RegexOption.IGNORE_CASE), "\n### ")
+            .replace(Regex("<li[^>]*>", RegexOption.IGNORE_CASE), "\n- ")
             .replace(Regex("<br\\s*/?>", RegexOption.IGNORE_CASE), "\n")
+            .replace(Regex("</?(strong|b)[^>]*>", RegexOption.IGNORE_CASE), "**")
+            .replace(Regex("</?code[^>]*>", RegexOption.IGNORE_CASE), "`")
             .replace(Regex("</(p|div|h[1-6]|li|ul|ol)>", RegexOption.IGNORE_CASE), "\n")
             .replace(Regex("<[^>]+>"), "")
             .lines()

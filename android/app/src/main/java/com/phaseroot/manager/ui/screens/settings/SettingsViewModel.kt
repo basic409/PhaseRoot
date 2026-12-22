@@ -10,7 +10,9 @@ import com.phaseroot.manager.data.model.BridgeResult
 import com.phaseroot.manager.data.model.SveStatus
 import com.phaseroot.manager.data.model.ThemeMode
 import com.phaseroot.manager.data.repo.PhaseRootRepository
+import com.phaseroot.manager.util.AppUpdateDownloadState
 import com.phaseroot.manager.util.AppUpdateInfo
+import com.phaseroot.manager.util.AppUpdateManager
 import com.phaseroot.manager.util.GitHubUpdateChecker
 import com.phaseroot.manager.util.UpdateCheckResult
 import kotlinx.coroutines.Dispatchers
@@ -32,6 +34,7 @@ data class SettingsUiState(
     val isPropBusy: Boolean = false,
     val isCheckingUpdate: Boolean = false,
     val updateCheckResult: AppUpdateInfo? = null,
+    val updateDownload: AppUpdateDownloadState = AppUpdateDownloadState(),
     val showUpdateSheet: Boolean = false,
     val updateCheckStatusText: String? = null,
     val snackbarMessage: String? = null,
@@ -39,6 +42,7 @@ data class SettingsUiState(
 
 class SettingsViewModel(
     private val repository: PhaseRootRepository,
+    private val appUpdateManager: AppUpdateManager? = null,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(
@@ -80,6 +84,23 @@ class SettingsViewModel(
         viewModelScope.launch {
             repository.sveStatus.collect { status ->
                 _uiState.update { it.copy(sveStatus = status) }
+            }
+        }
+        viewModelScope.launch {
+            appUpdateManager?.latestUpdate?.collect { info ->
+                if (info != null && _uiState.value.updateCheckResult == null) {
+                    _uiState.update {
+                        it.copy(
+                            updateCheckResult = info,
+                            updateCheckStatusText = "发现新版本 ${info.tagName}",
+                        )
+                    }
+                }
+            }
+        }
+        viewModelScope.launch {
+            appUpdateManager?.downloadState?.collect { dl ->
+                _uiState.update { it.copy(updateDownload = dl) }
             }
         }
     }
@@ -209,17 +230,22 @@ class SettingsViewModel(
                     .getOrElse { UpdateCheckResult.Error(it.message ?: "检查更新失败") }
             }
             when (res) {
-                is UpdateCheckResult.Success -> _uiState.update {
-                    it.copy(
-                        isCheckingUpdate = false,
-                        updateCheckResult = res.info,
-                        showUpdateSheet = res.info.hasUpdate,
-                        updateCheckStatusText = if (res.info.hasUpdate) {
-                            "发现新版本 ${res.info.tagName}"
-                        } else {
-                            "已是最新版本 v${com.phaseroot.manager.BuildConfig.VERSION_NAME}"
-                        },
-                    )
+                is UpdateCheckResult.Success -> {
+                    if (res.info.hasUpdate) {
+                        appUpdateManager?.publishUpdateInfo(res.info)
+                    }
+                    _uiState.update {
+                        it.copy(
+                            isCheckingUpdate = false,
+                            updateCheckResult = res.info,
+                            showUpdateSheet = res.info.hasUpdate,
+                            updateCheckStatusText = if (res.info.hasUpdate) {
+                                "发现新版本 ${res.info.tagName}"
+                            } else {
+                                "已是最新版本 v${com.phaseroot.manager.BuildConfig.VERSION_NAME}"
+                            },
+                        )
+                    }
                 }
                 is UpdateCheckResult.Error -> _uiState.update {
                     it.copy(
@@ -229,6 +255,20 @@ class SettingsViewModel(
                 }
             }
         }
+    }
+
+    fun startAppHotUpdate() {
+        val info = _uiState.value.updateCheckResult?.takeIf { it.hasUpdate } ?: return
+        val useMirror = repository.appPreferences.value.githubMirrorEnabled
+        appUpdateManager?.downloadAndInstall(info, useMirror = useMirror)
+    }
+
+    fun installDownloadedAppUpdate() {
+        appUpdateManager?.installCachedApk()
+    }
+
+    fun cancelAppUpdateDownload() {
+        appUpdateManager?.cancelDownload()
     }
 
     fun clearSnackbar() {

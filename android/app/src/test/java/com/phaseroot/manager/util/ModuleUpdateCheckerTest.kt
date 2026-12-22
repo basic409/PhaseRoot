@@ -47,6 +47,18 @@ class ModuleUpdateCheckerTest {
     }
 
     @Test
+    fun candidateUrls_tries_direct_then_mirrors_and_vice_versa() {
+        val gh = "https://github.com/basic409/PhaseTEE/releases/download/v1.0.1/PhaseTEE-1.0.1-Release.zip"
+        val directFirst = ModuleUpdateChecker.candidateUrls(gh, useMirror = false)
+        assertEquals(listOf(gh, "https://gh-proxy.com/$gh", "https://ghfast.top/$gh"), directFirst)
+        val mirrorFirst = ModuleUpdateChecker.candidateUrls(gh, useMirror = true)
+        assertEquals(listOf("https://gh-proxy.com/$gh", "https://ghfast.top/$gh", gh), mirrorFirst)
+        val other = "https://example.com/update.json"
+        assertEquals(listOf(other), ModuleUpdateChecker.candidateUrls(other, useMirror = false))
+        assertEquals(listOf(other), ModuleUpdateChecker.candidateUrls(other, useMirror = true))
+    }
+
+    @Test
     fun checkModuleUpdate_returns_null_without_updateJson() {
         val mod = L0Module(
             id = "plain",
@@ -59,6 +71,35 @@ class ModuleUpdateCheckerTest {
             entry = "run.sh",
             enabled = true,
         )
+        assertNull(ModuleUpdateChecker.effectiveUpdateJson(mod))
         assertNull(ModuleUpdateChecker.checkModuleUpdate(mod))
+    }
+
+    @Test
+    fun effectiveUpdateJson_falls_back_for_official_phasetee_and_prefers_declared() {
+        val legacyPhaseTee = L0Module(
+            id = "phasetee",
+            name = "PhaseTEE",
+            version = "1.0.0",
+            author = "basic409 (based on JingMatrix/TEESimulator)",
+            description = "d",
+            caps = 0L,
+            capsHex = "0x0",
+            entry = "run.sh",
+            enabled = true,
+        )
+        assertEquals(
+            "https://raw.githubusercontent.com/basic409/PhaseTEE/main/update.json",
+            ModuleUpdateChecker.effectiveUpdateJson(legacyPhaseTee),
+        )
+
+        val declared = "https://example.com/custom-update.json"
+        assertEquals(
+            declared,
+            ModuleUpdateChecker.effectiveUpdateJson(legacyPhaseTee.copy(updateJson = declared)),
+        )
+
+        val otherPhaseTee = legacyPhaseTee.copy(author = "someone-else")
+        assertNull(ModuleUpdateChecker.effectiveUpdateJson(otherPhaseTee))
     }
 }

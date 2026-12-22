@@ -87,5 +87,25 @@ class GitHubUpdateCheckerTest {
         assertTrue(info.isPrerelease)
         assertTrue(info.hasUpdate)
         assertTrue(info.releaseNotes.contains("Fixed & improved"))
+        assertEquals(
+            "https://github.com/basic409/PhaseRoot/releases/download/v0.2.0-beta/PhaseRootManager-v0.2.0-beta-arm64-v8a.apk",
+            info.apkDownloadUrl,
+        )
+    }
+
+    @Test
+    fun candidateUrls_orders_mirrors_and_direct() {
+        val apk = "https://github.com/basic409/PhaseRoot/releases/download/v0.2.0-beta2/PhaseRootManager-v0.2.0-beta2-arm64-v8a.apk"
+        val directFirst = GitHubUpdateChecker.candidateUrls(apk, useMirror = false)
+        assertEquals(
+            listOf(apk, "https://gh-proxy.com/$apk", "https://ghfast.top/$apk"),
+            directFirst,
+        )
+        val mirrorFirst = GitHubUpdateChecker.candidateUrls(apk, useMirror = true)
+        assertEquals(
+            listOf("https://gh-proxy.com/$apk", "https://ghfast.top/$apk", apk),
+            mirrorFirst,
+        )
+        assertEquals(listOf("https://example.com/a.apk"), GitHubUpdateChecker.candidateUrls("https://example.com/a.apk", useMirror = true))
     }
 }

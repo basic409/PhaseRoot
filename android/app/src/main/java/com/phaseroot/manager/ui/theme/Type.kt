@@ -18,34 +18,34 @@ val PhaseRootMonoStyle = TextStyle(
 val PhaseRootMetricStyle = TextStyle(
     fontFamily = FontFamily.SansSerif,
     fontWeight = FontWeight.SemiBold,
-    fontSize = 30.sp,
-    lineHeight = 34.sp,
-    letterSpacing = (-0.8).sp,
+    fontSize = 28.sp,
+    lineHeight = 32.sp,
+    letterSpacing = (-0.6).sp,
     fontFeatureSettings = "tnum",
 )
 
 val PhaseRootHeroTitleStyle = TextStyle(
     fontFamily = FontFamily.SansSerif,
-    fontWeight = FontWeight.Bold,
-    fontSize = 26.sp,
-    lineHeight = 32.sp,
-    letterSpacing = (-0.6).sp,
+    fontWeight = FontWeight.SemiBold,
+    fontSize = 22.sp,
+    lineHeight = 28.sp,
+    letterSpacing = (-0.4).sp,
 )
 
 val PhaseRootTypography = Typography(
     headlineSmall = TextStyle(
         fontFamily = FontFamily.SansSerif,
-        fontWeight = FontWeight.Bold,
-        fontSize = 24.sp,
-        lineHeight = 30.sp,
-        letterSpacing = (-0.5).sp,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 22.sp,
+        lineHeight = 28.sp,
+        letterSpacing = (-0.3).sp,
     ),
     titleMedium = TextStyle(
         fontFamily = FontFamily.SansSerif,
         fontWeight = FontWeight.SemiBold,
         fontSize = 16.sp,
         lineHeight = 22.sp,
-        letterSpacing = (-0.2).sp,
+        letterSpacing = (-0.1).sp,
     ),
     titleSmall = TextStyle(
         fontFamily = FontFamily.SansSerif,
@@ -65,6 +65,13 @@ val PhaseRootTypography = Typography(
         fontSize = 13.sp,
         lineHeight = 18.sp,
     ),
+    labelLarge = TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.Medium,
+        fontSize = 13.sp,
+        lineHeight = 18.sp,
+        fontFeatureSettings = "tnum",
+    ),
     labelMedium = TextStyle(
         fontFamily = FontFamily.SansSerif,
         fontWeight = FontWeight.Medium,
@@ -77,7 +84,7 @@ val PhaseRootTypography = Typography(
         fontWeight = FontWeight.Medium,
         fontSize = 11.sp,
         lineHeight = 14.sp,
-        letterSpacing = 0.2.sp,
+        letterSpacing = 0.1.sp,
         fontFeatureSettings = "tnum",
     ),
 )

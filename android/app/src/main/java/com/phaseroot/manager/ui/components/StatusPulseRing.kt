@@ -50,8 +50,8 @@ enum class KernelRingState {
 }
 
 /**
- * Restrained, precision-lit kernel status medallion:
- * - Soft radial breathing aura (smooth Reverse EaseInOut, zero jarring restart pops)
+ * Monochrome tactical kernel status medallion:
+ * - Soft radial breathing aura (smooth Reverse EaseInOut)
  * - Studio top-rim metallic bevel border
  * - Periodic diagonal liquid-glass specular sheen sweep when ACTIVE
  */
@@ -92,7 +92,6 @@ fun StatusPulseRing(
             null
         }
 
-        // Single 0..1 breath driver instead of two redundant infinite channels.
         val breathState = infiniteTransition?.animateFloat(
             initialValue = 0f,
             targetValue = 1f,
@@ -103,7 +102,6 @@ fun StatusPulseRing(
             label = "aura_breath",
         )
 
-        // Sleep with ZERO frame invalidations between specular sheen sweeps (only animates 850ms every 4.2s).
         val sheenAnim = remember { androidx.compose.animation.core.Animatable(-0.6f) }
         androidx.compose.runtime.LaunchedEffect(isActiveAnimated) {
             if (!isActiveAnimated) {

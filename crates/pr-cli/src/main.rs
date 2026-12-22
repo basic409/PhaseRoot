@@ -2704,12 +2704,13 @@ fn mod_inner(args: &[String]) -> CmdResult {
         "run" => {
             let id = args.get(1).ok_or("expected: mod run <id> [--dir <base>]")?;
             let secrets = load_secrets(args)?;
-            let (pid, out, err) = modules::run_module(&secrets, &dir, id)?;
+            let (exit_code, out, err) = modules::run_module(&secrets, &dir, id)?;
             if has_flag(args, "--json") {
                 println!(
-                    "{{\"id\":\"{}\",\"pid\":{},\"stdout\":\"{}\",\"stderr\":\"{}\"}}",
+                    "{{\"id\":\"{}\",\"exit_code\":{},\"pid\":{},\"stdout\":\"{}\",\"stderr\":\"{}\"}}",
                     id,
-                    pid,
+                    exit_code,
+                    exit_code,
                     policy::json_escape(&out),
                     policy::json_escape(&err)
                 );

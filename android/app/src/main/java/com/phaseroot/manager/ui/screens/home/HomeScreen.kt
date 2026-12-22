@@ -23,6 +23,8 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -77,6 +79,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -97,10 +100,14 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.phaseroot.manager.BuildConfig
 import com.phaseroot.manager.data.model.KernelStatus
 import com.phaseroot.manager.data.model.SelfTestResult
+import com.phaseroot.manager.util.AppUpdatePhase
 import com.phaseroot.manager.util.GitHubUpdateChecker
 import com.phaseroot.manager.util.KernelUpdateState
 import com.phaseroot.manager.ui.components.AnimatedMetricText
+import com.phaseroot.manager.ui.components.AntCard
+import com.phaseroot.manager.ui.components.AntDivider
 import com.phaseroot.manager.ui.components.KernelRingState
+import com.phaseroot.manager.ui.components.MarkdownText
 import com.phaseroot.manager.ui.components.MigrationDialog
 import com.phaseroot.manager.ui.components.PhaseRootMark
 import com.phaseroot.manager.ui.components.PhaseRootPullToRefreshBox
@@ -176,7 +183,10 @@ fun HomeScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 18.dp, vertical = 14.dp),
+                    .padding(
+                        horizontal = if (isExpandedWidth) 18.dp else 16.dp,
+                        vertical = if (isExpandedWidth) 14.dp else 10.dp,
+                    ),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -186,9 +196,11 @@ fun HomeScreen(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = colors.surface1,
-                        border = BorderStroke(1.dp, colors.outlineSubtle),
+                        shape = RoundedCornerShape(10.dp),
+                        color = colors.surface2,
+                        tonalElevation = 0.dp,
+                        shadowElevation = 0.dp,
+                        border = null,
                     ) {
                         Box(
                             modifier = Modifier.size(36.dp),
@@ -215,20 +227,15 @@ fun HomeScreen(
                     val directLabel = if (hasKernelUpdate) "内核更新" else "内核刷写"
                     Surface(
                         onClick = viewModel::openDirectFlashSheet,
-                        shape = RoundedCornerShape(20.dp),
+                        shape = RoundedCornerShape(999.dp),
                         color = if (hasKernelUpdate) {
                             colors.statusDegraded.copy(alpha = 0.14f)
                         } else {
                             colors.surface1
                         },
-                        border = BorderStroke(
-                            1.dp,
-                            if (hasKernelUpdate) {
-                                colors.statusDegraded.copy(alpha = 0.42f)
-                            } else {
-                                colors.outlineSubtle
-                            },
-                        ),
+                        tonalElevation = 0.dp,
+                        shadowElevation = if (hasKernelUpdate) 0.dp else 2.dp,
+                        border = null,
                         modifier = Modifier
                             .height(36.dp)
                             .pressScale()
@@ -262,7 +269,9 @@ fun HomeScreen(
                         onClick = { viewModel.openPowerSheet(postFlash = false) },
                         shape = CircleShape,
                         color = colors.surface1,
-                        border = BorderStroke(1.dp, colors.outlineSubtle),
+                        tonalElevation = 0.dp,
+                        shadowElevation = 2.dp,
+                        border = null,
                         modifier = Modifier
                             .size(36.dp)
                             .pressScale()
@@ -325,25 +334,19 @@ fun HomeScreen(
                             if (appUpdate != null) {
                                 item(key = "app_update_card") {
                                     val ctx = LocalContext.current
-                                    var notesExpanded by remember(appUpdate.tagName) { mutableStateOf(false) }
-                                    val cleanNotes = remember(appUpdate.releaseNotes) {
-                                        appUpdate.releaseNotes.lineSequence()
-                                            .map { it.trim() }
-                                            .filter { it.isNotEmpty() && !it.startsWith("---") && !it.startsWith("```") }
-                                            .map { line ->
-                                                when {
-                                                    line.startsWith("#") -> line.trimStart('#', ' ').replace("**", "")
-                                                    line.startsWith("- ") || line.startsWith("* ") -> "• " + line.drop(2).replace("**", "").replace("`", "")
-                                                    else -> line.replace("**", "").replace("`", "")
-                                                }
-                                            }
-                                            .take(12)
-                                            .toList()
-                                    }
-                                    Surface(
+                                    val notesExpanded = state.appUpdateNotesExpanded
+                                    val dl = state.appUpdateDownload
+                                    val isDownloading = dl.phase == AppUpdatePhase.DOWNLOADING
+                                    val isReadyToInstall = dl.phase == AppUpdatePhase.READY_TO_INSTALL
+                                    val headInteraction = remember { MutableInteractionSource() }
+                                    val headPressed by headInteraction.collectIsPressedAsState()
+                                    val headPressBg by animateColorAsState(
+                                        targetValue = if (headPressed) colors.surface2.copy(alpha = if (colors.isDark) 0.75f else 0.65f) else colors.surface2.copy(alpha = 0f),
+                                        animationSpec = tween(if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else 140),
+                                        label = "app_update_head_press",
+                                    )
+                                    AntCard(
                                         shape = RoundedCornerShape(18.dp),
-                                        color = colors.surface1,
-                                        border = BorderStroke(1.dp, colors.statusActive.copy(alpha = 0.36f)),
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .then(
@@ -359,16 +362,35 @@ fun HomeScreen(
                                             Row(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
-                                                    .clickable { notesExpanded = !notesExpanded },
+                                                    .pressScale(pressedScale = 0.985f)
+                                                    .clip(RoundedCornerShape(14.dp))
+                                                    .drawBehind { drawRect(headPressBg) }
+                                                    .clickable(
+                                                        interactionSource = headInteraction,
+                                                        indication = null,
+                                                        onClick = viewModel::toggleAppUpdateNotes,
+                                                    )
+                                                    .padding(4.dp),
                                                 verticalAlignment = Alignment.CenterVertically,
                                                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                                             ) {
-                                                Icon(
-                                                    imageVector = Icons.Rounded.SystemUpdateAlt,
-                                                    contentDescription = null,
-                                                    tint = colors.statusActive,
-                                                    modifier = Modifier.size(18.dp),
-                                                )
+                                                Surface(
+                                                    shape = RoundedCornerShape(12.dp),
+                                                    color = colors.surface2,
+                                                    tonalElevation = 0.dp,
+                                                    shadowElevation = 0.dp,
+                                                    border = null,
+                                                    modifier = Modifier.size(34.dp),
+                                                ) {
+                                                    Box(contentAlignment = Alignment.Center) {
+                                                        Icon(
+                                                            imageVector = Icons.Rounded.SystemUpdateAlt,
+                                                            contentDescription = null,
+                                                            tint = colors.textPrimary,
+                                                            modifier = Modifier.size(18.dp),
+                                                        )
+                                                    }
+                                                }
                                                 Column(modifier = Modifier.weight(1f)) {
                                                     Text(
                                                         text = "新版本 ${appUpdate.tagName}",
@@ -378,7 +400,7 @@ fun HomeScreen(
                                                     Text(
                                                         text = if (notesExpanded) "点击收起更新日志" else "点击展开更新日志",
                                                         style = MaterialTheme.typography.labelSmall,
-                                                        color = colors.statusActive,
+                                                        color = colors.primaryText,
                                                     )
                                                 }
                                                 Surface(
@@ -404,29 +426,84 @@ fun HomeScreen(
                                             ) {
                                                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                                     Surface(
-                                                        shape = RoundedCornerShape(12.dp),
+                                                        shape = RoundedCornerShape(14.dp),
                                                         color = colors.surface2,
+                                                        tonalElevation = 0.dp,
+                                                        shadowElevation = 0.dp,
+                                                        border = null,
                                                         modifier = Modifier.fillMaxWidth(),
                                                     ) {
-                                                        Column(
+                                                        MarkdownText(
+                                                            markdown = appUpdate.releaseNotes,
                                                             modifier = Modifier.padding(12.dp),
-                                                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                                                        ) {
-                                                            if (cleanNotes.isEmpty()) {
-                                                                Text(
-                                                                    text = "该版本未附带更新说明，可前往发布页查看。",
-                                                                    style = MaterialTheme.typography.bodySmall,
-                                                                    color = colors.textSecondary,
+                                                        )
+                                                    }
+                                                    if (isDownloading) {
+                                                        val pct = dl.progress?.let { (it * 100f).toInt().coerceIn(0, 100) }
+                                                        val progressLabel = if (pct != null) {
+                                                            "正在下载 $pct% · ${formatBytes(dl.downloadedBytes)} / ${formatBytes(dl.totalBytes)}"
+                                                        } else {
+                                                            "正在下载 · ${formatBytes(dl.downloadedBytes)}"
+                                                        }
+                                                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                            Text(
+                                                                text = progressLabel,
+                                                                style = PhaseRootMonoStyle,
+                                                                color = colors.textSecondary,
+                                                            )
+                                                            Box(
+                                                                modifier = Modifier
+                                                                    .fillMaxWidth()
+                                                                    .height(6.dp)
+                                                                    .clip(RoundedCornerShape(999.dp))
+                                                                    .background(colors.surface2),
+                                                            ) {
+                                                                Box(
+                                                                    modifier = Modifier
+                                                                        .fillMaxWidth(dl.progress ?: 0.25f)
+                                                                        .height(6.dp)
+                                                                        .clip(RoundedCornerShape(999.dp))
+                                                                        .background(colors.statusActive),
                                                                 )
-                                                            } else {
-                                                                cleanNotes.forEach { line ->
-                                                                    Text(
-                                                                        text = line,
-                                                                        style = MaterialTheme.typography.bodySmall,
-                                                                        color = colors.textPrimary,
-                                                                    )
-                                                                }
                                                             }
+                                                        }
+                                                    }
+                                                    if (dl.phase == AppUpdatePhase.READY_TO_INSTALL) {
+                                                        Surface(
+                                                            shape = RoundedCornerShape(14.dp),
+                                                            color = colors.statusActive.copy(alpha = 0.12f),
+                                                            tonalElevation = 0.dp,
+                                                            shadowElevation = 0.dp,
+                                                            border = null,
+                                                            modifier = Modifier.fillMaxWidth(),
+                                                        ) {
+                                                            Text(
+                                                                text = if (dl.needsInstallPermission) {
+                                                                    "已下载完成，请在系统页面允许安装未知应用后点击「立即安装」"
+                                                                } else {
+                                                                    "安装包已就绪，点击「立即安装」拉起系统安装器"
+                                                                },
+                                                                style = MaterialTheme.typography.bodySmall,
+                                                                color = colors.statusActive,
+                                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                                            )
+                                                        }
+                                                    }
+                                                    if (dl.phase == AppUpdatePhase.ERROR && !dl.errorMessage.isNullOrBlank()) {
+                                                        Surface(
+                                                            shape = RoundedCornerShape(14.dp),
+                                                            color = colors.statusDanger.copy(alpha = 0.12f),
+                                                            tonalElevation = 0.dp,
+                                                            shadowElevation = 0.dp,
+                                                            border = null,
+                                                            modifier = Modifier.fillMaxWidth(),
+                                                        ) {
+                                                            Text(
+                                                                text = dl.errorMessage,
+                                                                style = MaterialTheme.typography.bodySmall,
+                                                                color = colors.statusDanger,
+                                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                                            )
                                                         }
                                                     }
                                                     Row(
@@ -435,27 +512,54 @@ fun HomeScreen(
                                                     ) {
                                                         androidx.compose.material3.OutlinedButton(
                                                             onClick = {
-                                                                runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(appUpdate.htmlUrl))) }
+                                                                if (isDownloading) {
+                                                                    viewModel.cancelAppUpdateDownload()
+                                                                } else {
+                                                                    runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(appUpdate.htmlUrl))) }
+                                                                }
                                                             },
-                                                            modifier = Modifier.weight(1f).height(42.dp).pressScale(),
-                                                            shape = RoundedCornerShape(12.dp),
+                                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                                                            modifier = Modifier.weight(1f).height(44.dp).pressScale(),
+                                                            shape = RoundedCornerShape(14.dp),
                                                             border = BorderStroke(1.dp, colors.outlineSubtle),
                                                         ) {
-                                                            Text("发布页", style = MaterialTheme.typography.labelMedium)
+                                                            Text(
+                                                                text = if (isDownloading) "取消下载" else "发布页",
+                                                                style = MaterialTheme.typography.labelLarge,
+                                                                color = colors.textPrimary,
+                                                                maxLines = 1,
+                                                                softWrap = false,
+                                                                overflow = TextOverflow.Ellipsis,
+                                                            )
                                                         }
                                                         Button(
                                                             onClick = {
-                                                                val target = GitHubUpdateChecker.resolveDownloadUrl(appUpdate, state.githubMirrorEnabled)
-                                                                runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(target))) }
+                                                                if (isReadyToInstall) {
+                                                                    viewModel.installDownloadedAppUpdate()
+                                                                } else {
+                                                                    viewModel.startAppHotUpdate()
+                                                                }
                                                             },
-                                                            modifier = Modifier.weight(1f).height(42.dp).pressScale(),
-                                                            shape = RoundedCornerShape(12.dp),
+                                                            enabled = !isDownloading,
+                                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                                                            modifier = Modifier.weight(1f).height(44.dp).pressScale(enabled = !isDownloading),
+                                                            shape = RoundedCornerShape(14.dp),
                                                             colors = ButtonDefaults.buttonColors(
                                                                 containerColor = colors.primary,
                                                                 contentColor = colors.onPrimary,
                                                             ),
                                                         ) {
-                                                            Text("下载更新", style = MaterialTheme.typography.labelMedium)
+                                                            Text(
+                                                                text = when {
+                                                                    isDownloading -> "下载中…"
+                                                                    isReadyToInstall -> "立即安装"
+                                                                    else -> "立即更新"
+                                                                },
+                                                                style = MaterialTheme.typography.labelLarge,
+                                                                maxLines = 1,
+                                                                softWrap = false,
+                                                                overflow = TextOverflow.Ellipsis,
+                                                            )
                                                         }
                                                     }
                                                 }
@@ -639,150 +743,117 @@ private fun HeroKernelCard(
         label = "hero_border_color",
     )
 
-    Surface(
-        modifier = modifier
-            .fillMaxWidth()
-            .drawWithContent {
-                drawContent()
-                val strokePx = 1.dp.toPx()
-                val r = 24.dp.toPx()
-                drawRoundRect(
-                    color = borderColorState.value,
-                    cornerRadius = CornerRadius(r, r),
-                    style = Stroke(width = strokePx),
-                )
-            },
-        shape = RoundedCornerShape(24.dp),
-        color = colors.surface1,
-        tonalElevation = 0.dp,
-        shadowElevation = 0.dp,
+    val heroInteraction = remember { MutableInteractionSource() }
+    val heroPressed by heroInteraction.collectIsPressedAsState()
+    val heroPressBg by animateColorAsState(
+        targetValue = if (heroPressed) colors.surface2.copy(alpha = if (colors.isDark) 0.45f else 0.35f) else colors.surface2.copy(alpha = 0f),
+        animationSpec = tween(if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else 140),
+        label = "hero_press_bg",
+    )
+
+    AntCard(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(18.dp),
     ) {
-        val heroAmbientBrush = remember(ambientTint, colors.isDark) {
-            Brush.radialGradient(
-                colors = listOf(
-                    ambientTint.copy(alpha = if (colors.isDark) 0.13f else 0.08f),
-                    Color.Transparent,
-                ),
-                center = Offset(110f, 100f),
-                radius = 440f,
-            )
-        }
-        val heroRimBrush = remember(colors.isDark) {
-            Brush.horizontalGradient(
-                colors = listOf(
-                    Color.Transparent,
-                    Color.White.copy(alpha = if (colors.isDark) 0.12f else 0.65f),
-                    Color.Transparent,
-                ),
-            )
-        }
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(heroAmbientBrush),
+        Column(
+            modifier = Modifier.fillMaxWidth(),
         ) {
-            Box(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(1.dp)
-                    .padding(horizontal = 20.dp)
-                    .background(heroRimBrush)
-                    .align(Alignment.TopCenter),
-            )
-            Column(
-                modifier = Modifier.fillMaxWidth(),
+                    .pressScale(pressedScale = 0.985f)
+                    .clip(RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp, bottomStart = 0.dp, bottomEnd = 0.dp))
+                    .drawBehind { drawRect(heroPressBg) }
+                    .clickable(
+                        interactionSource = heroInteraction,
+                        indication = null,
+                    ) { if (migrationReady) onOpenDirectFlash() else onOpenSetup(0) }
+                    .padding(
+                        start = 16.dp,
+                        end = 16.dp,
+                        top = 16.dp,
+                        bottom = 14.dp,
+                    ),
             ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .pressScale(pressedScale = 0.985f)
-                        .clickable { if (migrationReady) onOpenDirectFlash() else onOpenSetup(0) }
-                        .padding(
-                            start = 18.dp,
-                            end = 18.dp,
-                            top = 18.dp,
-                            bottom = 14.dp,
-                        ),
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        StatusPulseRing(state = ringState, size = 58.dp, animate = ringAnimate)
-                        Spacer(modifier = Modifier.width(14.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            AnimatedContent(
-                                targetState = titleText to subtitleText,
-                                transitionSpec = {
-                                    fadeIn(MotionSpecs.standardTween(200)) togetherWith
-                                        fadeOut(MotionSpecs.standardTween(130))
-                                },
-                                label = "hero_title_subtitle",
-                            ) { (title, subtitle) ->
-                                Column {
-                                    Text(
-                                        text = title,
-                                        style = PhaseRootHeroTitleStyle,
-                                        color = colors.textPrimary,
-                                    )
-                                    Spacer(modifier = Modifier.height(2.dp))
-                                    Text(
-                                        text = subtitle,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = colors.textSecondary,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
+                    StatusPulseRing(state = ringState, size = 50.dp, animate = ringAnimate)
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        AnimatedContent(
+                            targetState = titleText to subtitleText,
+                            transitionSpec = {
+                                fadeIn(MotionSpecs.standardTween(200)) togetherWith
+                                    fadeOut(MotionSpecs.standardTween(130))
+                            },
+                            label = "hero_title_subtitle",
+                        ) { (title, subtitle) ->
+                            Column {
+                                Text(
+                                    text = title,
+                                    style = PhaseRootHeroTitleStyle,
+                                    color = colors.textPrimary,
+                                )
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = subtitle,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.textSecondary,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
                             }
                         }
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Box(
-                            modifier = Modifier
-                                .size(36.dp)
-                                .clip(CircleShape)
-                                .background(colors.surface2),
-                            contentAlignment = Alignment.Center,
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Box(
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(colors.surface2),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ChevronRight,
+                            contentDescription = "打开连接与修补",
+                            tint = colors.textSecondary,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+
+                if (migrationReady) {
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Surface(
+                        onClick = onOpenDirectFlash,
+                        shape = RoundedCornerShape(8.dp),
+                        color = colors.primaryBg,
+                        border = null,
+                        modifier = Modifier.pressScale(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.ChevronRight,
-                                contentDescription = "打开连接与修补",
-                                tint = colors.textPrimary,
-                                modifier = Modifier.size(18.dp),
+                                imageVector = Icons.Rounded.AutoFixHigh,
+                                contentDescription = null,
+                                tint = colors.primaryText,
+                                modifier = Modifier.size(15.dp),
+                            )
+                            Text(
+                                text = "开始内核迁移",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = colors.primaryText,
+                                maxLines = 1,
+                                softWrap = false,
                             )
                         }
                     }
-
-                    if (migrationReady) {
-                        Spacer(modifier = Modifier.height(12.dp))
-                        Surface(
-                            onClick = onOpenDirectFlash,
-                            shape = RoundedCornerShape(12.dp),
-                            color = colors.statusActive.copy(alpha = 0.16f),
-                            border = BorderStroke(1.dp, colors.statusActive.copy(alpha = 0.42f)),
-                            modifier = Modifier.pressScale(),
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.AutoFixHigh,
-                                    contentDescription = null,
-                                    tint = colors.statusActive,
-                                    modifier = Modifier.size(15.dp),
-                                )
-                                Text(
-                                    text = "开始内核迁移",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = colors.statusActive,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                )
-                            }
-                        }
-                    }
+                }
 
                     if (status != null) {
                         Spacer(modifier = Modifier.height(14.dp))
@@ -803,9 +874,11 @@ private fun HeroKernelCard(
                             if (state.bootSlotInfo?.updateState == KernelUpdateState.UPDATE_AVAILABLE) {
                                 Surface(
                                     onClick = onOpenDirectFlash,
-                                    shape = RoundedCornerShape(8.dp),
+                                    shape = RoundedCornerShape(6.dp),
                                     color = colors.statusDegraded.copy(alpha = 0.14f),
-                                    border = BorderStroke(1.dp, colors.statusDegraded.copy(alpha = 0.36f)),
+                                    tonalElevation = 0.dp,
+                                    shadowElevation = 0.dp,
+                                    border = null,
                                     modifier = Modifier.pressScale(),
                                 ) {
                                     Text(
@@ -834,22 +907,32 @@ private fun HeroKernelCard(
                         },
                         label = "partition_hashes_chevron",
                     )
-                    HorizontalDivider(
-                        color = colors.outlineSubtle,
-                        thickness = 1.dp,
-                        modifier = Modifier.padding(horizontal = 18.dp),
+                    AntDivider(
+                        modifier = Modifier.padding(horizontal = 16.dp),
                     )
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(start = 18.dp, end = 18.dp, top = 4.dp, bottom = 14.dp),
                     ) {
+                        val hashInteraction = remember { MutableInteractionSource() }
+                        val hashPressed by hashInteraction.collectIsPressedAsState()
+                        val hashPressBg by animateColorAsState(
+                            targetValue = if (hashPressed) colors.surface2.copy(alpha = if (colors.isDark) 0.65f else 0.55f) else colors.surface2.copy(alpha = 0f),
+                            animationSpec = tween(if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else 140),
+                            label = "partition_hash_press",
+                        )
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .clickable(onClick = onToggleHashes)
-                                .padding(vertical = 10.dp),
+                                .clip(RoundedCornerShape(12.dp))
+                                .drawBehind { drawRect(hashPressBg) }
+                                .clickable(
+                                    interactionSource = hashInteraction,
+                                    indication = null,
+                                    onClick = onToggleHashes,
+                                )
+                                .padding(horizontal = 8.dp, vertical = 10.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
@@ -896,7 +979,6 @@ private fun HeroKernelCard(
             }
         }
     }
-}
 
 @Composable
 private fun BentoMetricsRow(
@@ -952,27 +1034,10 @@ private fun BentoMetricCard(
     modifier: Modifier = Modifier,
 ) {
     val colors = PhaseRootThemeTokens.colors
-    val rimBrush = remember(colors.isDark, colors.outlineSubtle) {
-        if (colors.isDark) {
-            Brush.verticalGradient(
-                listOf(
-                    Color.White.copy(alpha = 0.11f),
-                    colors.outlineSubtle.copy(alpha = 0.50f),
-                )
-            )
-        } else {
-            Brush.verticalGradient(listOf(colors.outlineSubtle, colors.outlineSubtle))
-        }
-    }
-
-    Surface(
+    AntCard(
         onClick = onClick,
         modifier = modifier.pressScale(),
-        shape = RoundedCornerShape(22.dp),
-        color = colors.surface1,
-        border = BorderStroke(1.dp, rimBrush),
-        tonalElevation = 0.dp,
-        shadowElevation = 0.dp,
+        shape = RoundedCornerShape(18.dp),
     ) {
         Column(
             modifier = Modifier
@@ -986,15 +1051,15 @@ private fun BentoMetricCard(
             ) {
                 Box(
                     modifier = Modifier
-                        .size(30.dp)
-                        .clip(RoundedCornerShape(9.dp))
-                        .background(colors.surface2),
+                        .size(32.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(colors.primaryBg),
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
                         imageVector = icon,
                         contentDescription = null,
-                        tint = colors.textPrimary,
+                        tint = colors.primaryText,
                         modifier = Modifier.size(16.dp),
                     )
                 }
@@ -1058,37 +1123,15 @@ private fun DeviceTelemetryCard(
     telemetry: DeviceTelemetry,
 ) {
     val colors = PhaseRootThemeTokens.colors
-    val telemetryRimBrush = remember(colors.isDark) {
-        Brush.horizontalGradient(
-            colors = listOf(
-                Color.Transparent,
-                Color.White.copy(alpha = if (colors.isDark) 0.09f else 0.55f),
-                Color.Transparent,
-            ),
-        )
-    }
-    Surface(
+    AntCard(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(22.dp),
-        color = colors.surface1,
-        border = BorderStroke(1.dp, colors.outlineSubtle),
-        tonalElevation = 0.dp,
-        shadowElevation = 0.dp,
+        shape = RoundedCornerShape(18.dp),
     ) {
-        Box(modifier = Modifier.fillMaxWidth()) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(1.dp)
-                    .padding(horizontal = 20.dp)
-                    .background(telemetryRimBrush)
-                    .align(Alignment.TopCenter),
-            )
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(18.dp),
-            ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+        ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -1104,7 +1147,7 @@ private fun DeviceTelemetryCard(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Surface(
-                        shape = RoundedCornerShape(6.dp),
+                        shape = RoundedCornerShape(999.dp),
                         color = colors.surface2,
                     ) {
                         Text(
@@ -1114,11 +1157,11 @@ private fun DeviceTelemetryCard(
                             maxLines = 1,
                             softWrap = false,
                             overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
                         )
                     }
                     Surface(
-                        shape = RoundedCornerShape(6.dp),
+                        shape = RoundedCornerShape(999.dp),
                         color = colors.surface2,
                     ) {
                         Text(
@@ -1128,14 +1171,14 @@ private fun DeviceTelemetryCard(
                             maxLines = 1,
                             softWrap = false,
                             overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
                         )
                     }
                 }
             }
 
             Spacer(modifier = Modifier.height(12.dp))
-            HorizontalDivider(color = colors.outlineSubtle, thickness = 1.dp)
+            AntDivider()
             Spacer(modifier = Modifier.height(12.dp))
 
             Row(
@@ -1184,7 +1227,6 @@ private fun DeviceTelemetryCard(
                 copyable = true,
                 modifier = Modifier.fillMaxWidth(),
             )
-            }
         }
     }
 }
@@ -1199,6 +1241,7 @@ private fun SpecCell(
     modifier: Modifier = Modifier,
 ) {
     val colors = PhaseRootThemeTokens.colors
+    val reducedMotion = LocalReducedMotion.current
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
     var copied by remember { mutableStateOf(false) }
@@ -1210,19 +1253,31 @@ private fun SpecCell(
         }
     }
 
+    val specInteraction = remember { MutableInteractionSource() }
+    val specPressed by specInteraction.collectIsPressedAsState()
+    val specPressBg by animateColorAsState(
+        targetValue = if (specPressed) colors.surface2.copy(alpha = 0.72f) else colors.surface2.copy(alpha = 0f),
+        animationSpec = tween(if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else 140),
+        label = "spec_copy_press",
+    )
+
     Column(
         modifier = modifier
             .then(
                 if (copyable) {
                     Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable {
+                        .clip(RoundedCornerShape(10.dp))
+                        .drawBehind { drawRect(specPressBg) }
+                        .clickable(
+                            interactionSource = specInteraction,
+                            indication = null,
+                        ) {
                             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                             cm.setPrimaryClip(ClipData.newPlainText(label, value))
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             copied = true
                         }
-                        .padding(vertical = 2.dp)
+                        .padding(horizontal = 6.dp, vertical = 4.dp)
                 } else {
                     Modifier
                 },
@@ -1274,15 +1329,17 @@ private fun StatusBadge(
     tint: Color,
 ) {
     Surface(
-        shape = RoundedCornerShape(8.dp),
-        color = tint.copy(alpha = 0.12f),
-        border = BorderStroke(1.dp, tint.copy(alpha = 0.26f)),
+        shape = RoundedCornerShape(999.dp),
+        color = tint.copy(alpha = 0.14f),
+        tonalElevation = 0.dp,
+        shadowElevation = 0.dp,
+        border = null,
     ) {
         Text(
             text = label,
             style = MaterialTheme.typography.labelMedium,
             color = tint,
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
         )
     }
 }
@@ -1295,6 +1352,14 @@ private fun HashCopyRow(
     val colors = PhaseRootThemeTokens.colors
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
+    val reducedMotion = LocalReducedMotion.current
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val pressBg by animateColorAsState(
+        targetValue = if (pressed) colors.surface2.copy(alpha = 0.72f) else colors.surface2.copy(alpha = 0f),
+        animationSpec = tween(if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else 140),
+        label = "hash_row_press_bg",
+    )
     var copied by remember { mutableStateOf(false) }
 
     LaunchedEffect(copied) {
@@ -1308,9 +1373,13 @@ private fun HashCopyRow(
         modifier = Modifier
             .fillMaxWidth()
             .pressScale(pressedScale = 0.985f)
-            .clip(RoundedCornerShape(12.dp))
+            .clip(RoundedCornerShape(14.dp))
             .background(colors.surface2)
-            .clickable {
+            .drawBehind { drawRect(pressBg) }
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+            ) {
                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 cm.setPrimaryClip(ClipData.newPlainText(label, value))
                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -1351,4 +1420,10 @@ private fun HashCopyRow(
             )
         }
     }
+}
+
+private fun formatBytes(bytes: Long): String {
+    if (bytes <= 0L) return "0 B"
+    val mb = bytes / (1024.0 * 1024.0)
+    return if (mb >= 1.0) String.format("%.1f MB", mb) else String.format("%.0f KB", bytes / 1024.0)
 }

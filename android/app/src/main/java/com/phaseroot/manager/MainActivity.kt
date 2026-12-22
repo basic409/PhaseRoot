@@ -47,6 +47,7 @@ import androidx.compose.material.icons.rounded.Dashboard
 import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Icon
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -159,6 +160,7 @@ private fun PhaseRootRootShell(container: AppContainer) {
                     container.repository,
                     container.bootPatchEngine,
                     container.appContext,
+                    appUpdateManager = container.appUpdateManager,
                 ) as T
                 SuperuserViewModel::class.java -> SuperuserViewModel(
                     container.repository,
@@ -166,7 +168,10 @@ private fun PhaseRootRootShell(container: AppContainer) {
                     container.appIconCache,
                 ) as T
                 ModulesViewModel::class.java -> ModulesViewModel(container.repository, container.appContext) as T
-                SettingsViewModel::class.java -> SettingsViewModel(container.repository) as T
+                SettingsViewModel::class.java -> SettingsViewModel(
+                    container.repository,
+                    appUpdateManager = container.appUpdateManager,
+                ) as T
                 else -> error("Unknown ViewModel class: ${modelClass.name}")
             }
         }
@@ -207,7 +212,7 @@ private fun PhaseRootRootShell(container: AppContainer) {
                     homeVm = homeVm,
                     onSelect = { selectedTabIndex = it.ordinal },
                 )
-                VerticalDivider(color = colors.outlineSubtle, thickness = 1.dp)
+                VerticalDivider(color = colors.divider, thickness = 0.5.dp)
                 Box(
                     modifier = Modifier
                         .weight(1f)
@@ -456,7 +461,6 @@ private fun FloatingCapsuleDock(
         shadowElevation = 0.dp,
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
-            // Subtle top-rim specular bevel for floating hardware-dock depth
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -470,91 +474,93 @@ private fun FloatingCapsuleDock(
                     .fillMaxSize()
                     .padding(4.dp),
             ) {
-            val itemWidth = maxWidth / tabs.size
-            val itemWidthPx = with(LocalDensity.current) { itemWidth.toPx() }
-            val targetOffsetPx = itemWidthPx * selectedTab.ordinal
-            val pillOffsetPxState = animateFloatAsState(
-                targetValue = targetOffsetPx,
-                animationSpec = if (reducedMotion) {
-                    tween(MotionSpecs.REDUCED_FADE_MS)
-                } else {
-                    MotionSpecs.NavPillSpring
-                },
-                label = "dock_sliding_pill_px",
-            )
+                val itemWidth = maxWidth / tabs.size
+                val itemWidthPx = with(LocalDensity.current) { itemWidth.toPx() }
+                val targetOffsetPx = itemWidthPx * selectedTab.ordinal
+                val pillOffsetPxState = animateFloatAsState(
+                    targetValue = targetOffsetPx,
+                    animationSpec = if (reducedMotion) {
+                        tween(MotionSpecs.REDUCED_FADE_MS)
+                    } else {
+                        MotionSpecs.NavPillSpring
+                    },
+                    label = "dock_sliding_pill_px",
+                )
 
-            Box(
-                modifier = Modifier
-                    .width(itemWidth)
-                    .fillMaxHeight()
-                    .graphicsLayer {
-                        val currentPx = pillOffsetPxState.value
-                        translationX = currentPx
-                        if (!reducedMotion && itemWidthPx > 1f) {
-                            val dist = (kotlin.math.abs(targetOffsetPx - currentPx) / itemWidthPx).coerceIn(0f, 1.5f)
-                            val stretch = 1f + dist * 0.05f
-                            val squash = 1f - dist * 0.04f
-                            scaleX = stretch
-                            scaleY = squash
+                Box(
+                    modifier = Modifier
+                        .width(itemWidth)
+                        .fillMaxHeight()
+                        .graphicsLayer {
+                            val currentPx = pillOffsetPxState.value
+                            translationX = currentPx
+                            if (!reducedMotion && itemWidthPx > 1f) {
+                                val dist = (kotlin.math.abs(targetOffsetPx - currentPx) / itemWidthPx).coerceIn(0f, 1.5f)
+                                val stretch = 1f + dist * 0.05f
+                                val squash = 1f - dist * 0.04f
+                                scaleX = stretch
+                                scaleY = squash
+                            }
+                        }
+                        .clip(RoundedCornerShape(26.dp))
+                        .background(colors.primary),
+                )
+
+                Row(modifier = Modifier.fillMaxSize()) {
+                    tabs.forEach { tab ->
+                        val selected = tab == selectedTab
+                        val contentColor by animateColorAsState(
+                            targetValue = if (selected) colors.onPrimary else colors.textSecondary,
+                            animationSpec = tween(if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else 140),
+                            label = "dock_content_color",
+                        )
+                        val iconScaleState = animateFloatAsState(
+                            targetValue = if (selected && !reducedMotion) 1.08f else 1f,
+                            animationSpec = MotionSpecs.TactileSpring,
+                            label = "dock_icon_scale",
+                        )
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight()
+                                .pressScale(pressedScale = 0.94f)
+                                .clip(RoundedCornerShape(25.dp))
+                                .clickable(
+                                    role = Role.Tab,
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                ) {
+                                    if (!selected) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        onSelect(tab)
+                                    }
+                                },
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center,
+                        ) {
+                            Icon(
+                                imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
+                                contentDescription = tab.label,
+                                tint = contentColor,
+                                modifier = Modifier
+                                    .size(19.dp)
+                                    .graphicsLayer {
+                                        val s = iconScaleState.value
+                                        scaleX = s
+                                        scaleY = s
+                                    },
+                            )
+                            Spacer(modifier = Modifier.height(1.dp))
+                            Text(
+                                text = tab.label,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = contentColor,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
                         }
                     }
-                    .clip(RoundedCornerShape(26.dp))
-                    .background(colors.primary),
-            )
-
-            Row(modifier = Modifier.fillMaxSize()) {
-                tabs.forEach { tab ->
-                    val selected = tab == selectedTab
-                    val contentColor by animateColorAsState(
-                        targetValue = if (selected) colors.onPrimary else colors.textSecondary,
-                        animationSpec = tween(if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else 140),
-                        label = "dock_content_color",
-                    )
-                    val iconScaleState = animateFloatAsState(
-                        targetValue = if (selected && !reducedMotion) 1.08f else 1f,
-                        animationSpec = MotionSpecs.TactileSpring,
-                        label = "dock_icon_scale",
-                    )
-                    Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxHeight()
-                            .pressScale(pressedScale = 0.94f)
-                            .clip(RoundedCornerShape(25.dp))
-                            .clickable(
-                                role = Role.Tab,
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
-                            ) {
-                                if (!selected) {
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    onSelect(tab)
-                                }
-                            },
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center,
-                    ) {
-                        Icon(
-                            imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
-                            contentDescription = tab.label,
-                            tint = contentColor,
-                            modifier = Modifier
-                                .size(19.dp)
-                                .graphicsLayer {
-                                    val s = iconScaleState.value
-                                    scaleX = s
-                                    scaleY = s
-                                },
-                        )
-                        Spacer(modifier = Modifier.height(1.dp))
-                        Text(
-                            text = tab.label,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = contentColor,
-                        )
-                    }
                 }
-            }
             }
         }
     }
@@ -586,7 +592,7 @@ private fun PhaseRootNavigationRail(
         Surface(
             shape = RoundedCornerShape(14.dp),
             color = colors.surface2,
-            border = BorderStroke(1.dp, colors.outlineSubtle),
+            border = null,
         ) {
             Box(
                 modifier = Modifier.size(42.dp),
@@ -710,8 +716,8 @@ private fun RailKernelStatusBadge(homeVm: HomeViewModel) {
 
     Surface(
         shape = RoundedCornerShape(14.dp),
-        color = statusColor.copy(alpha = 0.12f),
-        border = BorderStroke(1.dp, statusColor.copy(alpha = 0.30f)),
+        color = statusColor.copy(alpha = 0.14f),
+        border = null,
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(

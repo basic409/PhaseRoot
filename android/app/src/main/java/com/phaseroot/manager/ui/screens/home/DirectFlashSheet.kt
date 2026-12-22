@@ -175,7 +175,7 @@ fun DirectFlashSheet(
         sheetState = sheetState,
         containerColor = colors.surface1,
         contentColor = colors.textPrimary,
-        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+        shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),
     ) {
         Column(
             modifier = Modifier

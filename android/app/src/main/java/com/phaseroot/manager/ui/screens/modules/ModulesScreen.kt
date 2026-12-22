@@ -54,6 +54,7 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.Inventory2
+import androidx.compose.material.icons.rounded.NorthEast
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Stop
@@ -92,6 +93,9 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.phaseroot.manager.ui.components.AntCard
+import com.phaseroot.manager.ui.components.AntDivider
+import com.phaseroot.manager.ui.components.MarkdownText
 import com.phaseroot.manager.ui.components.PhaseRootPullToRefreshBox
 import com.phaseroot.manager.ui.components.PhaseRootSegmentedControl
 import com.phaseroot.manager.ui.components.PhaseRootSnackbarHost
@@ -121,6 +125,7 @@ fun ModulesScreen(
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val colors = PhaseRootThemeTokens.colors
     val reducedMotion = LocalReducedMotion.current
+    val tabVisible = LocalTabVisible.current
     val snackbarHostState = remember { SnackbarHostState() }
     val zipPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) viewModel.previewZip(uri)
@@ -157,6 +162,12 @@ fun ModulesScreen(
         viewModel.clearSnackbar()
     }
 
+    LaunchedEffect(tabVisible, state.items.size) {
+        if (tabVisible && state.items.isNotEmpty()) {
+            viewModel.checkModuleUpdatesIfStale()
+        }
+    }
+
     Scaffold(
         modifier = modifier.fillMaxSize(),
         containerColor = colors.surface0,
@@ -175,7 +186,10 @@ fun ModulesScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 14.dp),
+                    .padding(
+                        horizontal = if (isExpandedWidth) 20.dp else 16.dp,
+                        vertical = if (isExpandedWidth) 14.dp else 12.dp,
+                    ),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -188,11 +202,11 @@ fun ModulesScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    if (state.items.any { !it.module.updateJson.isNullOrBlank() }) {
+                    if (state.items.any { ModuleUpdateChecker.effectiveUpdateJson(it.module) != null }) {
                         IconButton(
-                            onClick = viewModel::checkModuleUpdates,
+                            onClick = { viewModel.checkModuleUpdates(manual = true) },
                             enabled = !state.isCheckingUpdates,
-                            modifier = Modifier.size(44.dp),
+                            modifier = Modifier.size(38.dp),
                         ) {
                             if (state.isCheckingUpdates) {
                                 CircularProgressIndicator(
@@ -215,9 +229,9 @@ fun ModulesScreen(
                         enabled = !state.isInspectingZip,
                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
                         modifier = Modifier
-                            .height(44.dp)
+                            .height(38.dp)
                             .pressScale(enabled = !state.isInspectingZip),
-                        shape = RoundedCornerShape(14.dp),
+                        shape = RoundedCornerShape(999.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = colors.primary,
                             contentColor = colors.onPrimary,
@@ -480,7 +494,7 @@ fun ModulesScreen(
             sheetState = removeSheetState,
             containerColor = colors.surface1,
             contentColor = colors.textPrimary,
-            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+            shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),
         ) {
             Column(
                 modifier = Modifier
@@ -570,7 +584,7 @@ fun ModulesScreen(
             sheetState = sheetState,
             containerColor = colors.surface1,
             contentColor = colors.textPrimary,
-            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+            shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),
         ) {
             Column(
                 modifier = Modifier
@@ -607,7 +621,7 @@ fun ModulesScreen(
                     Spacer(modifier = Modifier.width(8.dp))
                     val compatColor = if (preview.installable) colors.statusActive else colors.statusDanger
                     Surface(
-                        shape = RoundedCornerShape(8.dp),
+                        shape = RoundedCornerShape(999.dp),
                         color = compatColor.copy(alpha = 0.14f),
                         border = BorderStroke(1.dp, compatColor.copy(alpha = 0.35f)),
                     ) {
@@ -714,7 +728,7 @@ fun ModulesScreen(
             sheetState = updateSheetState,
             containerColor = colors.surface1,
             contentColor = colors.textPrimary,
-            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+            shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),
         ) {
             Column(
                 modifier = Modifier
@@ -731,23 +745,30 @@ fun ModulesScreen(
                         style = MaterialTheme.typography.titleMedium,
                         color = colors.textPrimary,
                     )
-                    Text(
-                        text = "当前 v${upd.currentVersion} → 最新 v${upd.latestVersion}",
-                        style = PhaseRootMonoStyle,
-                        color = colors.textSecondary,
-                    )
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = colors.statusActive.copy(alpha = if (colors.isDark) 0.16f else 0.12f),
+                        tonalElevation = 0.dp,
+                        shadowElevation = 0.dp,
+                        border = null,
+                    ) {
+                        Text(
+                            text = "v${upd.currentVersion} → v${upd.latestVersion}",
+                            style = PhaseRootMonoStyle,
+                            color = colors.statusActive,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        )
+                    }
                 }
                 if (upd.changelog.isNotBlank()) {
                     Surface(
-                        shape = RoundedCornerShape(14.dp),
+                        shape = RoundedCornerShape(16.dp),
                         color = colors.surface2,
-                        border = BorderStroke(1.dp, colors.outlineSubtle),
+                        border = null,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Text(
-                            text = upd.changelog,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = colors.textPrimary,
+                        MarkdownText(
+                            markdown = upd.changelog,
                             modifier = Modifier.padding(14.dp),
                         )
                     }
@@ -823,7 +844,7 @@ fun ModulesScreen(
             sheetState = sheetState,
             containerColor = colors.surface1,
             contentColor = colors.textPrimary,
-            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+            shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),
         ) {
             Column(
                 modifier = Modifier
@@ -969,39 +990,16 @@ private fun ModuleCard(
     val reducedMotion = LocalReducedMotion.current
     val mod = item.module
 
-    val borderColorState = animateColorAsState(
-        targetValue = when {
-            mod.running -> colors.statusActive.copy(alpha = 0.42f)
-            mod.enabled -> colors.outlineSubtle
-            else -> colors.outlineSubtle.copy(alpha = 0.7f)
-        },
-        animationSpec = tween(if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else MotionSpecs.STATUS_COLOR_MS),
-        label = "module_border_color",
-    )
-
-    Surface(
+    AntCard(
         modifier = Modifier
             .fillMaxWidth()
-            .horizontalShake(item.shakeCount)
-            .drawWithContent {
-                drawContent()
-                val strokePx = 1.dp.toPx()
-                val r = 22.dp.toPx()
-                drawRoundRect(
-                    color = borderColorState.value,
-                    cornerRadius = CornerRadius(r, r),
-                    style = Stroke(width = strokePx),
-                )
-            },
-        shape = RoundedCornerShape(22.dp),
-        color = colors.surface1,
-        tonalElevation = 0.dp,
-        shadowElevation = 0.dp,
+            .horizontalShake(item.shakeCount),
+        shape = RoundedCornerShape(18.dp),
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(18.dp),
+                .padding(16.dp),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1025,7 +1023,40 @@ private fun ModuleCard(
                             text = "v${mod.version}",
                             style = PhaseRootMonoStyle,
                             color = colors.statusMuted,
+                            maxLines = 1,
+                            softWrap = false,
                         )
+                        if (updateInfo != null) {
+                            Surface(
+                                onClick = onUpdateClick,
+                                shape = RoundedCornerShape(999.dp),
+                                color = colors.statusActive.copy(alpha = if (colors.isDark) 0.16f else 0.12f),
+                                tonalElevation = 0.dp,
+                                shadowElevation = 0.dp,
+                                border = null,
+                                modifier = Modifier.pressScale(),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Text(
+                                        text = "有新版本",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = colors.statusActive,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                    Icon(
+                                        imageVector = Icons.Rounded.NorthEast,
+                                        contentDescription = "查看更新",
+                                        tint = colors.statusActive,
+                                        modifier = Modifier.size(12.dp),
+                                    )
+                                }
+                            }
+                        }
                     }
                     Spacer(modifier = Modifier.height(2.dp))
                     Text(
@@ -1055,48 +1086,7 @@ private fun ModuleCard(
 
             mod.unsupportedRequirement?.let { requirement ->
                 Spacer(modifier = Modifier.height(6.dp))
-                Text("运行时不支持 $requirement", style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
-            }
-
-            updateInfo?.let { upd ->
-                Spacer(modifier = Modifier.height(10.dp))
-                Surface(
-                    onClick = onUpdateClick,
-                    shape = RoundedCornerShape(12.dp),
-                    color = colors.primary.copy(alpha = 0.14f),
-                    border = BorderStroke(1.dp, colors.primary.copy(alpha = 0.38f)),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 9.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(7.dp)
-                                    .clip(CircleShape)
-                                    .background(colors.primary),
-                            )
-                            Text(
-                                text = "发现新版本 v${upd.latestVersion}",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = colors.primary,
-                            )
-                        }
-                        Text(
-                            text = "查看更新",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = colors.primary,
-                        )
-                    }
-                }
+                Text("运行时不支持 $requirement", style = MaterialTheme.typography.bodySmall, color = colors.statusDanger)
             }
 
             AnimatedVisibility(
@@ -1119,11 +1109,14 @@ private fun ModuleCard(
             ) {
                 if (mod.isDaemon) {
                     Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = if (mod.running) colors.statusActive.copy(alpha = 0.14f) else colors.surface2,
+                        shape = RoundedCornerShape(999.dp),
+                        color = if (mod.running) colors.statusActive.copy(alpha = if (colors.isDark) 0.18f else 0.11f) else colors.surface2,
+                        tonalElevation = 0.dp,
+                        shadowElevation = 0.dp,
+                        border = null,
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(5.dp),
                         ) {
@@ -1134,7 +1127,12 @@ private fun ModuleCard(
                                 )
                             }
                             Text(
-                                text = if (mod.running) "运行中 · PID ${mod.pid ?: "?"}" else if (mod.autostart) "守护 · 开机自启" else "守护进程",
+                                text = when {
+                                    mod.running -> "运行中 · PID ${mod.pid ?: "?"}"
+                                    mod.enabled && mod.autostart -> "已停止 · 开机自启"
+                                    mod.enabled -> "已停止"
+                                    else -> "已禁用"
+                                },
                                 style = PhaseRootMonoStyle,
                                 color = if (mod.running) colors.statusActive else colors.textSecondary,
                             )
@@ -1142,11 +1140,14 @@ private fun ModuleCard(
                     }
                 }
                 Surface(
-                    shape = RoundedCornerShape(8.dp),
+                    shape = RoundedCornerShape(999.dp),
                     color = colors.surface2,
+                    tonalElevation = 0.dp,
+                    shadowElevation = 0.dp,
+                    border = null,
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Icon(
@@ -1166,10 +1167,9 @@ private fun ModuleCard(
             }
 
             Spacer(modifier = Modifier.height(12.dp))
-            HorizontalDivider(color = colors.outlineSubtle, thickness = 1.dp)
+            AntDivider()
             Spacer(modifier = Modifier.height(10.dp))
 
-            // Dedicated, uncluttered action bar
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -1182,22 +1182,25 @@ private fun ModuleCard(
                     if (mod.hasWebroot) {
                         OutlinedButton(
                             onClick = onWebUi,
-                            shape = RoundedCornerShape(10.dp),
+                            shape = RoundedCornerShape(12.dp),
                             border = BorderStroke(1.dp, colors.outlineSubtle),
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                             modifier = Modifier
-                                .height(36.dp)
+                                .height(38.dp)
                                 .pressScale(),
                         ) {
-                            Text("WebUI", style = MaterialTheme.typography.labelMedium)
+                            Text("WebUI", style = MaterialTheme.typography.labelMedium, color = colors.textPrimary)
                         }
                     }
                     Surface(
                         onClick = onLogs,
-                        shape = RoundedCornerShape(10.dp),
+                        shape = RoundedCornerShape(12.dp),
                         color = colors.surface2,
+                        tonalElevation = 0.dp,
+                        shadowElevation = 0.dp,
+                        border = null,
                         modifier = Modifier
-                            .size(36.dp)
+                            .size(38.dp)
                             .pressScale(),
                     ) {
                         Box(contentAlignment = Alignment.Center) {
@@ -1205,7 +1208,7 @@ private fun ModuleCard(
                                 imageVector = Icons.Rounded.Description,
                                 contentDescription = "查看模块日志",
                                 tint = colors.textSecondary,
-                                modifier = Modifier.size(17.dp),
+                                modifier = Modifier.size(18.dp),
                             )
                         }
                     }
@@ -1213,10 +1216,13 @@ private fun ModuleCard(
                         Surface(
                             onClick = onRemove,
                             enabled = allowRemoval && item.canRemove(),
-                            shape = RoundedCornerShape(10.dp),
+                            shape = RoundedCornerShape(12.dp),
                             color = colors.surface2,
+                            tonalElevation = 0.dp,
+                            shadowElevation = 0.dp,
+                            border = null,
                             modifier = Modifier
-                                .size(36.dp)
+                                .size(38.dp)
                                 .pressScale(enabled = allowRemoval && item.canRemove()),
                         ) {
                             Box(contentAlignment = Alignment.Center) {
@@ -1231,7 +1237,7 @@ private fun ModuleCard(
                                         imageVector = Icons.Rounded.DeleteOutline,
                                         contentDescription = "卸载模块 ${mod.name}",
                                         tint = if (allowRemoval && item.canRemove()) colors.statusDanger else colors.statusMuted,
-                                        modifier = Modifier.size(17.dp),
+                                        modifier = Modifier.size(18.dp),
                                     )
                                 }
                             }
@@ -1241,20 +1247,21 @@ private fun ModuleCard(
 
                 val isStopAction = mod.isDaemon && mod.running
                 val canPress = !item.isRemoving && !item.isRunning && (isStopAction || mod.enabled)
+                val stopBg = colors.statusDanger.copy(alpha = if (colors.isDark) 0.18f else 0.10f)
                 val btnContainerColor by animateColorAsState(
-                    targetValue = if (isStopAction) colors.statusDanger else colors.primary,
-                    animationSpec = tween(if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else 180),
+                    targetValue = if (isStopAction) stopBg else colors.primary,
+                    animationSpec = tween(if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else 160),
                     label = "mod_btn_bg",
                 )
                 val btnContentColor by animateColorAsState(
-                    targetValue = if (isStopAction) Color.White else colors.onPrimary,
-                    animationSpec = tween(if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else 180),
+                    targetValue = if (isStopAction) colors.statusDanger else colors.onPrimary,
+                    animationSpec = tween(if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else 160),
                     label = "mod_btn_fg",
                 )
                 Button(
                     onClick = { if (isStopAction) onStop() else onRun() },
                     enabled = canPress,
-                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 0.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
                     modifier = Modifier
                         .height(38.dp)
                         .pressScale(enabled = canPress),
@@ -1277,7 +1284,7 @@ private fun ModuleCard(
                             CircularProgressIndicator(
                                 modifier = Modifier.size(15.dp),
                                 strokeWidth = 2.dp,
-                                color = if (isStopAction) Color.White else colors.onPrimary,
+                                color = if (isStopAction) colors.statusDanger else colors.onPrimary,
                             )
                         } else {
                             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1375,13 +1382,11 @@ private fun ModulesMessageCard(
     onCtaClick: () -> Unit,
 ) {
     val colors = PhaseRootThemeTokens.colors
-    Surface(
+    AntCard(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp),
-        shape = RoundedCornerShape(22.dp),
-        color = colors.surface1,
-        border = BorderStroke(1.dp, colors.outlineSubtle),
+        shape = RoundedCornerShape(18.dp),
     ) {
         Column(
             modifier = Modifier
@@ -1410,13 +1415,13 @@ private fun ModulesMessageCard(
             Spacer(modifier = Modifier.height(16.dp))
             Button(
                 onClick = onCtaClick,
-                shape = RoundedCornerShape(14.dp),
+                shape = RoundedCornerShape(8.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = colors.primary,
                     contentColor = colors.onPrimary,
                 ),
                 modifier = Modifier
-                    .height(44.dp)
+                    .height(38.dp)
                     .pressScale(),
             ) {
                 Text(text = ctaLabel)

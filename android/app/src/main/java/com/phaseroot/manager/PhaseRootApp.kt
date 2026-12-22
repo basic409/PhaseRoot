@@ -11,6 +11,7 @@ import com.phaseroot.manager.data.model.BridgeResult
 import com.phaseroot.manager.data.repo.PhaseRootRepository
 import com.phaseroot.manager.util.AppIconCache
 import com.phaseroot.manager.util.AppPackageLoader
+import com.phaseroot.manager.util.AppUpdateManager
 import com.phaseroot.manager.util.BootPatchEngine
 
 class AppContainer(application: Application) {
@@ -49,6 +50,7 @@ class AppContainer(application: Application) {
     )
     val appIconCache: AppIconCache = AppIconCache(application)
     val bootPatchEngine: BootPatchEngine = BootPatchEngine(application)
+    val appUpdateManager: AppUpdateManager = AppUpdateManager(application)
 }
 
 class PhaseRootApp : Application() {

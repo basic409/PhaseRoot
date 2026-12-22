@@ -4,11 +4,13 @@ package com.phaseroot.manager.util
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.drawable.AdaptiveIconDrawable
 import android.graphics.drawable.Drawable
 import android.util.LruCache
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.roundToInt
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
@@ -54,7 +56,7 @@ class AppIconCache(
             val bitmap = withContext(iconDispatcher) {
                 cache.get(packageName) ?: runCatching {
                     val drawable = context.packageManager.getApplicationIcon(packageName)
-                    drawable.toBitmapOrNull(sizePx)?.asImageBitmap()?.also { img ->
+                    renderDrawableToBitmap(drawable, sizePx)?.asImageBitmap()?.also { img ->
                         // Warm GPU texture upload off the main thread so first scroll frame never stalls.
                         img.prepareToDraw()
                     }
@@ -87,12 +89,47 @@ class AppIconCache(
         }
     }
 
-    private fun Drawable.toBitmapOrNull(sizePx: Int): Bitmap? = runCatching {
-        val safeSize = sizePx.coerceIn(48, 192)
-        val bmp = Bitmap.createBitmap(safeSize, safeSize, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(bmp)
-        setBounds(0, 0, canvas.width, canvas.height)
-        draw(canvas)
-        bmp
-    }.getOrNull()
+    companion object {
+        /**
+         * Safely clones and renders a PackageManager Drawable into a square ARGB_8888 bitmap.
+         * - Clones via constantState.newDrawable().mutate() so shared PackageManager drawable state
+         *   is never mutated across concurrent icon loads.
+         * - Draws AdaptiveIconDrawable background/foreground layers with 25% bleed so transparent
+         *   cutout corners are filled instead of showing the surface behind the icon.
+         * - Preserves aspect ratio for non-square legacy icons instead of stretching them.
+         */
+        fun renderDrawableToBitmap(drawable: Drawable, sizePx: Int): Bitmap? = runCatching {
+            val safeSize = sizePx.coerceIn(48, 192)
+            val copy = (drawable.constantState?.newDrawable()?.mutate() ?: drawable.mutate())
+            val bmp = Bitmap.createBitmap(safeSize, safeSize, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bmp)
+            if (copy is AdaptiveIconDrawable) {
+                val inset = (safeSize * 0.25f).roundToInt()
+                val bounds = android.graphics.Rect(-inset, -inset, safeSize + inset, safeSize + inset)
+                copy.background?.let { bg ->
+                    bg.setBounds(bounds)
+                    bg.draw(canvas)
+                }
+                copy.foreground?.let { fg ->
+                    fg.setBounds(bounds)
+                    fg.draw(canvas)
+                }
+            } else {
+                val iw = copy.intrinsicWidth
+                val ih = copy.intrinsicHeight
+                if (iw > 0 && ih > 0 && iw != ih) {
+                    val scale = safeSize.toFloat() / maxOf(iw, ih).toFloat()
+                    val dw = (iw * scale).roundToInt().coerceAtLeast(1)
+                    val dh = (ih * scale).roundToInt().coerceAtLeast(1)
+                    val left = (safeSize - dw) / 2
+                    val top = (safeSize - dh) / 2
+                    copy.setBounds(left, top, left + dw, top + dh)
+                } else {
+                    copy.setBounds(0, 0, safeSize, safeSize)
+                }
+                copy.draw(canvas)
+            }
+            bmp
+        }.getOrNull()
+    }
 }

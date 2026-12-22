@@ -18,7 +18,9 @@ import com.phaseroot.manager.util.BootImageMetadata
 import com.phaseroot.manager.util.BootPatchEngine
 import com.phaseroot.manager.util.BootSlotInfo
 import com.phaseroot.manager.util.DirectRootChannel
+import com.phaseroot.manager.util.AppUpdateDownloadState
 import com.phaseroot.manager.util.AppUpdateInfo
+import com.phaseroot.manager.util.AppUpdateManager
 import com.phaseroot.manager.util.GitHubUpdateChecker
 import com.phaseroot.manager.util.RebootMode
 import com.phaseroot.manager.util.UpdateCheckResult
@@ -142,6 +144,8 @@ data class HomeUiState(
     // GitHub release update check
     val appUpdateInfo: AppUpdateInfo? = null,
     val appUpdateDismissed: Boolean = false,
+    val appUpdateNotesExpanded: Boolean = false,
+    val appUpdateDownload: AppUpdateDownloadState = AppUpdateDownloadState(),
     val showAppUpdateSheet: Boolean = false,
     val githubMirrorEnabled: Boolean = false,
 )
@@ -150,6 +154,7 @@ class HomeViewModel(
     private val repository: PhaseRootRepository,
     private val patchEngine: BootPatchEngine,
     private val appContext: Context,
+    private val appUpdateManager: AppUpdateManager? = null,
     private val directFlasher: BootDirectFlasher = BootDirectFlasher(appContext),
 ) : ViewModel() {
 
@@ -189,7 +194,20 @@ class HomeViewModel(
                 runCatching { GitHubUpdateChecker.checkLatestRelease(useMirror = useMirror) }.getOrNull()
             }
             if (result is UpdateCheckResult.Success && result.info.hasUpdate) {
+                appUpdateManager?.publishUpdateInfo(result.info)
                 _uiState.update { it.copy(appUpdateInfo = result.info) }
+            }
+        }
+        viewModelScope.launch {
+            appUpdateManager?.latestUpdate?.collect { info ->
+                if (info != null) {
+                    _uiState.update { it.copy(appUpdateInfo = info) }
+                }
+            }
+        }
+        viewModelScope.launch {
+            appUpdateManager?.downloadState?.collect { dl ->
+                _uiState.update { it.copy(appUpdateDownload = dl) }
             }
         }
         viewModelScope.launch {
@@ -1086,6 +1104,28 @@ class HomeViewModel(
 
     fun dismissAppUpdateBanner() {
         _uiState.update { it.copy(appUpdateDismissed = true) }
+    }
+
+    fun toggleAppUpdateNotes() {
+        _uiState.update { it.copy(appUpdateNotesExpanded = !it.appUpdateNotesExpanded) }
+    }
+
+    fun startAppHotUpdate() {
+        val info = _uiState.value.appUpdateInfo ?: return
+        val useMirror = repository.appPreferences.value.githubMirrorEnabled
+        appUpdateManager?.downloadAndInstall(info, useMirror = useMirror)
+    }
+
+    fun installDownloadedAppUpdate() {
+        appUpdateManager?.installCachedApk()
+    }
+
+    fun cancelAppUpdateDownload() {
+        appUpdateManager?.cancelDownload()
+    }
+
+    fun clearAppUpdateError() {
+        appUpdateManager?.clearError()
     }
 
     fun setGithubMirrorEnabled(enabled: Boolean) {

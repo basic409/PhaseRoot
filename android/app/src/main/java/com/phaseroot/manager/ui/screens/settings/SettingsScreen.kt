@@ -60,16 +60,22 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.phaseroot.manager.BuildConfig
 import com.phaseroot.manager.data.bridge.ClientEnrollmentKey
 import com.phaseroot.manager.data.model.ThemeMode
+import com.phaseroot.manager.ui.components.AntCard
+import com.phaseroot.manager.ui.components.AntDivider
+import com.phaseroot.manager.ui.components.MarkdownText
 import com.phaseroot.manager.ui.components.PhaseRootMark
 import com.phaseroot.manager.ui.components.PhaseRootSegmentedControl
+import com.phaseroot.manager.util.AppUpdatePhase
 import com.phaseroot.manager.util.GitHubUpdateChecker
 import com.phaseroot.manager.ui.components.PhaseRootSnackbarHost
 import com.phaseroot.manager.ui.components.PhaseRootSwitch
@@ -178,7 +184,10 @@ fun SettingsScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 14.dp),
+                    .padding(
+                        horizontal = if (isExpandedWidth) 20.dp else 16.dp,
+                        vertical = if (isExpandedWidth) 14.dp else 12.dp,
+                    ),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
@@ -215,7 +224,7 @@ fun SettingsScreen(
                             onSelect = { viewModel.setThemeMode(orderedModes[it]) },
                         )
                         Spacer(modifier = Modifier.height(14.dp))
-                        HorizontalDivider(color = colors.outlineSubtle, thickness = 1.dp)
+                        AntDivider()
                         Spacer(modifier = Modifier.height(10.dp))
                         SettingToggleRow(
                             title = "减弱动效",
@@ -297,7 +306,7 @@ fun SettingsScreen(
                                     .fillMaxWidth()
                                     .height(40.dp)
                                     .pressScale(),
-                                shape = RoundedCornerShape(12.dp),
+                                shape = RoundedCornerShape(14.dp),
                                 border = BorderStroke(1.dp, colors.outlineSubtle),
                             ) {
                                 Text("重新对齐属性", style = MaterialTheme.typography.labelMedium)
@@ -326,7 +335,7 @@ fun SettingsScreen(
                             }
                             OutlinedButton(
                                 onClick = { exportClientKey.launch("phaseroot-client-public.pem") },
-                                shape = RoundedCornerShape(10.dp),
+                                shape = RoundedCornerShape(14.dp),
                                 border = BorderStroke(1.dp, colors.outlineSubtle),
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
                                 modifier = Modifier
@@ -350,7 +359,7 @@ fun SettingsScreen(
                             onCheckedChange = viewModel::setGithubMirrorEnabled,
                         )
                         Spacer(modifier = Modifier.height(12.dp))
-                        HorizontalDivider(color = colors.outlineSubtle, thickness = 1.dp)
+                        AntDivider()
                         Spacer(modifier = Modifier.height(12.dp))
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -379,7 +388,7 @@ fun SettingsScreen(
                             Button(
                                 onClick = viewModel::checkForUpdates,
                                 enabled = !state.isCheckingUpdate,
-                                shape = RoundedCornerShape(12.dp),
+                                shape = RoundedCornerShape(999.dp),
                                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
                                 modifier = Modifier.pressScale(enabled = !state.isCheckingUpdate),
                             ) {
@@ -397,50 +406,102 @@ fun SettingsScreen(
                             }
                         }
                         state.updateCheckResult?.takeIf { it.hasUpdate }?.let { info ->
-                            val noteLines = remember(info.releaseNotes) {
-                                info.releaseNotes.lineSequence()
-                                    .map { it.trim() }
-                                    .filter { it.isNotEmpty() && !it.startsWith("---") && !it.startsWith("```") }
-                                    .map { line ->
-                                        when {
-                                            line.startsWith("#") -> line.trimStart('#', ' ').replace("**", "")
-                                            line.startsWith("- ") || line.startsWith("* ") -> "• " + line.drop(2).replace("**", "").replace("`", "")
-                                            else -> line.replace("**", "").replace("`", "")
-                                        }
-                                    }
-                                    .take(12)
-                                    .toList()
-                            }
+                            val dl = state.updateDownload
+                            val isDownloading = dl.phase == AppUpdatePhase.DOWNLOADING
+                            val isReadyToInstall = dl.phase == AppUpdatePhase.READY_TO_INSTALL
                             Spacer(modifier = Modifier.height(12.dp))
                             Surface(
-                                shape = RoundedCornerShape(12.dp),
+                                shape = RoundedCornerShape(14.dp),
                                 color = colors.surface2,
+                                tonalElevation = 0.dp,
+                                shadowElevation = 0.dp,
+                                border = null,
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
                                 Column(
                                     modifier = Modifier.padding(12.dp),
-                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
                                     Text(
                                         text = "${info.tagName} 更新日志",
                                         style = MaterialTheme.typography.labelMedium,
                                         color = colors.statusActive,
                                     )
-                                    if (noteLines.isEmpty()) {
-                                        Text(
-                                            text = "该版本未附带更新说明，可前往发布页查看。",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = colors.textSecondary,
+                                    MarkdownText(
+                                        markdown = info.releaseNotes,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                }
+                            }
+                            if (isDownloading) {
+                                val pct = dl.progress?.let { (it * 100f).toInt().coerceIn(0, 100) }
+                                val progressLabel = if (pct != null) {
+                                    "正在下载 $pct% · ${formatSettingsBytes(dl.downloadedBytes)} / ${formatSettingsBytes(dl.totalBytes)}"
+                                } else {
+                                    "正在下载 · ${formatSettingsBytes(dl.downloadedBytes)}"
+                                }
+                                Spacer(modifier = Modifier.height(10.dp))
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(
+                                        text = progressLabel,
+                                        style = PhaseRootMonoStyle,
+                                        color = colors.textSecondary,
+                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(6.dp)
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .background(colors.surface1),
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth(dl.progress ?: 0.25f)
+                                                .height(6.dp)
+                                                .clip(RoundedCornerShape(999.dp))
+                                                .background(colors.statusActive),
                                         )
-                                    } else {
-                                        noteLines.forEach { line ->
-                                            Text(
-                                                text = line,
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = colors.textPrimary,
-                                            )
-                                        }
                                     }
+                                }
+                            }
+                            if (dl.phase == AppUpdatePhase.READY_TO_INSTALL) {
+                                Spacer(modifier = Modifier.height(10.dp))
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = colors.statusActive.copy(alpha = 0.12f),
+                                    tonalElevation = 0.dp,
+                                    shadowElevation = 0.dp,
+                                    border = null,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text(
+                                        text = if (dl.needsInstallPermission) {
+                                            "已下载完成，请在系统页面允许安装未知应用后点击「立即安装」"
+                                        } else {
+                                            "安装包已就绪，点击「立即安装」拉起系统安装器"
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = colors.statusActive,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                    )
+                                }
+                            }
+                            if (dl.phase == AppUpdatePhase.ERROR && !dl.errorMessage.isNullOrBlank()) {
+                                Spacer(modifier = Modifier.height(10.dp))
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = colors.statusDanger.copy(alpha = 0.12f),
+                                    tonalElevation = 0.dp,
+                                    shadowElevation = 0.dp,
+                                    border = null,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text(
+                                        text = dl.errorMessage,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = colors.statusDanger,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                    )
                                 }
                             }
                             Spacer(modifier = Modifier.height(10.dp))
@@ -450,23 +511,50 @@ fun SettingsScreen(
                             ) {
                                 androidx.compose.material3.OutlinedButton(
                                     onClick = {
-                                        runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(info.htmlUrl))) }
+                                        if (isDownloading) {
+                                            viewModel.cancelAppUpdateDownload()
+                                        } else {
+                                            runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(info.htmlUrl))) }
+                                        }
                                     },
-                                    modifier = Modifier.weight(1f).height(42.dp).pressScale(),
-                                    shape = RoundedCornerShape(12.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                                    modifier = Modifier.weight(1f).height(44.dp).pressScale(),
+                                    shape = RoundedCornerShape(14.dp),
                                     border = BorderStroke(1.dp, colors.outlineSubtle),
                                 ) {
-                                    Text("发布页", style = MaterialTheme.typography.labelMedium)
+                                    Text(
+                                        text = if (isDownloading) "取消下载" else "发布页",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = colors.textPrimary,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
                                 }
                                 Button(
                                     onClick = {
-                                        val target = GitHubUpdateChecker.resolveDownloadUrl(info, state.appPreferences.githubMirrorEnabled)
-                                        runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(target))) }
+                                        if (isReadyToInstall) {
+                                            viewModel.installDownloadedAppUpdate()
+                                        } else {
+                                            viewModel.startAppHotUpdate()
+                                        }
                                     },
-                                    modifier = Modifier.weight(1f).height(42.dp).pressScale(),
-                                    shape = RoundedCornerShape(12.dp),
+                                    enabled = !isDownloading,
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                                    modifier = Modifier.weight(1f).height(44.dp).pressScale(enabled = !isDownloading),
+                                    shape = RoundedCornerShape(14.dp),
                                 ) {
-                                    Text("下载 ${info.tagName}", style = MaterialTheme.typography.labelMedium)
+                                    Text(
+                                        text = when {
+                                            isDownloading -> "下载中…"
+                                            isReadyToInstall -> "立即安装"
+                                            else -> "立即更新"
+                                        },
+                                        style = MaterialTheme.typography.labelLarge,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
                                 }
                             }
                         }
@@ -476,11 +564,15 @@ fun SettingsScreen(
 
             item(key = "about_entry") {
                 StaggeredEntrance(index = 4, animate = !entranceSettled) {
-                    Surface(
-                        onClick = { showAboutScreen = true },
-                        shape = RoundedCornerShape(22.dp),
-                        color = colors.surface1,
-                        border = BorderStroke(1.dp, colors.outlineSubtle),
+                    val aboutInteraction = remember { MutableInteractionSource() }
+                    val aboutPressed by aboutInteraction.collectIsPressedAsState()
+                    val aboutPressBg by animateColorAsState(
+                        targetValue = if (aboutPressed) colors.surface2.copy(alpha = 0.65f) else colors.surface2.copy(alpha = 0f),
+                        animationSpec = tween(if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else 140),
+                        label = "about_entry_press_bg",
+                    )
+                    AntCard(
+                        shape = RoundedCornerShape(18.dp),
                         modifier = Modifier
                             .fillMaxWidth()
                             .pressScale(pressedScale = 0.985f),
@@ -488,6 +580,11 @@ fun SettingsScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .drawBehind { drawRect(aboutPressBg) }
+                                .clickable(
+                                    interactionSource = aboutInteraction,
+                                    indication = null,
+                                ) { showAboutScreen = true }
                                 .padding(horizontal = 16.dp, vertical = 14.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -495,7 +592,9 @@ fun SettingsScreen(
                             Surface(
                                 shape = RoundedCornerShape(12.dp),
                                 color = colors.surface2,
-                                border = BorderStroke(1.dp, colors.outlineSubtle),
+                                tonalElevation = 0.dp,
+                                shadowElevation = 0.dp,
+                                border = null,
                                 modifier = Modifier.size(40.dp),
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
@@ -539,39 +638,19 @@ private fun SettingsGroup(
     content: @Composable () -> Unit,
 ) {
     val colors = PhaseRootThemeTokens.colors
-    val reducedMotion = LocalReducedMotion.current
-    val rimBrush = remember(colors.isDark, colors.outlineSubtle) {
-        if (colors.isDark) {
-            androidx.compose.ui.graphics.Brush.verticalGradient(
-                listOf(
-                    androidx.compose.ui.graphics.Color.White.copy(alpha = 0.09f),
-                    colors.outlineSubtle.copy(alpha = 0.55f),
-                ),
-            )
-        } else {
-            androidx.compose.ui.graphics.Brush.verticalGradient(listOf(colors.outlineSubtle, colors.outlineSubtle))
-        }
-    }
     Column(modifier = Modifier.fillMaxWidth()) {
         Text(
             text = title,
             style = MaterialTheme.typography.labelMedium,
             color = colors.textSecondary,
-            modifier = Modifier.padding(start = 6.dp, bottom = 8.dp),
+            modifier = Modifier.padding(start = 4.dp, bottom = 8.dp),
         )
-        Surface(
+        AntCard(
             modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(22.dp),
-            color = colors.surface1,
-            border = BorderStroke(1.dp, rimBrush),
-            tonalElevation = 0.dp,
-            shadowElevation = 0.dp,
+            shape = RoundedCornerShape(18.dp),
+            contentPadding = PaddingValues(16.dp),
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(18.dp),
-            ) {
+            Column(modifier = Modifier.fillMaxWidth()) {
                 content()
             }
         }
@@ -592,8 +671,8 @@ private fun SettingToggleRow(
     val haptic = LocalHapticFeedback.current
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
-    val pressBg by animateColorAsState(
-        targetValue = if (isPressed && !isBusy) colors.surface2.copy(alpha = 0.7f) else androidx.compose.ui.graphics.Color.Transparent,
+    val pressBgState = animateColorAsState(
+        targetValue = if (isPressed && !isBusy) colors.surface2.copy(alpha = 0.72f) else colors.surface2.copy(alpha = 0f),
         animationSpec = tween(if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else 140),
         label = "setting_row_press_bg",
     )
@@ -601,7 +680,7 @@ private fun SettingToggleRow(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
-            .background(pressBg)
+            .drawBehind { drawRect(pressBgState.value) }
             .clickable(
                 enabled = !isBusy,
                 interactionSource = interactionSource,
@@ -660,4 +739,10 @@ private fun SettingToggleRow(
             contentDescriptionText = title,
         )
     }
+}
+
+private fun formatSettingsBytes(bytes: Long): String {
+    if (bytes <= 0L) return "0 B"
+    val mb = bytes / (1024.0 * 1024.0)
+    return if (mb >= 1.0) String.format("%.1f MB", mb) else String.format("%.0f KB", bytes / 1024.0)
 }

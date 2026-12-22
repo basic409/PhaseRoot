@@ -15,6 +15,8 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -23,6 +25,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -63,6 +66,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -104,7 +108,7 @@ fun CapConfigSheet(
         sheetState = sheetState,
         containerColor = colors.surface1,
         contentColor = colors.textPrimary,
-        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+        shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),
     ) {
         CapConfigContent(
             item = item,
@@ -122,8 +126,9 @@ fun CapConfigSheet(
             onRemove = onRemove,
             modifier = Modifier
                 .navigationBarsPadding()
+                .imePadding()
                 .padding(horizontal = if (isCompact) 16.dp else 20.dp)
-                .padding(bottom = 24.dp),
+                .padding(bottom = 28.dp),
         )
     }
 }
@@ -397,13 +402,24 @@ fun CapConfigContent(
             HorizontalDivider(color = colors.outlineSubtle, thickness = 1.dp)
             Spacer(modifier = Modifier.height(6.dp))
 
+            val capsRowInteraction = remember { MutableInteractionSource() }
+            val capsRowPressed by capsRowInteraction.collectIsPressedAsState()
+            val capsRowPressBg by animateColorAsState(
+                targetValue = if (capsRowPressed) colors.surface2.copy(alpha = 0.72f) else colors.surface2.copy(alpha = 0f),
+                animationSpec = tween(if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else 140),
+                label = "caps_row_press_bg",
+            )
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
+                    .clip(RoundedCornerShape(12.dp))
+                    .drawBehind { drawRect(capsRowPressBg) }
                     .pressScale(pressedScale = 0.985f)
-                    .clickable { showCapsDetail = !showCapsDetail }
-                    .padding(vertical = 10.dp),
+                    .clickable(
+                        interactionSource = capsRowInteraction,
+                        indication = null,
+                    ) { showCapsDetail = !showCapsDetail }
+                    .padding(horizontal = 8.dp, vertical = 10.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -767,7 +783,7 @@ private fun PresetChip(
                 scaleY = chipScale
             }
             .pressScale(pressedScale = 0.95f),
-        shape = RoundedCornerShape(10.dp),
+        shape = RoundedCornerShape(999.dp),
         color = bgColor,
         border = BorderStroke(1.dp, borderColor),
     ) {

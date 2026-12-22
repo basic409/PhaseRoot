@@ -1645,14 +1645,46 @@ fn configure_mod_env(cmd: &mut Command, mod_dir: &Path) {
     }
 }
 
+enum ProcStatRead {
+    Present(char, String),
+    Gone,
+    Unreadable,
+}
+
+fn read_proc_stat(pid: u32) -> ProcStatRead {
+    match fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(raw) => {
+            let Some(rparen) = raw.rfind(')') else {
+                return ProcStatRead::Unreadable;
+            };
+            let Some(rest) = raw.get(rparen + 2..) else {
+                return ProcStatRead::Unreadable;
+            };
+            let mut fields = rest.split_whitespace();
+            let Some(state) = fields.next().and_then(|s| s.chars().next()) else {
+                return ProcStatRead::Unreadable;
+            };
+            let Some(start_time) = fields.nth(18) else {
+                return ProcStatRead::Unreadable;
+            };
+            ProcStatRead::Present(state, start_time.to_string())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if Path::new("/proc/self/stat").is_file() {
+                ProcStatRead::Gone
+            } else {
+                ProcStatRead::Unreadable
+            }
+        }
+        Err(_) => ProcStatRead::Unreadable,
+    }
+}
+
 fn read_proc_starttime(pid: u32) -> Option<(char, String)> {
-    let raw = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let rparen = raw.rfind(')')?;
-    let rest = raw.get(rparen + 2..)?;
-    let mut fields = rest.split_whitespace();
-    let state = fields.next()?.chars().next()?;
-    let start_time = fields.nth(18)?.to_string(); // field 22 (after state = index 2 -> nth(18) = index 21)
-    Some((state, start_time))
+    match read_proc_stat(pid) {
+        ProcStatRead::Present(state, st) => Some((state, st)),
+        _ => None,
+    }
 }
 
 pub fn module_runtime(base_dir: &Path, id: &str) -> ModuleRuntime {
@@ -1680,39 +1712,49 @@ pub fn module_runtime(base_dir: &Path, id: &str) -> ModuleRuntime {
     };
     let expected_st = fs::read_to_string(run_dir.join("starttime"))
         .ok()
-        .map(|s| s.trim().to_string());
-    let Some((state, live_st)) = read_proc_starttime(pid) else {
-        // The pid file exists but /proc cannot be read: the process may be alive and simply
-        // unobservable. Report "unknown" so callers keep the record instead of deleting files.
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    // A missing starttime cannot prove identity; stay "unknown" so callers keep the record.
+    let Some(want_st) = expected_st else {
         return ModuleRuntime {
             running: false,
             pid: None,
             unknown: true,
         };
     };
-    // A missing starttime cannot prove identity; a mismatch means the pid was reused.
-    let st_ok = match expected_st.as_deref() {
-        Some(want) => want == live_st,
-        None => false,
-    };
-    if !st_ok {
-        return ModuleRuntime {
-            running: false,
-            pid: None,
-            unknown: true,
-        };
-    }
-    if state == 'Z' || state == 'X' {
-        return ModuleRuntime {
+    match read_proc_stat(pid) {
+        ProcStatRead::Gone => ModuleRuntime {
             running: false,
             pid: None,
             unknown: false,
-        };
-    }
-    ModuleRuntime {
-        running: true,
-        pid: Some(pid),
-        unknown: false,
+        },
+        ProcStatRead::Unreadable => ModuleRuntime {
+            running: false,
+            pid: None,
+            unknown: true,
+        },
+        ProcStatRead::Present(state, live_st) => {
+            // A mismatch means the pid was reused, so the original daemon is confirmed gone.
+            if want_st != live_st {
+                return ModuleRuntime {
+                    running: false,
+                    pid: None,
+                    unknown: false,
+                };
+            }
+            if state == 'Z' || state == 'X' {
+                return ModuleRuntime {
+                    running: false,
+                    pid: None,
+                    unknown: false,
+                };
+            }
+            ModuleRuntime {
+                running: true,
+                pid: Some(pid),
+                unknown: false,
+            }
+        }
     }
 }
 
@@ -2257,7 +2299,7 @@ pub fn stop_module(base_dir: &Path, id: &str) -> Result<bool, String> {
     if rc != 0 && rc != -3 {
         return Err(format!("kill({pid}, SIGTERM) failed: {rc}"));
     }
-    for _ in 0..20 {
+    for _ in 0..30 {
         if !module_runtime(base_dir, id).running {
             break;
         }
@@ -2267,7 +2309,12 @@ pub fn stop_module(base_dir: &Path, id: &str) -> Result<bool, String> {
         let _ = unsafe {
             raw_syscall6(SYS_KILL, pid as usize, 9 /* SIGKILL */, 0, 0, 0, 0)
         };
-        thread::sleep(Duration::from_millis(50));
+        for _ in 0..6 {
+            if !module_runtime(base_dir, id).running {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
     }
     // Only clear the record after observing the process gone; "unknown" keeps it.
     let after = module_runtime(base_dir, id);
@@ -4087,6 +4134,28 @@ mod compatibility_tests {
         let rt = module_runtime(&dir, "demo");
         assert!(!rt.running, "unproven identity is not \"running\"");
         assert!(rt.unknown, "unproven identity must stay unknown");
+        assert_eq!(rt.pid, None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dead_pid_with_starttime_is_exited_not_unknown() {
+        if !Path::new("/proc/self/stat").is_file() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("pr-mod-runtime-dead-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let module = dir.join("demo");
+        fs::create_dir_all(module.join("run")).unwrap();
+        fs::write(module.join("module.prop"), "id=demo\nname=demo\n").unwrap();
+        fs::write(module.join("run/pid"), "4194300\n").unwrap();
+        fs::write(module.join("run/starttime"), "7894245\n").unwrap();
+        let rt = module_runtime(&dir, "demo");
+        assert!(!rt.running);
+        assert!(
+            !rt.unknown,
+            "gone process with recorded starttime must not be unknown"
+        );
         assert_eq!(rt.pid, None);
         let _ = fs::remove_dir_all(&dir);
     }

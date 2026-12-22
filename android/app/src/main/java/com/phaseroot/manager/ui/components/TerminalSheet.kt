@@ -110,7 +110,7 @@ fun TerminalSheet(
         sheetState = sheetState,
         containerColor = colors.surface2,
         contentColor = colors.textPrimary,
-        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+        shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),
     ) {
         val contentModifier = if (reducedMotion) {
             Modifier.fillMaxWidth()
@@ -165,9 +165,9 @@ fun TerminalSheet(
                     else -> colors.statusDanger
                 }
                 Surface(
-                    shape = RoundedCornerShape(8.dp),
+                    shape = RoundedCornerShape(6.dp),
                     color = badgeColor.copy(alpha = 0.16f),
-                    border = BorderStroke(1.dp, badgeColor.copy(alpha = 0.45f)),
+                    border = null,
                 ) {
                     Text(
                         text = data.exitCode?.let { "exit $it" } ?: "无退出码",
@@ -187,22 +187,17 @@ fun TerminalSheet(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 val wrapBg by animateColorAsState(
-                    targetValue = if (wrapLines) colors.primary.copy(alpha = 0.14f) else colors.surface1,
+                    targetValue = if (wrapLines) colors.primaryBg else colors.surface1,
                     animationSpec = tween(if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else 160),
                     label = "wrap_bg",
                 )
-                val wrapBorder by animateColorAsState(
-                    targetValue = if (wrapLines) colors.primary.copy(alpha = 0.35f) else colors.outlineSubtle,
-                    animationSpec = tween(if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else 160),
-                    label = "wrap_border",
-                )
                 Surface(
-                    shape = RoundedCornerShape(10.dp),
+                    shape = RoundedCornerShape(6.dp),
                     color = wrapBg,
-                    border = BorderStroke(1.dp, wrapBorder),
+                    border = null,
                     modifier = Modifier
                         .pressScale(pressedScale = 0.96f)
-                        .clip(RoundedCornerShape(10.dp))
+                        .clip(RoundedCornerShape(6.dp))
                         .clickable {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             wrapLines = !wrapLines

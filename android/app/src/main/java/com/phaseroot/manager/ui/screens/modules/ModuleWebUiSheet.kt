@@ -3,9 +3,7 @@ package com.phaseroot.manager.ui.screens.modules
 
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
-import android.graphics.Canvas
 import android.graphics.Color as AndroidColor
-import android.graphics.drawable.Drawable
 import android.net.Uri
 import android.util.LruCache
 import android.view.ViewGroup
@@ -56,6 +54,7 @@ import com.phaseroot.manager.data.model.ExecResult
 import com.phaseroot.manager.data.model.L0Module
 import com.phaseroot.manager.data.repo.PhaseRootRepository
 import com.phaseroot.manager.ui.theme.PhaseRootThemeTokens
+import com.phaseroot.manager.util.AppIconCache
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -443,12 +442,8 @@ private val iconCache = LruCache<String, ByteArray>(128)
 private fun renderAppIconPng(context: android.content.Context, pkg: String): ByteArray? {
     iconCache.get(pkg)?.let { return it }
     return try {
-        val drawable: Drawable = context.packageManager.getApplicationIcon(pkg)
-        val size = 96
-        val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(bmp)
-        drawable.setBounds(0, 0, size, size)
-        drawable.draw(canvas)
+        val drawable = context.packageManager.getApplicationIcon(pkg)
+        val bmp = AppIconCache.renderDrawableToBitmap(drawable, 96) ?: return null
         val out = ByteArrayOutputStream()
         bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
         bmp.recycle()

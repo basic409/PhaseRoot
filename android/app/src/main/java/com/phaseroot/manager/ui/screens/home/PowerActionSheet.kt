@@ -51,6 +51,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -98,7 +99,7 @@ fun PowerActionSheet(
         sheetState = sheetState,
         containerColor = colors.surface1,
         contentColor = colors.textPrimary,
-        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+        shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),
     ) {
         Column(
             modifier = Modifier
@@ -116,9 +117,9 @@ fun PowerActionSheet(
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Surface(
-                    shape = RoundedCornerShape(12.dp),
+                    shape = RoundedCornerShape(8.dp),
                     color = accent.copy(alpha = 0.14f),
-                    border = BorderStroke(1.dp, accent.copy(alpha = 0.32f)),
+                    border = null,
                 ) {
                     Box(
                         modifier = Modifier.size(40.dp),
@@ -152,9 +153,9 @@ fun PowerActionSheet(
                 }
                 if (postFlash) {
                     Surface(
-                        shape = RoundedCornerShape(999.dp),
+                        shape = RoundedCornerShape(6.dp),
                         color = colors.statusActive.copy(alpha = 0.14f),
-                        border = BorderStroke(1.dp, colors.statusActive.copy(alpha = 0.34f)),
+                        border = null,
                     ) {
                         Row(
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
@@ -180,12 +181,12 @@ fun PowerActionSheet(
             // Primary Normal Reboot Card
             val isNormalSelected = selectedMode == RebootMode.NORMAL
             val normalBorder by animateColorAsState(
-                targetValue = if (isNormalSelected) accent.copy(alpha = 0.55f) else colors.outlineSubtle,
+                targetValue = if (isNormalSelected) accent.copy(alpha = 0.90f) else Color.Transparent,
                 animationSpec = tween(if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else 160),
                 label = "power_normal_border",
             )
             val normalBg by animateColorAsState(
-                targetValue = if (isNormalSelected) accent.copy(alpha = if (colors.isDark) 0.12f else 0.08f) else colors.surface2,
+                targetValue = if (isNormalSelected) colors.primaryBg else colors.surface2,
                 animationSpec = tween(if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else 160),
                 label = "power_normal_bg",
             )
@@ -194,9 +195,9 @@ fun PowerActionSheet(
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     onSelectRebootMode(RebootMode.NORMAL)
                 },
-                shape = RoundedCornerShape(16.dp),
+                shape = RoundedCornerShape(8.dp),
                 color = normalBg,
-                border = BorderStroke(1.dp, normalBorder),
+                border = if (isNormalSelected) BorderStroke(1.5.dp, accent) else null,
                 modifier = Modifier
                     .fillMaxWidth()
                     .pressScale(),
@@ -265,13 +266,8 @@ fun PowerActionSheet(
                     ) {
                         rowModes.forEach { item ->
                             val selected = selectedMode == item.mode
-                            val tileBorder by animateColorAsState(
-                                targetValue = if (selected) accent.copy(alpha = 0.55f) else colors.outlineSubtle,
-                                animationSpec = tween(if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else 150),
-                                label = "power_mode_border_${item.mode.name}",
-                            )
                             val tileBg by animateColorAsState(
-                                targetValue = if (selected) accent.copy(alpha = if (colors.isDark) 0.12f else 0.08f) else colors.surface2,
+                                targetValue = if (selected) colors.primaryBg else colors.surface2,
                                 animationSpec = tween(if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else 150),
                                 label = "power_mode_bg_${item.mode.name}",
                             )
@@ -280,9 +276,9 @@ fun PowerActionSheet(
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     onSelectRebootMode(item.mode)
                                 },
-                                shape = RoundedCornerShape(16.dp),
+                                shape = RoundedCornerShape(8.dp),
                                 color = tileBg,
-                                border = BorderStroke(1.dp, tileBorder),
+                                border = if (selected) BorderStroke(1.5.dp, accent) else null,
                                 modifier = Modifier
                                     .weight(1f)
                                     .fillMaxHeight()
@@ -348,9 +344,9 @@ fun PowerActionSheet(
             // Clean Action Area (no redundant nested container)
             if (!state.directRootAvailable) {
                 Surface(
-                    shape = RoundedCornerShape(14.dp),
+                    shape = RoundedCornerShape(8.dp),
                     color = colors.surface2,
-                    border = BorderStroke(1.dp, colors.outlineSubtle),
+                    border = null,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Row(

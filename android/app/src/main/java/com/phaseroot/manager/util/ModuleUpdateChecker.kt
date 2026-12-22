@@ -29,6 +29,25 @@ data class ParsedModuleUpdateManifest(
  */
 object ModuleUpdateChecker {
     private const val DEFAULT_MIRROR = "https://gh-proxy.com/"
+    private val MIRROR_PREFIXES = listOf("https://gh-proxy.com/", "https://ghfast.top/")
+    private const val PHASETEE_DEFAULT_UPDATE_JSON =
+        "https://raw.githubusercontent.com/basic409/PhaseTEE/main/update.json"
+
+    /**
+     * Returns the effective update manifest URL for a module.
+     * Uses the module's own `updateJson` when present; older PhaseTEE builds (v1.0.0 and earlier)
+     * published before `updateJson` existed fall back to the official PhaseTEE manifest.
+     */
+    fun effectiveUpdateJson(module: L0Module): String? {
+        val declared = module.updateJson?.trim()?.takeIf {
+            it.startsWith("https://") || it.startsWith("http://")
+        }
+        if (declared != null) return declared
+        if (module.id == "phasetee" && module.author.contains("basic409", ignoreCase = true)) {
+            return PHASETEE_DEFAULT_UPDATE_JSON
+        }
+        return null
+    }
 
     fun resolveUrl(url: String, useMirror: Boolean, mirrorPrefix: String = DEFAULT_MIRROR): String {
         if (!useMirror) return url
@@ -36,6 +55,18 @@ object ModuleUpdateChecker {
         if (trimmed.isEmpty() || url.startsWith(trimmed)) return url
         if (!(url.startsWith("https://github.com/") || url.startsWith("https://raw.githubusercontent.com/"))) return url
         return trimmed + url
+    }
+
+    internal fun candidateUrls(url: String, useMirror: Boolean): List<String> {
+        if (!(url.startsWith("https://github.com/") || url.startsWith("https://raw.githubusercontent.com/"))) {
+            return listOf(url)
+        }
+        val mirrors = MIRROR_PREFIXES.map { resolveUrl(url, useMirror = true, mirrorPrefix = it) }
+        return if (useMirror) {
+            (mirrors + url).distinct()
+        } else {
+            (listOf(url) + mirrors).distinct()
+        }
     }
 
     fun parseManifest(rawJson: String): ParsedModuleUpdateManifest? {
@@ -69,12 +100,11 @@ object ModuleUpdateChecker {
         module: L0Module,
         useMirror: Boolean = false,
     ): ModuleUpdateInfo? {
-        val manifestUrl = module.updateJson?.trim()?.takeIf { it.startsWith("https://") || it.startsWith("http://") }
-            ?: return null
+        val manifestUrl = effectiveUpdateJson(module) ?: return null
         val rawJson = fetchText(manifestUrl, useMirror) ?: return null
         val parsed = parseManifest(rawJson) ?: return null
         val notes = if (parsed.changelog.startsWith("https://") || parsed.changelog.startsWith("http://")) {
-            fetchText(parsed.changelog, useMirror) ?: parsed.changelog
+            fetchText(parsed.changelog, useMirror) ?: ""
         } else {
             parsed.changelog
         }
@@ -92,17 +122,15 @@ object ModuleUpdateChecker {
     }
 
     private fun fetchText(url: String, useMirror: Boolean): String? {
-        val directUrl = resolveUrl(url, useMirror = false)
-        val mirrorUrl = resolveUrl(url, useMirror = true)
-        val candidates = if (useMirror && mirrorUrl != directUrl) listOf(mirrorUrl, directUrl) else listOf(directUrl)
+        val candidates = candidateUrls(url, useMirror)
         for (target in candidates) {
             var conn: HttpURLConnection? = null
             try {
                 conn = (URL(target).openConnection() as HttpURLConnection).apply {
                     requestMethod = "GET"
                     instanceFollowRedirects = true
-                    connectTimeout = 6000
-                    readTimeout = 6000
+                    connectTimeout = 4500
+                    readTimeout = 4500
                     setRequestProperty("User-Agent", "PhaseRootManager/${com.phaseroot.manager.BuildConfig.VERSION_NAME}")
                 }
                 if (conn.responseCode in 200..299) {

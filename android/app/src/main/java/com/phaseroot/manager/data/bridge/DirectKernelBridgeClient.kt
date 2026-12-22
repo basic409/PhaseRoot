@@ -2495,9 +2495,18 @@ class DirectKernelBridgeClient(
                 if (rc != 0) {
                     BridgeResult.Error("EIO", stderr.ifBlank { "模块运行失败 ($rc)" })
                 } else {
-                    val response = JSONObject(stdout)
+                    val jsonLine = stdout.lineSequence().map { it.trim() }.lastOrNull { it.startsWith("{") } ?: stdout.trim()
+                    val response = JSONObject(jsonLine)
+                    val exitCode = if (response.has("exit_code")) {
+                        response.getInt("exit_code")
+                    } else {
+                        response.optInt("pid", 0)
+                    }
                     BridgeResult.Success(ModuleRunResult(
-                        id, response.getInt("exit_code"), response.getString("stdout"), response.getString("stderr"),
+                        id,
+                        exitCode,
+                        response.optString("stdout", ""),
+                        response.optString("stderr", ""),
                     ))
                 }
             }.getOrElse { BridgeResult.Error("EIO", it.message ?: "模块执行异常") }
@@ -2579,7 +2588,9 @@ class DirectKernelBridgeClient(
             }.getOrNull()
             if (cliStop != null) {
                 return@withContext if (cliStop.first == 0) {
-                    val stopped = cliStop.second.contains("\"stopped\":true")
+                    val jsonLine = cliStop.second.lineSequence().map { it.trim() }.lastOrNull { it.startsWith("{") } ?: cliStop.second.trim()
+                    val stopped = runCatching { JSONObject(jsonLine).optBoolean("stopped", false) }
+                        .getOrDefault(cliStop.second.contains("\"stopped\":true"))
                     BridgeResult.Success(stopped)
                 } else {
                     BridgeResult.Error("EIO", cliStop.third.ifBlank { "停止守护模块失败 (${cliStop.first})" })

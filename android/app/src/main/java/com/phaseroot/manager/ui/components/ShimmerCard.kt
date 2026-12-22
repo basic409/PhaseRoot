@@ -44,7 +44,7 @@ import com.phaseroot.manager.ui.motion.MotionSpecs
 import com.phaseroot.manager.ui.theme.PhaseRootThemeTokens
 import kotlinx.coroutines.delay
 
-private val ShimmerCardShape = RoundedCornerShape(20.dp)
+private val ShimmerCardShape = RoundedCornerShape(12.dp)
 private val ShimmerAvatarShape = RoundedCornerShape(10.dp)
 private val ShimmerBarShape = RoundedCornerShape(6.dp)
 
@@ -86,13 +86,9 @@ fun ShimmerCard(
         listOf(baseColor, highlightColor, baseColor)
     }
 
-    Surface(
+    AntCard(
         modifier = modifier.fillMaxWidth(),
         shape = ShimmerCardShape,
-        color = colors.surface1,
-        border = BorderStroke(1.dp, colors.outlineSubtle),
-        tonalElevation = 0.dp,
-        shadowElevation = 0.dp,
     ) {
         Row(
             modifier = Modifier

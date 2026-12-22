@@ -24,10 +24,16 @@ import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -83,6 +89,7 @@ class ModulesViewModel(
     private val packageLibrary = ModulePackageLibrary(File(app.noBackupFilesDir, "module-packages"), app.cacheDir)
     private var pendingZip: Uri? = null
     private var refreshGeneration = 0L
+    private var lastUpdateCheckAtMs = 0L
     private val _uiState = MutableStateFlow(ModulesUiState())
     val uiState: StateFlow<ModulesUiState> = _uiState.asStateFlow()
 
@@ -91,6 +98,15 @@ class ModulesViewModel(
             repository.bridgeConfig.collectLatest {
                 refresh()
             }
+        }
+        viewModelScope.launch {
+            repository.appPreferences
+                .map { it.githubMirrorEnabled }
+                .distinctUntilChanged()
+                .drop(1)
+                .collect {
+                    checkModuleUpdates(manual = false)
+                }
         }
     }
 
@@ -117,8 +133,19 @@ class ModulesViewModel(
         val preview = _uiState.value.zipPreview ?: return
         packageAction("无法读取或解压模块包") {
             val result = withContext(Dispatchers.IO) {
+                val wasRunning = _uiState.value.items.firstOrNull { it.module.id == preview.metadata.id }?.module?.running == true
+                if (wasRunning) {
+                    when (val stopRes = repository.stopModule(preview.metadata.id)) {
+                        is BridgeResult.Error -> return@withContext BridgeResult.Error(stopRes.code, "更新前停止模块失败：${stopRes.message}")
+                        is BridgeResult.Success -> Unit
+                    }
+                }
                 openZip(uri).use { packageLibrary.save(it, preview.sha256) }
-                installPackage(preview.sha256)
+                val installRes = installPackage(preview.sha256)
+                if (installRes is BridgeResult.Success && wasRunning) {
+                    repository.runModule(preview.metadata.id)
+                }
+                installRes
             }
             if (result is BridgeResult.Success) {
                 pendingZip = null
@@ -259,20 +286,87 @@ class ModulesViewModel(
         val current = _uiState.value.items.firstOrNull { it.module.id == item.module.id } ?: return
         if (current.isRemoving || current.isRunning) return
         val id = item.module.id
-        updateModule(id) { it.copy(module = it.module.copy(enabled = newEnabled)) }
+        val prevEnabled = current.module.enabled
+        val isDaemon = current.module.isDaemon
+        val wasRunning = current.module.running
+        updateModule(id) {
+            it.copy(
+                isRunning = true,
+                module = it.module.copy(enabled = newEnabled),
+            )
+        }
         viewModelScope.launch {
-            when (val res = repository.toggleModule(id, newEnabled)) {
-                is BridgeResult.Success -> {
-                    updateModule(id) { it.copy(module = it.module.copy(enabled = res.data)) }
-                }
-                is BridgeResult.Error -> {
-                    updateModule(id) {
-                        it.copy(
-                            module = it.module.copy(enabled = item.module.enabled),
-                            shakeCount = it.shakeCount + 1,
-                        )
+            if (!newEnabled) {
+                if (isDaemon && wasRunning) {
+                    val stopRes = repository.stopModule(id)
+                    if (stopRes is BridgeResult.Error) {
+                        updateModule(id) {
+                            it.copy(
+                                isRunning = false,
+                                module = it.module.copy(enabled = prevEnabled),
+                                shakeCount = it.shakeCount + 1,
+                            )
+                        }
+                        _uiState.update { it.copy(snackbarMessage = "停止模块失败：${stopRes.message}") }
+                        return@launch
                     }
-                    _uiState.update { it.copy(snackbarMessage = res.message) }
+                }
+                when (val res = repository.toggleModule(id, false)) {
+                    is BridgeResult.Success -> {
+                        updateModule(id) {
+                            it.copy(
+                                isRunning = false,
+                                module = it.module.copy(enabled = res.data, running = false, pid = null),
+                            )
+                        }
+                        refresh()
+                    }
+                    is BridgeResult.Error -> {
+                        updateModule(id) {
+                            it.copy(
+                                isRunning = false,
+                                module = it.module.copy(enabled = prevEnabled),
+                                shakeCount = it.shakeCount + 1,
+                            )
+                        }
+                        _uiState.update { it.copy(snackbarMessage = res.message) }
+                        refresh()
+                    }
+                }
+            } else {
+                when (val res = repository.toggleModule(id, true)) {
+                    is BridgeResult.Success -> {
+                        updateModule(id) { it.copy(module = it.module.copy(enabled = res.data)) }
+                        if (isDaemon && !wasRunning) {
+                            when (val runRes = repository.runModule(id)) {
+                                is BridgeResult.Success -> {
+                                    updateModule(id) {
+                                        it.copy(
+                                            isRunning = false,
+                                            module = it.module.copy(enabled = res.data),
+                                        )
+                                    }
+                                }
+                                is BridgeResult.Error -> {
+                                    updateModule(id) { it.copy(isRunning = false) }
+                                    _uiState.update { it.copy(snackbarMessage = "已启用，但启动失败：${runRes.message}") }
+                                }
+                            }
+                        } else {
+                            updateModule(id) { it.copy(isRunning = false) }
+                        }
+                        refresh()
+                    }
+                    is BridgeResult.Error -> {
+                        updateModule(id) {
+                            it.copy(
+                                isRunning = false,
+                                module = it.module.copy(enabled = prevEnabled),
+                                shakeCount = it.shakeCount + 1,
+                            )
+                        }
+                        _uiState.update { it.copy(snackbarMessage = res.message) }
+                    }
                 }
             }
         }
@@ -427,29 +521,56 @@ class ModulesViewModel(
     suspend fun execModuleShell(moduleId: String, command: String) =
         repository.execModuleShell(moduleId, command)
 
-    fun checkModuleUpdates() {
-        checkModuleUpdates(_uiState.value.items.map { it.module })
+    fun checkModuleUpdates(manual: Boolean = false) {
+        checkModuleUpdates(_uiState.value.items.map { it.module }, manual)
     }
 
-    private fun checkModuleUpdates(modules: List<L0Module>) {
-        val checkable = modules.filter { !it.updateJson.isNullOrBlank() }
+    fun checkModuleUpdatesIfStale(minIntervalMs: Long = 60_000L) {
+        val now = System.currentTimeMillis()
+        if (now - lastUpdateCheckAtMs < minIntervalMs) return
+        if (_uiState.value.items.none { ModuleUpdateChecker.effectiveUpdateJson(it.module) != null }) return
+        checkModuleUpdates(_uiState.value.items.map { it.module }, manual = false)
+    }
+
+    private fun checkModuleUpdates(modules: List<L0Module>, manual: Boolean = false) {
+        val checkable = modules.filter { ModuleUpdateChecker.effectiveUpdateJson(it) != null }
         if (checkable.isEmpty()) {
             _uiState.update { it.copy(moduleUpdates = emptyMap(), isCheckingUpdates = false) }
             return
         }
         val useMirror = repository.appPreferences.value.githubMirrorEnabled
+        lastUpdateCheckAtMs = System.currentTimeMillis()
         viewModelScope.launch {
             _uiState.update { it.copy(isCheckingUpdates = true) }
             val found = withContext(Dispatchers.IO) {
-                val map = LinkedHashMap<String, ModuleUpdateInfo>()
-                for (mod in checkable) {
-                    runCatching { ModuleUpdateChecker.checkModuleUpdate(mod, useMirror = useMirror) }
-                        .getOrNull()
-                        ?.let { map[mod.id] = it }
+                coroutineScope {
+                    val results = checkable.map { mod ->
+                        async {
+                            runCatching { ModuleUpdateChecker.checkModuleUpdate(mod, useMirror = useMirror) }
+                                .getOrNull()
+                        }
+                    }.awaitAll()
+                    val map = LinkedHashMap<String, ModuleUpdateInfo>()
+                    checkable.forEachIndexed { index, mod ->
+                        results[index]?.let { map[mod.id] = it }
+                    }
+                    map
                 }
-                map
             }
-            _uiState.update { it.copy(moduleUpdates = found, isCheckingUpdates = false) }
+            lastUpdateCheckAtMs = System.currentTimeMillis()
+            _uiState.update { state ->
+                val updatesCount = found.values.count { it.hasUpdate }
+                val snack = if (!manual) null else when {
+                    found.isEmpty() -> "检查模块更新失败，请检查网络或开启 GitHub 镜像加速"
+                    updatesCount > 0 -> "发现 $updatesCount 个模块有新版本"
+                    else -> "模块均已是最新版本"
+                }
+                state.copy(
+                    moduleUpdates = found,
+                    isCheckingUpdates = false,
+                    snackbarMessage = snack ?: state.snackbarMessage,
+                )
+            }
         }
     }
 
@@ -472,11 +593,22 @@ class ModulesViewModel(
                     val tmp = File(app.cacheDir, "module-update-${info.moduleId}.zip")
                     try {
                         downloadZip(info.zipUrl, tmp, useMirror)
+                        val wasRunning = _uiState.value.items.firstOrNull { it.module.id == info.moduleId }?.module?.running == true
+                        if (wasRunning) {
+                            when (val stopRes = repository.stopModule(info.moduleId)) {
+                                is BridgeResult.Error -> return@withContext BridgeResult.Error(stopRes.code, "更新前停止模块失败：${stopRes.message}")
+                                is BridgeResult.Success -> Unit
+                            }
+                        }
                         tmp.inputStream().use { input ->
                             val preview = packageLibrary.preview(input)
                             input.close()
                             packageLibrary.save(tmp.inputStream(), preview.sha256)
-                            installPackage(preview.sha256)
+                            val installRes = installPackage(preview.sha256)
+                            if (installRes is BridgeResult.Success && wasRunning) {
+                                repository.runModule(info.moduleId)
+                            }
+                            installRes
                         }
                     } finally {
                         runCatching { tmp.delete() }
@@ -506,9 +638,7 @@ class ModulesViewModel(
     }
 
     private fun downloadZip(rawUrl: String, target: File, useMirror: Boolean) {
-        val direct = ModuleUpdateChecker.resolveUrl(rawUrl, useMirror = false)
-        val mirror = ModuleUpdateChecker.resolveUrl(rawUrl, useMirror = true)
-        val candidates = if (useMirror && mirror != direct) listOf(mirror, direct) else listOf(direct)
+        val candidates = ModuleUpdateChecker.candidateUrls(rawUrl, useMirror)
         var lastErr: Throwable? = null
         for (urlStr in candidates) {
             var conn: HttpURLConnection? = null

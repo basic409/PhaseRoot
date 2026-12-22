@@ -107,10 +107,10 @@ import kotlinx.coroutines.launch
 
 private val SegmentedOuterShape = RoundedCornerShape(14.dp)
 private val SegmentedPillShape = RoundedCornerShape(11.dp)
-private val SwitchTrackShape = RoundedCornerShape(14.dp)
-private val InputFieldShape = RoundedCornerShape(16.dp)
-private val SearchBarShape = RoundedCornerShape(14.dp)
-private val SnackbarCapsuleShape = RoundedCornerShape(24.dp)
+private val SwitchTrackShape = RoundedCornerShape(999.dp)
+private val InputFieldShape = RoundedCornerShape(14.dp)
+private val SearchBarShape = RoundedCornerShape(16.dp)
+private val SnackbarCapsuleShape = RoundedCornerShape(999.dp)
 
 /**
  * Zero-recomposition Modifier.Node tactile press feedback (scale 0.965f) per ui-pro continuity physics.
@@ -340,7 +340,7 @@ fun PhaseRootSegmentedControl(
     BoxWithConstraints(
         modifier = modifier
             .fillMaxWidth()
-            .height(44.dp)
+            .height(38.dp)
             .clip(SegmentedOuterShape)
             .background(colors.surface2)
             .padding(3.dp),
@@ -358,6 +358,8 @@ fun PhaseRootSegmentedControl(
             label = "segmented_control_pill_px",
         )
 
+        val thumbColor = if (colors.isDark) Color(0xFF282832) else colors.surface1
+        val thumbShadow = if (colors.isDark) Color.Transparent else colors.cardShadow
         Box(
             modifier = Modifier
                 .width(segmentWidth)
@@ -365,6 +367,11 @@ fun PhaseRootSegmentedControl(
                 .graphicsLayer {
                     val currentPx = indicatorOffsetPxState.value
                     translationX = currentPx
+                    shadowElevation = if (colors.isDark) 0.dp.toPx() else 2.dp.toPx()
+                    shape = SegmentedPillShape
+                    clip = false
+                    ambientShadowColor = thumbShadow
+                    spotShadowColor = thumbShadow
                     if (!reducedMotion && segmentWidthPx > 1f) {
                         val dist = (kotlin.math.abs(targetOffsetPx - currentPx) / segmentWidthPx).coerceIn(0f, 1.5f)
                         scaleX = 1f + dist * 0.10f
@@ -372,14 +379,14 @@ fun PhaseRootSegmentedControl(
                     }
                 }
                 .clip(SegmentedPillShape)
-                .background(colors.primary),
+                .background(thumbColor),
         )
 
         Row(modifier = Modifier.fillMaxWidth().fillMaxHeight()) {
             options.forEachIndexed { idx, label ->
                 val isSelected = idx == safeIndex
                 val textColor by animateColorAsState(
-                    targetValue = if (isSelected) colors.onPrimary else colors.textSecondary,
+                    targetValue = if (isSelected) colors.textPrimary else colors.textSecondary,
                     animationSpec = tween(if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else 150),
                     label = "segmented_text_color",
                 )
@@ -437,7 +444,7 @@ fun PhaseRootInputField(
     val borderColorState = animateColorAsState(
         targetValue = when {
             errorText != null -> colors.statusDanger
-            isFocused -> colors.textPrimary.copy(alpha = 0.36f)
+            isFocused -> colors.textPrimary.copy(alpha = 0.42f)
             else -> colors.outlineSubtle
         },
         animationSpec = tween(if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else 160),
@@ -455,13 +462,13 @@ fun PhaseRootInputField(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = 50.dp)
+                .heightIn(min = 44.dp)
                 .clip(InputFieldShape)
-                .background(colors.surface2)
+                .background(if (colors.isDark) colors.surface2 else colors.surface1)
                 .drawWithContent {
                     drawContent()
-                    val strokePx = 1.dp.toPx()
-                    val r = 16.dp.toPx()
+                    val strokePx = (if (isFocused || errorText != null) 1.5.dp else 1.dp).toPx()
+                    val r = 8.dp.toPx()
                     drawRoundRect(
                         color = borderColorState.value,
                         cornerRadius = CornerRadius(r, r),
@@ -529,7 +536,7 @@ fun PhaseRootSearchBar(
     var isFocused by remember { mutableStateOf(false) }
 
     val borderColorState = animateColorAsState(
-        targetValue = if (isFocused) colors.textPrimary.copy(alpha = 0.34f) else colors.outlineSubtle,
+        targetValue = if (isFocused) colors.textPrimary.copy(alpha = 0.42f) else colors.outlineSubtle,
         animationSpec = tween(if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else 160),
         label = "search_border_color",
     )
@@ -537,13 +544,13 @@ fun PhaseRootSearchBar(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .height(46.dp)
+            .height(42.dp)
             .clip(SearchBarShape)
             .background(colors.surface1)
             .drawWithContent {
                 drawContent()
-                val strokePx = 1.dp.toPx()
-                val r = 14.dp.toPx()
+                val strokePx = (if (isFocused) 1.5.dp else 1.dp).toPx()
+                val r = 8.dp.toPx()
                 drawRoundRect(
                     color = borderColorState.value,
                     cornerRadius = CornerRadius(r, r),
@@ -731,21 +738,15 @@ fun PhaseRootSwitch(
     )
 
     val onColor = activeTrackColor ?: colors.statusActive
-    val offTrack = colors.surface2
-    val offBorder = colors.outlineSubtle
-    val thumbColor = when {
-        !enabled -> colors.statusMuted
-        checked && onColor == colors.primary -> colors.onPrimary
-        else -> Color.White
-    }
+    val offTrack = colors.controlTrackOff
+    val thumbColor = if (!enabled) colors.statusMuted else Color.White
 
     val maxTravelPx = with(density) { 20.dp.toPx() }
-    val cornerPx = with(density) { 14.dp.toPx() }
-    val strokePx = with(density) { 1.dp.toPx() }
+    val cornerPx = with(density) { 12.dp.toPx() }
 
     Box(
         modifier = modifier
-            .size(width = 52.dp, height = 48.dp)
+            .size(width = 48.dp, height = 44.dp)
             .semantics {
                 if (contentDescriptionText != null) {
                     contentDescription = contentDescriptionText
@@ -767,35 +768,32 @@ fun PhaseRootSwitch(
     ) {
         Box(
             modifier = Modifier
-                .width(48.dp)
-                .height(28.dp)
+                .width(44.dp)
+                .height(24.dp)
                 .clip(SwitchTrackShape)
                 .drawBehind {
                     val p = progressState.value.coerceIn(0f, 1f)
-                    val track = if (enabled) lerp(offTrack, onColor, p) else offTrack
-                    val border = if (enabled) lerp(offBorder, onColor, p) else offBorder
+                    val track = if (enabled) lerp(offTrack, onColor, p) else offTrack.copy(alpha = 0.5f)
                     drawRoundRect(
                         color = track,
                         cornerRadius = CornerRadius(cornerPx, cornerPx),
                     )
-                    drawRoundRect(
-                        color = border,
-                        cornerRadius = CornerRadius(cornerPx, cornerPx),
-                        style = Stroke(width = strokePx),
-                    )
                 }
-                .padding(3.dp),
+                .padding(2.dp),
             contentAlignment = Alignment.CenterStart,
         ) {
             Box(
                 modifier = Modifier
-                    .size(22.dp)
+                    .size(20.dp)
                     .graphicsLayer {
                         val p = progressState.value
-                        val stretch = if (reducedMotion) 1f else 1f + (1f - kotlin.math.abs(p * 2f - 1f)) * 0.14f
+                        val stretch = if (reducedMotion) 1f else 1f + (1f - kotlin.math.abs(p * 2f - 1f)) * 0.12f
                         translationX = p * maxTravelPx
                         scaleX = stretch
                         scaleY = 1f / (1f + (stretch - 1f) * 0.35f)
+                        shadowElevation = 1.5.dp.toPx()
+                        shape = CircleShape
+                        clip = false
                     }
                     .clip(CircleShape)
                     .background(thumbColor),

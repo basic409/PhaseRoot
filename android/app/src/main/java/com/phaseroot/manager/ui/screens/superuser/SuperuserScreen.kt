@@ -77,8 +77,11 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -86,6 +89,8 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.phaseroot.manager.PhaseRootApp
+import com.phaseroot.manager.ui.components.AntCard
+import com.phaseroot.manager.ui.components.AntDivider
 import com.phaseroot.manager.ui.components.PhaseRootPullToRefreshBox
 import com.phaseroot.manager.ui.components.PhaseRootSearchBar
 import com.phaseroot.manager.ui.components.PhaseRootSegmentedControl
@@ -103,14 +108,14 @@ import com.phaseroot.manager.ui.theme.PhaseRootThemeTokens
 import com.phaseroot.manager.util.AppIconCache
 import kotlinx.coroutines.delay
 
-private val RowShapeSingle = RoundedCornerShape(22.dp)
-private val RowShapeTop = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp)
-private val RowShapeBottom = RoundedCornerShape(bottomStart = 22.dp, bottomEnd = 22.dp)
+private val RowShapeSingle = RoundedCornerShape(18.dp)
+private val RowShapeTop = RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp)
+private val RowShapeBottom = RoundedCornerShape(bottomStart = 18.dp, bottomEnd = 18.dp)
 private val RowShapeMiddle = RoundedCornerShape(0.dp)
-private val AccentPillShape = RoundedCornerShape(2.dp)
-private val BadgeShape = RoundedCornerShape(5.dp)
+private val AccentPillShape = RoundedCornerShape(999.dp)
+private val BadgeShape = RoundedCornerShape(999.dp)
 private val IconBadgeShape = RoundedCornerShape(12.dp)
-private val SyncBtnShape = RoundedCornerShape(14.dp)
+private val SyncBtnShape = RoundedCornerShape(999.dp)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -133,6 +138,15 @@ fun SuperuserScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     val listState = rememberLazyListState()
     val lifecycleOwner = LocalLifecycleOwner.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+
+    LaunchedEffect(listState.isScrollInProgress) {
+        if (listState.isScrollInProgress) {
+            focusManager.clearFocus()
+            keyboardController?.hide()
+        }
+    }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -225,7 +239,10 @@ fun SuperuserScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 14.dp),
+                    .padding(
+                        horizontal = if (isExpandedWidth) 20.dp else 16.dp,
+                        vertical = if (isExpandedWidth) 14.dp else 12.dp,
+                    ),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -260,7 +277,7 @@ fun SuperuserScreen(
                     color = colors.surface1,
                     border = BorderStroke(1.dp, colors.outlineSubtle),
                     modifier = Modifier
-                        .height(44.dp)
+                        .height(38.dp)
                         .pressScale(enabled = syncEnabled),
                 ) {
                     Row(
@@ -429,14 +446,12 @@ fun SuperuserScreen(
                                     }
                                 }
 
-                                Surface(
+                                AntCard(
                                     modifier = Modifier
                                         .weight(0.95f)
                                         .fillMaxHeight()
                                         .padding(bottom = 20.dp),
-                                    shape = RoundedCornerShape(24.dp),
-                                    color = colors.surface1,
-                                    border = BorderStroke(1.dp, colors.outlineSubtle),
+                                    shape = RoundedCornerShape(18.dp),
                                 ) {
                                     AnimatedContent(
                                         targetState = state.selectedForSheet,
@@ -667,7 +682,7 @@ private fun SuperuserGroupedRow(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 12.dp, end = 14.dp, top = 12.dp, bottom = 12.dp),
+                .padding(start = 10.dp, end = 12.dp, top = 11.dp, bottom = 11.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             // Subtle rounded vertical emerald status pill on left (pure graphicsLayer, 0 layout passes)
@@ -789,9 +804,7 @@ private fun SuperuserGroupedRow(
             )
         }
         if (showBottomDivider) {
-            HorizontalDivider(
-                color = colors.outlineSubtle,
-                thickness = 1.dp,
+            AntDivider(
                 modifier = Modifier.padding(start = 68.dp, end = 16.dp),
             )
         }
@@ -825,7 +838,7 @@ private fun AppIconBadge(
         modifier = Modifier
             .size(42.dp)
             .clip(IconBadgeShape)
-            .background(colors.surface2),
+            .then(if (bitmap == null) Modifier.background(colors.surface2) else Modifier),
         contentAlignment = Alignment.Center,
     ) {
         val bmp = bitmap
@@ -833,6 +846,7 @@ private fun AppIconBadge(
             Image(
                 bitmap = bmp,
                 contentDescription = null,
+                contentScale = ContentScale.Fit,
                 modifier = Modifier
                     .fillMaxSize()
                     .graphicsLayer { alpha = iconAlphaState.value },
@@ -856,13 +870,11 @@ private fun SuperuserMessageCard(
     onCtaClick: () -> Unit,
 ) {
     val colors = PhaseRootThemeTokens.colors
-    Surface(
+    AntCard(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp),
         shape = RowShapeSingle,
-        color = colors.surface1,
-        border = BorderStroke(1.dp, colors.outlineSubtle),
     ) {
         Column(
             modifier = Modifier
@@ -897,7 +909,7 @@ private fun SuperuserMessageCard(
                     contentColor = colors.onPrimary,
                 ),
                 modifier = Modifier
-                    .height(44.dp)
+                    .height(38.dp)
                     .pressScale(),
             ) {
                 Text(text = ctaLabel)
