@@ -1,6 +1,6 @@
 # 使用手册
 
-> 一句话定位：这是 `prctl` / `pr-su` / `pr-sve` / `pr-daemon` 的设备侧操作手册，覆盖凭据、守护、策略、主体表、视图仿真层、模块、启动阶段与排障。
+> `prctl` / `pr-su` / `pr-sve` / `pr-daemon` 设备侧操作手册，覆盖凭据、守护进程、策略、主体表、SVE、模块、启动阶段与故障排查。
 
 命令里的 `<SECRETS>` 指 `PatchConfig` 文件（512 B，由 `prctl keygen` 或镜像构建生成），`<STATE>` 指状态目录（默认 `/data/adb/phaseroot`）。示例中的 uid、包名、路径都要换成设备上的真实值。
 
@@ -119,9 +119,9 @@ prctl policy flush  --secrets <SECRETS>                                     # �
 - 守护 socket 可达时优先走 ADMIN 通道（`ADMIN <txn> <SET|DEL> ... mac=<hex>`），回执形如 `OK <uid> gen=<n> txn=<id>`；不可达才回退直写 `policy.json`。
 - `flush` 先逐 uid 下发撤销并收集回执，全部成功后才清空策略文件；部分失败时保留批次意图并保持文件不变。
 
-## 6. 主体表与视图仿真层
+## 6. 主体表与 SVE
 
-三张主体表：`allow.uids`（su 允许）、`view.uids`（视图仿真）、`tree.deny`（管理树拒绝）。每张表都由「磁盘半 + 内核半」两阶段提交写入，输出统一为：
+三张主体表：`allow.uids`（`su` 允许）、`view.uids`（SVE 视图）、`tree.deny`（管理树拒绝）。每张表均由「磁盘半 + 内核半」两阶段提交写入，输出统一为：
 
 ```json
 {"uid":10319,"view":true,"gen":52,"disk":"committed","runtime":"confirmed"}
@@ -152,10 +152,10 @@ prctl sve tables --state <STATE>
 {"table":"allow","gen":52,"subjects":[2000,10315],"unresolved":[],"last_receipt":{"gen":52,"uid":10315,"on":true,"disk":"committed","runtime":"confirmed","at":1765000000}}
 ```
 
-## 7. 仿真入口：install / status / verify
+## 7. SVE 入口：install / status / verify
 
 ```sh
-# 1) 发布视图 + 安装仿真入口（顺序由实现保证：先视图，后入口与 shim）
+# 1) 发布视图 + 安装 SVE 入口（顺序由实现保证：先视图，后入口与 shim）
 prctl sve install --bin /data/local/tmp/new-pr-sve \
                   --entry-path /data/local/tmp/.pr_sve \
                   --root-tree /data/local/tmp/.pr_sve_view \
@@ -218,7 +218,7 @@ prctl mod foreign-list                         # 只列出 /data/adb/modules，�
 
 ```sh
 # 生成 /data/adb/phaseroot/boot.sh（0700）与派生表；没有凭据文件时脚本直接 exit 0
-# 脚本先对真实入口(/data/local/tmp/.pr_su)与仿真入口(.pr_sve)各跑一次 entry repair 自愈执行位，
+# 脚本先对授权入口(/data/local/tmp/.pr_su)与 SVE 入口(.pr_sve)各跑一次 entry repair 修复执行位，
 # 再启动守护（daemon start 后用 daemon status 校验，最多重试 3 次），最后依次跑三个阶段
 prctl boot install-hooks --secrets <SECRETS>
 prctl boot status
@@ -267,7 +267,7 @@ prctl auth request --socket <STATE>/run/core.sock --pub <PUB_HEX> -- <argv...>
 
 `doctor` 输出的 `version` 字段是当前二进制的 crate 版本（判断设备上装的是哪一版 CLI 用）。`{"ok":true,...}` 的含义是：入口在**且可执行**（没有任何 x 位的文件连 root 都不能执行）、入口内嵌公钥与守护公钥指纹一致、守护在跑、策略可解析。它不证明授权正确。
 
-## 10.1 行为约定（本轮收紧）
+## 10.1 行为约定
 
 | 约定 | 说明 |
 | --- | --- |
@@ -339,7 +339,7 @@ prctl migrate keep                 # 看过但决定保留：记下答过，不�
 | `policy` 写入报 `Unconfirmed` | 内核半未确认 | `prctl sve tables` 看 `unresolved`，按保守方向 reconcile 后重试 |
 | `boot-stage` 返回 `recovering` | 有未闭合提交，本次只撤销 | 清理账本后重跑；不要把它当成功 |
 
-## 11.9 QEMU 载荷验收（无设备）
+## 11.1 QEMU 无设备验收
 
 没有真机时，可以用 QEMU `-machine virt` 直接启动**打过补丁的内核 Image**，用静态 `/init`（[tools/pr_smoke_init.rs](../tools/pr_smoke_init.rs)）跑完整链路：握手 → miss/拒绝 → nonce 单次使用 → 会话授予 → ioctl 分派（含未知命令 `-ENOTTY`）→ fork/exec 后的 cred → 泄漏循环 → **su 提升并还原（2000→0→2000）** → 撤销。
 
@@ -372,7 +372,7 @@ tools/qemu-smoke.sh out/f6-stub/boot-vNN.img out/f6-stub/secrets.bin
 3. 用 `tools/mk_initramfs.py --init <该 init> --secrets <S> --out <cpio> --prctl target/aarch64-unknown-linux-musl/release/prctl` 打包；
 4. QEMU 启动（参数同 `tools/qemu-smoke.sh`），日志应出现 `REPAIR_E2E=755 ran=true`。
 
-## 11.10 入口权限被改错时怎么救
+## 11.2 入口权限异常恢复
 
 **现象**：`su` 对所有身份（含 shell）都失败；`prctl doctor` 报 `entry_not_executable`；`ls -l /data/local/tmp/.pr_su` 没有 `x` 位（如被误 chmod 成 0600）。
 

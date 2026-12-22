@@ -340,44 +340,6 @@ fun CapConfigContent(
             }
             }
 
-            Spacer(modifier = Modifier.height(12.dp))
-
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(colors.surface2)
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = "能力掩码",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = colors.textSecondary,
-                    maxLines = 1,
-                    softWrap = false,
-                    modifier = Modifier.padding(end = 8.dp),
-                )
-                Crossfade(
-                    targetState = "0x${capsMask.toString(16)} · ${CapabilityCatalog.presetLabel(capsMask)}",
-                    animationSpec = tween(if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else 200),
-                    label = "caps_mask_text",
-                    modifier = Modifier.weight(1f).fillMaxWidth(),
-                ) { maskLabel ->
-                    Text(
-                        text = maskLabel,
-                        style = PhaseRootMonoStyle,
-                        color = colors.textPrimary,
-                        maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Ellipsis,
-                        textAlign = TextAlign.End,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-            }
-
             Spacer(modifier = Modifier.height(14.dp))
 
             Text(
@@ -492,7 +454,27 @@ fun CapConfigContent(
                         shrinkVertically(MotionSpecs.drawerTween(MotionSpecs.EXIT_SHRINK_MS))
                 },
             ) {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(colors.surface2)
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "当前掩码",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.textSecondary,
+                        )
+                        Text(
+                            text = "0x${capsMask.toString(16)}",
+                            style = PhaseRootMonoStyle,
+                            color = colors.textPrimary,
+                        )
+                    }
                     CapabilityCatalog.commonCapabilities.forEach { cap ->
                         val checked = (capsMask and cap.mask) != 0L
                         val interactive = CapabilityCatalog.RESTRICTED_PRESETS_ENABLED
@@ -704,13 +686,6 @@ fun CapConfigContent(
                 }
             }
 
-            Spacer(modifier = Modifier.height(10.dp))
-
-            Text(
-                text = "权限修改会自动同步至内核，无需手动保存。",
-                style = MaterialTheme.typography.bodySmall,
-                color = colors.textSecondary,
-            )
             // Only show record-cleanup when Root is already OFF but a stored deny/history record remains,
             // avoiding any conflict with the top Root switch.
             AnimatedVisibility(

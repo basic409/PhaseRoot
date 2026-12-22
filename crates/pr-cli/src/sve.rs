@@ -2372,6 +2372,31 @@ fn detect_sysenv() -> String {
     )
 }
 
+fn build_uidmap() -> String {
+    let mut pairs: Vec<(u32, String)> = Vec::new();
+    if let Ok(raw) = std::fs::read_to_string("/data/system/packages.list") {
+        for line in raw.lines() {
+            let mut it = line.split_whitespace();
+            let Some(pkg) = it.next() else { continue };
+            let Some(uid) = it.next().and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            if uid < 10000 || pkg.is_empty() {
+                continue;
+            }
+            if !pairs.iter().any(|(u, p)| *u == uid && p == pkg) {
+                pairs.push((uid, pkg.to_string()));
+            }
+        }
+    }
+    pairs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut out = String::new();
+    for (uid, pkg) in pairs {
+        out.push_str(&format!("{uid}={pkg}\n"));
+    }
+    out
+}
+
 fn install_shim(dir: &str) -> Result<(), String> {
     let dir_path = Path::new(dir);
     crate::safe_fs::ensure_real_dir(dir_path, 0o755)?;
@@ -2407,6 +2432,17 @@ fn install_shim(dir: &str) -> Result<(), String> {
     crate::safe_fs::write_atomic_with_mode_and_hook(
         &sysenv_path,
         sysenv_body.as_bytes(),
+        0o644,
+        |tmp| {
+            let _ = label_as_entry(&tmp.to_string_lossy());
+            Ok(())
+        },
+    )?;
+    let uidmap_body = build_uidmap();
+    let uidmap_path = dir_path.join(".uidmap");
+    crate::safe_fs::write_atomic_with_mode_and_hook(
+        &uidmap_path,
+        uidmap_body.as_bytes(),
         0o644,
         |tmp| {
             let _ = label_as_entry(&tmp.to_string_lossy());

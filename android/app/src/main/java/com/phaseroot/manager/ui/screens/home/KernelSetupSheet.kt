@@ -107,7 +107,7 @@ import kotlinx.coroutines.launch
 
 enum class SetupSheetTab(val label: String) {
     CONNECT("口令连接"),
-    PATCH("离线修补"),
+    PATCH("镜像修补"),
 }
 
 private enum class InlineKeyPanelState {
@@ -209,12 +209,12 @@ fun KernelSetupSheet(
                 }
                 Column {
                     Text(
-                        text = "连接与修补",
+                        text = "内核连接与修补",
                         style = MaterialTheme.typography.titleMedium,
                         color = colors.textPrimary,
                     )
                     Text(
-                        text = "配置访问口令，或离线修补 boot 镜像",
+                        text = "配置访问口令，或修补原厂 boot 镜像",
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.textSecondary,
                     )
@@ -452,135 +452,171 @@ private fun BootPatchTab(
         // Compact post-patch shortcut only; direct flash status/CTA lives in DirectFlashSheet.
         val slotInfo = state.bootSlotInfo
 
-        // Step 1: Select stock boot.img
+        // Step 1: Select stock boot.img (with optional collapsible inspection drawer to keep flow uncluttered)
+        var showBootDetails by remember(state.patchBootMeta?.sha256) { mutableStateOf(false) }
+        val bootMeta = state.patchBootMeta
+        val bootReady = bootMeta?.isValidAndroidBoot == true
         Surface(
-            onClick = onPickBoot,
             shape = RoundedCornerShape(16.dp),
             color = colors.surface2,
-            border = BorderStroke(1.dp, colors.outlineSubtle),
+            border = BorderStroke(
+                1.dp,
+                when {
+                    bootMeta != null && !bootMeta.isValidAndroidBoot -> colors.statusDanger.copy(alpha = 0.45f)
+                    bootReady -> colors.statusActive.copy(alpha = 0.45f)
+                    else -> colors.outlineSubtle
+                },
+            ),
             modifier = Modifier
                 .fillMaxWidth()
-                .pressScale(),
+                .then(
+                    if (reducedMotion) Modifier else Modifier.animateContentSize(MotionSpecs.SheetContentSpring),
+                ),
         ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(14.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.FileUpload,
-                    contentDescription = null,
-                    tint = colors.textPrimary,
-                    modifier = Modifier.size(20.dp),
-                )
-                Spacer(modifier = Modifier.width(12.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    val meta = state.patchBootMeta
-                    Text(
-                        text = meta?.displayName ?: "选择原厂 boot.img",
-                        style = MaterialTheme.typography.titleSmall,
-                        color = colors.textPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Spacer(modifier = Modifier.height(2.dp))
-                    Text(
-                        text = if (meta != null) {
-                            if (meta.isValidAndroidBoot) {
-                                "ANDROID! v${meta.headerVersion} · ${meta.sizeLabel}"
-                            } else {
-                                meta.issue.orEmpty()
-                            }
-                        } else {
-                            "选择文件以检查镜像头部和 SHA-256"
-                        },
-                        style = PhaseRootMonoStyle,
-                        color = if (meta != null && !meta.isValidAndroidBoot) {
-                            colors.statusDanger
-                        } else {
-                            colors.textSecondary
-                        },
-                    )
-                }
-            }
-        }
-
-        state.patchBootMeta?.let { metadata ->
-            val haptic = LocalHapticFeedback.current
-            var copiedSha by remember(metadata.sha256) { mutableStateOf(false) }
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = colors.surface2,
-                border = BorderStroke(1.dp, colors.outlineSubtle),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Column(
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .clickable(onClick = onPickBoot)
                         .padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    if (metadata.isValidAndroidBoot) {
+                    Icon(
+                        imageVector = Icons.Rounded.FileUpload,
+                        contentDescription = null,
+                        tint = if (bootReady) colors.statusActive else colors.textPrimary,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Kernel ${metadata.kernelSizeBytes} B · Ramdisk ${metadata.ramdiskSizeBytes} B",
+                            text = bootMeta?.displayName ?: "选择原厂 boot.img",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = colors.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = if (bootMeta != null) {
+                                if (bootMeta.isValidAndroidBoot) {
+                                    "v${bootMeta.headerVersion} · ${bootMeta.sizeLabel}"
+                                } else {
+                                    bootMeta.issue.orEmpty()
+                                }
+                            } else {
+                                "点击选择镜像文件"
+                            },
                             style = PhaseRootMonoStyle,
-                            color = colors.textSecondary,
+                            color = if (bootMeta != null && !bootMeta.isValidAndroidBoot) {
+                                colors.statusDanger
+                            } else {
+                                colors.textSecondary
+                            },
                         )
                     }
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(colors.surface1)
-                            .clickable {
-                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                cm.setPrimaryClip(ClipData.newPlainText("boot SHA-256", metadata.sha256))
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                copiedSha = true
-                            }
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "镜像 SHA-256",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = colors.textSecondary,
-                            )
-                            Spacer(modifier = Modifier.height(2.dp))
-                            Text(
-                                text = metadata.sha256,
-                                style = PhaseRootMonoStyle,
-                                color = colors.textPrimary,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
+                    if (bootMeta != null) {
+                        val detailChevronRot by animateFloatAsState(
+                            targetValue = if (showBootDetails) 180f else 0f,
+                            animationSpec = if (reducedMotion) {
+                                tween(MotionSpecs.REDUCED_FADE_MS)
+                            } else {
+                                MotionSpecs.drawerTween(220)
+                            },
+                            label = "boot_detail_chevron",
+                        )
+                        IconButton(
+                            onClick = { showBootDetails = !showBootDetails },
+                            modifier = Modifier.size(36.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ExpandMore,
+                                contentDescription = "展开镜像校验详情",
+                                tint = colors.textSecondary,
+                                modifier = Modifier
+                                    .size(20.dp)
+                                    .graphicsLayer { rotationZ = detailChevronRot },
                             )
                         }
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Icon(
-                            imageVector = if (copiedSha) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
-                            contentDescription = "复制镜像 SHA-256",
-                            tint = if (copiedSha) colors.statusActive else colors.textSecondary,
-                            modifier = Modifier.size(18.dp),
-                        )
                     }
-                    OutlinedButton(
-                        onClick = { onExportReport(metadata) },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(44.dp)
-                            .pressScale(),
-                        shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(1.dp, colors.outlineSubtle),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.SaveAlt,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp),
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("导出 JSON 检查报告")
+                }
+
+                AnimatedVisibility(
+                    visible = showBootDetails && bootMeta != null,
+                    enter = fadeIn(MotionSpecs.standardTween(160)) + expandVertically(MotionSpecs.drawerTween(200)),
+                    exit = fadeOut(MotionSpecs.fastExitTween()) + shrinkVertically(MotionSpecs.drawerTween(160)),
+                ) {
+                    bootMeta?.let { metadata ->
+                        val haptic = LocalHapticFeedback.current
+                        var copiedSha by remember(metadata.sha256) { mutableStateOf(false) }
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 14.dp, end = 14.dp, bottom = 14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            HorizontalDivider(color = colors.outlineSubtle, thickness = 1.dp)
+                            if (metadata.isValidAndroidBoot) {
+                                Text(
+                                    text = "Kernel ${metadata.kernelSizeBytes} B · Ramdisk ${metadata.ramdiskSizeBytes} B",
+                                    style = PhaseRootMonoStyle,
+                                    color = colors.textSecondary,
+                                )
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(colors.surface1)
+                                    .clickable {
+                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                        cm.setPrimaryClip(ClipData.newPlainText("boot SHA-256", metadata.sha256))
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        copiedSha = true
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "SHA-256",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = colors.textSecondary,
+                                    )
+                                    Text(
+                                        text = metadata.sha256,
+                                        style = PhaseRootMonoStyle,
+                                        color = colors.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Icon(
+                                    imageVector = if (copiedSha) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                                    contentDescription = "复制镜像 SHA-256",
+                                    tint = if (copiedSha) colors.statusActive else colors.textSecondary,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = { onExportReport(metadata) },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(40.dp)
+                                    .pressScale(),
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, colors.outlineSubtle),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.SaveAlt,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("导出 JSON 报告", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
                     }
                 }
             }
@@ -860,7 +896,7 @@ private fun BootPatchTab(
                             modifier = Modifier.size(18.dp),
                         )
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text(text = "开始一键修补")
+                        Text(text = "开始修补")
                     }
                 }
             }
@@ -940,7 +976,7 @@ private fun BootPatchTab(
                             modifier = Modifier.size(16.dp),
                         )
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text(text = "直接刷入 $slotLabel")
+                        Text(text = "刷写至 $slotLabel")
                     }
                 }
                 Row(
@@ -1005,9 +1041,9 @@ private fun BootPatchProgressStepper(
 ) {
     val colors = PhaseRootThemeTokens.colors
     val steps = listOf(
-        Triple("1. 选镜像", hasBoot, !hasBoot),
-        Triple("2. 绑密钥", hasKey, hasBoot && !hasKey),
-        Triple("3. 注入修补", isPatched, hasBoot && hasKey && !isPatched),
+        Triple("1. 选择镜像", hasBoot, !hasBoot),
+        Triple("2. 配置密钥", hasKey, hasBoot && !hasKey),
+        Triple("3. 修补输出", isPatched, hasBoot && hasKey && !isPatched),
     )
 
     Surface(

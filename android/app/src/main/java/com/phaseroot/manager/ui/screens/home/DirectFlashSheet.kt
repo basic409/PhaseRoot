@@ -118,6 +118,7 @@ fun DirectFlashSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val slotInfo = state.bootSlotInfo
     var showDetails by remember { mutableStateOf(false) }
+    var showPartitionDetails by remember { mutableStateOf(false) }
     var showRestoreConfirm by remember { mutableStateOf(false) }
     var copiedSha by remember { mutableStateOf(false) }
     var inlinePassphrase by remember { mutableStateOf("") }
@@ -215,10 +216,10 @@ fun DirectFlashSheet(
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = when {
-                            blocked -> "内核分区预检受阻"
-                            slotInfo?.updateState == KernelUpdateState.UPDATE_AVAILABLE -> "内核载荷更新"
-                            slotInfo?.updateState == KernelUpdateState.UP_TO_DATE -> "内核分区管理"
-                            else -> "内核直刷中心"
+                            blocked -> "分区校验未通过"
+                            slotInfo?.updateState == KernelUpdateState.UPDATE_AVAILABLE -> "内核更新"
+                            slotInfo?.updateState == KernelUpdateState.UP_TO_DATE -> "内核管理"
+                            else -> "内核刷写"
                         },
                         style = MaterialTheme.typography.titleMedium,
                         color = colors.textPrimary,
@@ -313,9 +314,9 @@ fun DirectFlashSheet(
                                 )
                                 Text(
                                     text = if (state.isProbingBootSlot) {
-                                        "正在检测刷入通道…"
+                                        "正在检测 Root 通道…"
                                     } else {
-                                        "未检测到可用通道，请先完成连接或授予权限。"
+                                        "未检测到 Root 通道，请先连接内核或授予 Root 权限。"
                                     },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = colors.textSecondary,
@@ -356,8 +357,8 @@ fun DirectFlashSheet(
                                         )
                                     }
                                     val (chipText, chipColor) = when (info.bootInspectState) {
-                                        BootInspectState.UNKNOWN -> "检测异常" to colors.statusDanger
-                                        BootInspectState.PATCHED -> "已注入" to colors.statusActive
+                                        BootInspectState.UNKNOWN -> "校验异常" to colors.statusDanger
+                                        BootInspectState.PATCHED -> "已刷写" to colors.statusActive
                                         BootInspectState.UNPATCHED -> "原厂" to colors.textSecondary
                                     }
                                     Surface(
@@ -374,258 +375,110 @@ fun DirectFlashSheet(
                                     }
                                 }
 
-                                // Payload Fingerprint Diff Strip
-                                when (info.updateState) {
-                                    KernelUpdateState.UNKNOWN -> {
-                                        Surface(
-                                            shape = RoundedCornerShape(12.dp),
-                                            color = colors.statusDanger.copy(alpha = 0.12f),
-                                            border = BorderStroke(1.dp, colors.statusDanger.copy(alpha = 0.38f)),
-                                            modifier = Modifier.fillMaxWidth(),
-                                        ) {
-                                            Row(
-                                                modifier = Modifier.padding(10.dp),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.Rounded.ErrorOutline,
-                                                    contentDescription = null,
-                                                    tint = colors.statusDanger,
-                                                    modifier = Modifier.size(16.dp),
-                                                )
-                                                Text(
-                                                    text = info.bootInspectError ?: "无法识别当前 boot 分区状态，已阻止写入",
-                                                    style = MaterialTheme.typography.bodySmall,
-                                                    color = colors.statusDanger,
-                                                    modifier = Modifier.weight(1f),
-                                                )
-                                            }
-                                        }
-                                    }
-                                    KernelUpdateState.UPDATE_AVAILABLE -> {
-                                        Surface(
-                                            shape = RoundedCornerShape(12.dp),
-                                            color = colors.surface1,
-                                            border = BorderStroke(1.dp, colors.statusDegraded.copy(alpha = 0.32f)),
-                                            modifier = Modifier.fillMaxWidth(),
-                                        ) {
-                                            Column(
-                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                                                verticalArrangement = Arrangement.spacedBy(4.dp),
-                                            ) {
-                                                Row(
-                                                    modifier = Modifier.fillMaxWidth(),
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                                ) {
-                                                    Text(
-                                                        text = "v${info.appVersionName}",
-                                                        style = PhaseRootMonoStyle,
-                                                        color = colors.statusDegraded,
-                                                        fontWeight = FontWeight.SemiBold,
-                                                    )
-                                                    Text(
-                                                        text = "#${info.installedPayloadVersion ?: "旧"} → #${info.appVersionCode}",
-                                                        style = PhaseRootMonoStyle,
-                                                        color = colors.textSecondary,
-                                                    )
-                                                    Spacer(modifier = Modifier.weight(1f))
-                                                    Text(
-                                                        text = "可更新",
-                                                        style = MaterialTheme.typography.labelSmall,
-                                                        color = colors.statusDegraded,
-                                                    )
-                                                }
-                                                Row(
-                                                    modifier = Modifier.fillMaxWidth(),
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                                ) {
-                                                    Text(
-                                                        text = "[ ${info.installedStubFp.take(8).ifEmpty { "旧版" }} ]",
-                                                        style = PhaseRootMonoStyle,
-                                                        color = colors.textSecondary,
-                                                    )
-                                                    Text("→", style = PhaseRootMonoStyle, color = colors.statusDegraded)
-                                                    Text(
-                                                        text = "[ ${info.bundledStubFp.take(8)} ]",
-                                                        style = PhaseRootMonoStyle,
-                                                        color = colors.statusDegraded,
-                                                        fontWeight = FontWeight.SemiBold,
-                                                    )
-                                                }
-                                            }
-                                        }
-                                    }
-                                    KernelUpdateState.UP_TO_DATE -> {
-                                        Surface(
-                                            shape = RoundedCornerShape(12.dp),
-                                            color = colors.surface1,
-                                            border = BorderStroke(1.dp, colors.outlineSubtle),
-                                            modifier = Modifier.fillMaxWidth(),
-                                        ) {
-                                            Row(
-                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                            ) {
-                                                Text(
-                                                    text = "v${info.appVersionName} (#${info.installedPayloadVersion ?: info.appVersionCode}) · [ ${info.installedStubFp.take(8)} ]",
-                                                    style = PhaseRootMonoStyle,
-                                                    color = colors.statusActive,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                    modifier = Modifier.weight(1f),
-                                                )
-                                                Text(
-                                                    text = "已是最新",
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = colors.statusActive,
-                                                )
-                                            }
-                                        }
-                                    }
-                                    KernelUpdateState.NOT_INSTALLED -> {
-                                        Surface(
-                                            shape = RoundedCornerShape(12.dp),
-                                            color = colors.surface1,
-                                            border = BorderStroke(1.dp, colors.outlineSubtle),
-                                            modifier = Modifier.fillMaxWidth(),
-                                        ) {
-                                            Row(
-                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                            ) {
-                                                Text("原厂镜像", style = PhaseRootMonoStyle, color = colors.textSecondary)
-                                                Text("→", style = PhaseRootMonoStyle, color = colors.statusActive)
-                                                Text(
-                                                    text = "[ ${info.bundledStubFp.take(8).ifEmpty { "就绪" }} ]",
-                                                    style = PhaseRootMonoStyle,
-                                                    color = colors.statusActive,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                )
-                                                Spacer(modifier = Modifier.weight(1f))
-                                                Text(
-                                                    text = "待刷入",
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = colors.textSecondary,
-                                                )
-                                            }
-                                        }
-                                    }
+                                // Concise human-readable status summary
+                                val summaryText = when (info.updateState) {
+                                    KernelUpdateState.UNKNOWN -> info.bootInspectError ?: "无法识别当前 boot 分区状态，已阻止写入"
+                                    KernelUpdateState.UPDATE_AVAILABLE -> "可更新至 v${info.appVersionName}，刷写前自动备份原厂分区"
+                                    KernelUpdateState.UP_TO_DATE -> "当前内核已是最新（v${info.appVersionName}）"
+                                    KernelUpdateState.NOT_INSTALLED -> "刷写前将自动备份原厂 boot 分区"
+                                }
+                                val summaryColor = when (info.updateState) {
+                                    KernelUpdateState.UNKNOWN -> colors.statusDanger
+                                    KernelUpdateState.UPDATE_AVAILABLE -> colors.statusDegraded
+                                    KernelUpdateState.UP_TO_DATE -> colors.statusActive
+                                    KernelUpdateState.NOT_INSTALLED -> colors.textSecondary
+                                }
+                                Text(
+                                    text = summaryText,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = summaryColor,
+                                )
+                                if (info.hasInitBoot && info.initBootCheckState == InitBootCheckState.KSU_PATCHED) {
+                                    Text(
+                                        text = "检测到 ${info.initBootPartitionName} 含 KernelSU 修改，刷入时会自动还原。",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = colors.statusDegraded,
+                                    )
+                                } else if (info.hasInitBoot && info.initBootCheckState == InitBootCheckState.CHECK_FAILED) {
+                                    Text(
+                                        text = info.initBootCheckError ?: "${info.initBootPartitionName} 检测失败，已阻止刷写",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = colors.statusDanger,
+                                    )
                                 }
 
-                                // Row 2: init_boot partition (fixed-height structure, zero jump)
-                                if (info.hasInitBoot) {
-                                    val initSize = "%.1f".format(info.initBootBytes / (1024.0 * 1024.0))
+                                // Collapsible technical details (fingerprints, init_boot, backup SHA)
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable { showPartitionDetails = !showPartitionDetails }
+                                        .padding(vertical = 4.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
                                     Row(
-                                        modifier = Modifier.fillMaxWidth(),
                                         verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                                     ) {
-                                        when (info.initBootCheckState) {
-                                            InitBootCheckState.UNCHECKED -> {
-                                                if (state.isProbingBootSlot) {
-                                                    CircularProgressIndicator(
-                                                        modifier = Modifier.size(13.dp),
-                                                        strokeWidth = 1.8.dp,
-                                                        color = colors.textSecondary,
-                                                    )
-                                                } else {
-                                                    Box(
-                                                        modifier = Modifier
-                                                            .size(7.dp)
-                                                            .clip(CircleShape)
-                                                            .background(colors.statusMuted),
-                                                    )
-                                                }
-                                                Text(
-                                                    text = "${info.initBootPartitionName} ($initSize MiB) · " +
-                                                        if (state.isProbingBootSlot) "检测中…" else "待检测",
-                                                    style = PhaseRootMonoStyle,
-                                                    color = colors.textSecondary,
-                                                    modifier = Modifier.weight(1f),
-                                                )
-                                            }
-                                            InitBootCheckState.CLEAN -> {
-                                                Box(
-                                                    modifier = Modifier
-                                                        .size(7.dp)
-                                                        .clip(CircleShape)
-                                                        .background(colors.statusActive),
-                                                )
-                                                Text(
-                                                    text = "${info.initBootPartitionName} ($initSize MiB) · 原厂洁净",
-                                                    style = PhaseRootMonoStyle,
-                                                    color = colors.textSecondary,
-                                                    modifier = Modifier.weight(1f),
-                                                )
-                                            }
-                                            InitBootCheckState.KSU_PATCHED -> {
-                                                Icon(
-                                                    imageVector = Icons.Rounded.Warning,
-                                                    contentDescription = null,
-                                                    tint = colors.statusDegraded,
-                                                    modifier = Modifier.size(15.dp),
-                                                )
-                                                Text(
-                                                    text = "${info.initBootPartitionName} 已由 KernelSU 修改 · 刷入时自动还原",
-                                                    style = MaterialTheme.typography.bodySmall,
-                                                    color = colors.statusDegraded,
-                                                    modifier = Modifier.weight(1f),
-                                                )
-                                            }
-                                            InitBootCheckState.CHECK_FAILED -> {
-                                                Icon(
-                                                    imageVector = Icons.Rounded.ErrorOutline,
-                                                    contentDescription = null,
-                                                    tint = colors.statusDanger,
-                                                    modifier = Modifier.size(15.dp),
-                                                )
-                                                Text(
-                                                    text = "${info.initBootPartitionName} 检测失败 · 已阻止刷写",
-                                                    style = MaterialTheme.typography.bodySmall,
-                                                    color = colors.statusDanger,
-                                                    fontWeight = FontWeight.Medium,
-                                                    modifier = Modifier.weight(1f),
-                                                )
-                                            }
-                                            InitBootCheckState.NOT_APPLICABLE -> Unit
-                                        }
-                                    }
-                                    if (info.initBootCheckState == InitBootCheckState.CHECK_FAILED && !info.initBootCheckError.isNullOrBlank()) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Security,
+                                            contentDescription = null,
+                                            tint = if (info.hasStockBackup) colors.statusActive else colors.statusMuted,
+                                            modifier = Modifier.size(14.dp),
+                                        )
                                         Text(
-                                            text = info.initBootCheckError,
-                                            style = PhaseRootMonoStyle,
-                                            color = colors.statusDanger,
+                                            text = if (info.hasStockBackup) "已备份原厂分区" else "刷写前自动备份原厂分区",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = colors.textSecondary,
                                         )
                                     }
-                                }
-
-                                // Backup protection footer strip
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Security,
-                                        contentDescription = null,
-                                        tint = if (info.hasStockBackup) colors.statusActive else colors.statusMuted,
-                                        modifier = Modifier.size(14.dp),
-                                    )
                                     Text(
-                                        text = if (info.hasStockBackup) {
-                                            "已保护原厂备份" +
-                                                if (info.backupSha256.isNotBlank()) " · SHA ${info.backupSha256.take(10)}…" else ""
-                                        } else {
-                                            "首次刷入将自动备份原厂分区"
-                                        },
-                                        style = PhaseRootMonoStyle,
-                                        color = colors.textSecondary,
+                                        text = if (showPartitionDetails) "收起详情" else "分区详情",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = colors.primary,
                                     )
+                                }
+                                AnimatedVisibility(
+                                    visible = showPartitionDetails,
+                                    enter = fadeIn(MotionSpecs.standardTween(150)) + expandVertically(MotionSpecs.drawerTween(180)),
+                                    exit = fadeOut(MotionSpecs.fastExitTween()) + shrinkVertically(MotionSpecs.drawerTween(150)),
+                                ) {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(colors.surface1)
+                                            .padding(10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        Text(
+                                            text = "内核指纹：${info.installedStubFp.take(8).ifEmpty { "原厂" }} → ${info.bundledStubFp.take(8).ifEmpty { "就绪" }}",
+                                            style = PhaseRootMonoStyle,
+                                            color = colors.textSecondary,
+                                        )
+                                        if (info.hasInitBoot) {
+                                            val initSize = "%.1f".format(info.initBootBytes / (1024.0 * 1024.0))
+                                            val initLabel = when (info.initBootCheckState) {
+                                                InitBootCheckState.CLEAN -> "原厂未修改"
+                                                InitBootCheckState.KSU_PATCHED -> "含 KernelSU 修改"
+                                                InitBootCheckState.CHECK_FAILED -> "校验失败"
+                                                else -> "待校验"
+                                            }
+                                            Text(
+                                                text = "${info.initBootPartitionName} ($initSize MiB) · $initLabel",
+                                                style = PhaseRootMonoStyle,
+                                                color = colors.textSecondary,
+                                            )
+                                        }
+                                        if (info.hasStockBackup && info.backupSha256.isNotBlank()) {
+                                            Text(
+                                                text = "备份 SHA-256：${info.backupSha256.take(16)}…",
+                                                style = PhaseRootMonoStyle,
+                                                color = colors.textSecondary,
+                                            )
+                                        }
+                                    }
                                 }
                             } ?: Text(
                                 text = if (state.isProbingBootSlot) "正在读取当前槽位信息…" else "未读取到槽位详情，点击右上角刷新",
@@ -640,11 +493,11 @@ fun DirectFlashSheet(
             // C. 5-Stage Visual Pipeline Timeline
             if (state.isDirectFlashing || state.directFlashStep > 0 || state.directFlashStageTitle.isNotBlank()) {
                 val stages = listOf(
-                    PipelineStage(1, "分区预检与保护", "校验 boot / init_boot 状态并锁定原厂备份"),
-                    PipelineStage(2, "提取活动分区镜像", "读取当前 $slotLabel 作为源镜像与回滚快照"),
-                    PipelineStage(3, "写入内核组件与配置", "写入内核组件与配置信息"),
-                    PipelineStage(4, "写入分区并完成完整性校验", "写入目标分区并完成完整性校验"),
-                    PipelineStage(5, "整理启动镜像与同步组件", "清理旧残留并同步用户态工具"),
+                    PipelineStage(1, "分区校验与备份", "校验 boot / init_boot 分区状态并备份原厂镜像"),
+                    PipelineStage(2, "读取当前分区镜像", "提取 $slotLabel 作为源镜像与回滚基准"),
+                    PipelineStage(3, "修补 boot 镜像", "写入 PhaseRoot 内核组件与配置"),
+                    PipelineStage(4, "刷写分区并校验", "写入目标分区并执行 SHA-256 回读校验"),
+                    PipelineStage(5, "同步用户态组件", "清理旧残留并同步守护进程"),
                 )
                 // Map backend step 1..7 onto 1..5 intuitive stages
                 val currentStage = when {
@@ -812,7 +665,7 @@ fun DirectFlashSheet(
                                 modifier = Modifier.size(20.dp),
                             )
                             Text(
-                                text = "分区刷入并回读校验通过",
+                                text = "刷写完成，校验通过",
                                 style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                                 color = colors.statusActive,
                             )
@@ -993,7 +846,7 @@ fun DirectFlashSheet(
                                         modifier = Modifier.weight(1f),
                                     )
                                     Text(
-                                        text = if (inlinePassCopied) "已复制" else "随机生成 / 复制",
+                                        text = "随机生成",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = colors.primary,
                                         modifier = Modifier
@@ -1004,6 +857,7 @@ fun DirectFlashSheet(
                                                 rng.nextBytes(bytes)
                                                 val token = bytes.joinToString("") { "%02x".format(it) }
                                                 inlinePassphrase = token
+                                                inlinePassVisible = true
                                                 inlinePassCopied = false
                                             }
                                             .padding(horizontal = 6.dp, vertical = 2.dp),
@@ -1068,12 +922,12 @@ fun DirectFlashSheet(
                         }
                     }
                     val ctaText = when {
-                        state.isDirectFlashing -> state.directFlashStageTitle.ifBlank { "正在直接刷入分区…" }
-                        blocked -> "预检未通过 · 已阻止刷写"
-                        needsPassphraseSetup -> "保存口令并刷入 $slotLabel"
-                        slotInfo?.updateState == KernelUpdateState.UPDATE_AVAILABLE -> "更新内核载荷至 $slotLabel"
-                        slotInfo?.updateState == KernelUpdateState.UP_TO_DATE -> "重新刷入 $slotLabel"
-                        else -> "修补并刷入 $slotLabel"
+                        state.isDirectFlashing -> state.directFlashStageTitle.ifBlank { "正在刷写分区…" }
+                        blocked -> "校验未通过 · 已阻止刷写"
+                        needsPassphraseSetup -> "保存口令并刷写 $slotLabel"
+                        slotInfo?.updateState == KernelUpdateState.UPDATE_AVAILABLE -> "更新内核至 $slotLabel"
+                        slotInfo?.updateState == KernelUpdateState.UP_TO_DATE -> "重新刷写 $slotLabel"
+                        else -> "修补并刷写 $slotLabel"
                     }
                     val ctaContainer = when {
                         blocked -> colors.statusDanger.copy(alpha = 0.16f)
@@ -1115,7 +969,7 @@ fun DirectFlashSheet(
                                 color = colors.onPrimary,
                             )
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text(state.directFlashStageTitle.ifBlank { "正在直接刷入分区…" })
+                            Text(state.directFlashStageTitle.ifBlank { "正在刷写分区…" })
                         } else {
                             Icon(
                                 imageVector = if (blocked) Icons.Rounded.Warning else Icons.Rounded.AutoFixHigh,
@@ -1170,7 +1024,7 @@ fun DirectFlashSheet(
                             modifier = Modifier.size(19.dp),
                         )
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text("重启设备以激活新内核")
+                        Text("重启并启用新内核")
                     }
                 }
             }
@@ -1206,32 +1060,32 @@ fun DirectFlashSheet(
                         if (state.confirmRestorePending) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
-                                Button(
-                                    onClick = {
-                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                        onRequestRestoreStockBoot()
-                                    },
-                                    modifier = Modifier.weight(1f).height(40.dp),
-                                    shape = RoundedCornerShape(10.dp),
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = colors.statusDanger,
-                                        contentColor = colors.onPrimary,
-                                    ),
-                                ) {
-                                    Text("确认还原")
-                                }
                                 OutlinedButton(
                                     onClick = {
                                         showRestoreConfirm = false
                                         onCancelRestoreStockBoot()
                                     },
-                                    modifier = Modifier.weight(1f).height(40.dp),
-                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.weight(1f).height(42.dp),
+                                    shape = RoundedCornerShape(12.dp),
                                     border = BorderStroke(1.dp, colors.outlineSubtle),
                                 ) {
-                                    Text("取消")
+                                    Text("取消", color = colors.textPrimary)
+                                }
+                                Button(
+                                    onClick = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        onRequestRestoreStockBoot()
+                                    },
+                                    modifier = Modifier.weight(1f).height(42.dp),
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = colors.statusDanger,
+                                        contentColor = Color.White,
+                                    ),
+                                ) {
+                                    Text("确认还原")
                                 }
                             }
                         } else {
@@ -1275,7 +1129,7 @@ fun DirectFlashSheet(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Icon(Icons.Rounded.RestartAlt, contentDescription = null, tint = colors.textSecondary, modifier = Modifier.size(14.dp))
-                            Text("原厂还原", style = MaterialTheme.typography.labelSmall, color = colors.textSecondary, maxLines = 1)
+                            Text("还原原厂", style = MaterialTheme.typography.labelSmall, color = colors.textSecondary, maxLines = 1)
                         }
                     }
                 }
@@ -1336,7 +1190,7 @@ fun DirectFlashSheet(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text("刷入日志", style = MaterialTheme.typography.labelSmall, color = colors.textSecondary)
+                            Text("刷写日志", style = MaterialTheme.typography.labelSmall, color = colors.textSecondary)
                             IconButton(
                                 onClick = {
                                     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager

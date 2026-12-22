@@ -1,8 +1,8 @@
-# 主体视图仿真与隔离（SVE）
+# Subject View Emulation (SVE)
 
-> 本文说明 PhaseRoot 主体视图仿真（Subject View Emulation，SVE）的整体设计，包括三张主体表、仿真入口 `pr-sve`、声明式合成视图、路径归一化与多维度隔离边界。实际命令行操作见 [USAGE.md](USAGE.md)。
+> 本文说明 PhaseRoot 的 Subject View Emulation (SVE) 架构设计，涵盖三张主体表、SVE 入口 `pr-sve`、声明式合成视图、路径归一化与隔离边界。命令行操作见 [USAGE.md](USAGE.md)。
 
-> 相关文档：[系统架构](ARCHITECTURE.md) · [密钥与鉴权体系](KEY_ARCHITECTURE.md) · [安全模型](../SECURITY.md) · [使用手册](USAGE.md)
+> 相关文档：[系统架构](ARCHITECTURE.md) · [密钥与鉴权架构](KEY_ARCHITECTURE.md) · [模块接口规范](MODULE_INTERFACE.md) · [使用手册](USAGE.md)
 
 ---
 
@@ -13,7 +13,7 @@ PhaseRoot 的隐蔽策略不是全局隐藏，而是**按 UID 分档收敛**：�
 | 表 | 内核容量 | 含义 | 保守侧 |
 | --- | --- | --- | --- |
 | `allow.uids` | 64 槽 | 允许执行 `su` 并获得临时提权的主体 | 不在表内 |
-| `view.uids` | 16 槽 | 被重定向到仿真入口并接收合成视图的主体 | 不在表内 |
+| `view.uids` | 16 槽 | 重定向至 SVE 入口并接收合成视图的主体 | 不在表内 |
 | `tree.deny` | 16 槽 | 禁止访问真实管理树 `/data/adb`、并对 `/proc` 实施隔离的主体 | 在表内 |
 
 要点：
@@ -24,29 +24,29 @@ PhaseRoot 的隐蔽策略不是全局隐藏，而是**按 UID 分档收敛**：�
 
 ---
 
-## 2. 路由与仿真入口
+## 2. 路由与 SVE 入口
 
 内核在 `filename` 查找 `su` 路径（如 `/product/bin/su`、`/system/bin/su` 等编译期名字集）时按调用者 `uid` 分流：
 
 ```text
 调用者请求 /product/bin/su
         │
-        ├─ uid ∈ allow.uids  ──▶ 重定向到真实入口 /data/local/tmp/.pr_su（PHASE_SU 判定）
+        ├─ uid ∈ allow.uids  ──▶ 重定向至授权入口 /data/local/tmp/.pr_su（PHASE_SU 判定）
         │
-        └─ 其它 uid          ──▶ 重定向到仿真入口 /data/local/tmp/.pr_sve
+        └─ 其它 uid          ──▶ 重定向至 SVE 入口 /data/local/tmp/.pr_sve
                                   · 以调用者自身凭据运行
                                   · 不携带任何密钥，不触碰内核会话通道
                                   · 不访问 /data/adb 管理树
-                                  · 按常见探针形态（which / stat / --version 等）返回与未 root 设备一致的 ENOENT 或输出
+                                  · 按常见探针形态（which / stat / --version 等）返回与原厂设备一致的 ENOENT 或输出
 ```
 
-仿真入口是「兼容性外壳」而不是提权通道：若调用方按真实权限深入访问受保护对象，得到的是内核的真实拒绝结果。
+SVE 入口仅作为兼容性外壳，不是提权通道：若调用方按真实权限深入访问受保护对象，仍会收到内核的真实拒绝结果。
 
 ---
 
 ## 3. 声明式合成视图树
 
-当 `tree.deny` 主体或视图仿真路径查看视图根目录（默认 `/data/local/tmp/.pr_sve_view`）时，看到的是由清单声明并校验过的合成树，而非管理树副本。
+当 `tree.deny` 主体或 SVE 路径访问视图根目录（默认 `/data/local/tmp/.pr_sve_view`）时，看到的是由清单声明并校验过的合成树，而非管理树副本。
 
 ### 3.1 清单与体积限制
 
@@ -106,8 +106,8 @@ PhaseRoot 的隐蔽策略不是全局隐藏，而是**按 UID 分档收敛**：�
 除 `/proc` 外，内核层还包含：
 
 - KGSL 上下文与时间轴归属表（512 槽）：按 uid 隐藏不受信应用的 GPU 访问与 `gpubusy` 信息；
-- 进程名 / init 服务命名收敛与无监听端口设计（见 [SECURITY.md](../SECURITY.md) §5.1）；
-- release 载荷默认静默，不输出诊断或审计内核日志（`diag-klog` / `audit-klog` 仅为显式调试特性）。
+- 进程名 / init 服务命名收敛，且不监听任何网络端口；
+- release 内核组件默认静默，不输出诊断或审计内核日志（`diag-klog` / `audit-klog` 仅为显式调试特性）。
 
 ### 4.4 框架通道收紧（`prctl privacy`）
 
@@ -141,7 +141,7 @@ prctl sve clean  --uid 10319 --secrets <SECRETS> --state <STATE>
 prctl sve reconcile --uid 10319 --secrets <SECRETS> --state <STATE>
 prctl sve tables --state <STATE>
 
-# 发布合成视图并安装仿真入口（先视图、后入口与 shim）
+# 发布合成视图并安装 SVE 入口（先视图、后入口与 shim）
 prctl sve install --bin /data/local/tmp/new-pr-sve \
                   --entry-path /data/local/tmp/.pr_sve \
                   --root-tree /data/local/tmp/.pr_sve_view \
@@ -163,8 +163,8 @@ prctl privacy reconcile --state <STATE>
 
 ## 6. 边界与残余风险
 
-1. **视图仿真层不是强隔离**：不依赖非特权 user namespace，深探测或直接按 ACL 读取仅 root 可读对象会得到真实拒绝；它只保证未授权主体能完成常规探测而不误判环境。
-2. **`/proc` 隔离范围**：仅覆盖 VFS 进程维度；`/proc/net/*` 等全局节点与 binder / SurfaceFlinger 层未在内核钩子范围内。
-3. **框架通道依赖包名与 root**：`prctl privacy` 只作用于已安装且有包名的应用，且依赖 root 通道可用；窗口/无障碍/剪贴板/通知之外的通道（如传感器、位置、系统截图层）未覆盖。
-4. **全局命名空间残留**：守护进程名、init 服务名、入口落点、SELinux 标签与内核代码洞对有 root 或可分析 boot 镜像的检测方可见，详见 [SECURITY.md](../SECURITY.md) §5.1 与 §6。
-5. **进程启动后已打开的 fd**：仿真入口与合成树用于路径与进程探针，不对已持有的文件描述符做伪造。
+1. **SVE 不是强沙箱隔离**：不依赖非特权 user namespace，深度探测或直接按 ACL 读取仅 root 可读对象会返回真实拒绝；SVE 用于确保未授权主体在常规探测下看到与原厂一致的运行表面。
+2. **`/proc` 隔离范围**：仅覆盖 VFS 进程维度；`/proc/net/*` 等全局节点与 Binder / SurfaceFlinger 层不在内核钩子范围内。
+3. **框架通道依赖包名与 root**：`prctl privacy` 仅作用于已安装且有包名的应用，且依赖 root 通道可用；窗口/无障碍/剪贴板/通知之外的通道（如传感器、位置、系统截图层）未覆盖。
+4. **全局命名空间边界**：守护进程名、init 服务名、入口路径、SELinux 标签与内核代码洞对已持有 root 或可分析 `boot.img` 的主体可见。
+5. **已打开的文件描述符**：SVE 入口与合成树作用于路径与进程探针，不对进程已持有的 fd 做伪造。

@@ -97,6 +97,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.phaseroot.manager.BuildConfig
 import com.phaseroot.manager.data.model.KernelStatus
 import com.phaseroot.manager.data.model.SelfTestResult
+import com.phaseroot.manager.util.GitHubUpdateChecker
 import com.phaseroot.manager.util.KernelUpdateState
 import com.phaseroot.manager.ui.components.AnimatedMetricText
 import com.phaseroot.manager.ui.components.KernelRingState
@@ -211,7 +212,7 @@ fun HomeScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     val hasKernelUpdate = state.bootSlotInfo?.updateState == KernelUpdateState.UPDATE_AVAILABLE
-                    val directLabel = if (hasKernelUpdate) "可更新" else "刷入"
+                    val directLabel = if (hasKernelUpdate) "内核更新" else "内核刷写"
                     Surface(
                         onClick = viewModel::openDirectFlashSheet,
                         shape = RoundedCornerShape(20.dp),
@@ -231,7 +232,7 @@ fun HomeScreen(
                         modifier = Modifier
                             .height(36.dp)
                             .pressScale()
-                            .semantics { contentDescription = "内核刷入管理" },
+                            .semantics { contentDescription = "内核刷写" },
                     ) {
                         Row(
                             modifier = Modifier.padding(horizontal = 12.dp),
@@ -324,25 +325,43 @@ fun HomeScreen(
                             if (appUpdate != null) {
                                 item(key = "app_update_card") {
                                     val ctx = LocalContext.current
-                                    val summaryLine = appUpdate.releaseNotes.lineSequence()
-                                        .map { it.trim().trimStart('#', '-', '*', ' ') }
-                                        .firstOrNull { it.isNotEmpty() && !it.startsWith("PhaseRoot") }
-                                        ?: "点击查看 GitHub 发布说明并下载最新安装包"
+                                    var notesExpanded by remember(appUpdate.tagName) { mutableStateOf(false) }
+                                    val cleanNotes = remember(appUpdate.releaseNotes) {
+                                        appUpdate.releaseNotes.lineSequence()
+                                            .map { it.trim() }
+                                            .filter { it.isNotEmpty() && !it.startsWith("---") && !it.startsWith("```") }
+                                            .map { line ->
+                                                when {
+                                                    line.startsWith("#") -> line.trimStart('#', ' ').replace("**", "")
+                                                    line.startsWith("- ") || line.startsWith("* ") -> "• " + line.drop(2).replace("**", "").replace("`", "")
+                                                    else -> line.replace("**", "").replace("`", "")
+                                                }
+                                            }
+                                            .take(12)
+                                            .toList()
+                                    }
                                     Surface(
                                         shape = RoundedCornerShape(18.dp),
-                                        color = colors.statusActive.copy(alpha = 0.10f),
-                                        border = BorderStroke(1.dp, colors.statusActive.copy(alpha = 0.38f)),
-                                        modifier = Modifier.fillMaxWidth(),
+                                        color = colors.surface1,
+                                        border = BorderStroke(1.dp, colors.statusActive.copy(alpha = 0.36f)),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .then(
+                                                if (reducedMotion) Modifier else Modifier.animateContentSize(MotionSpecs.SheetContentSpring),
+                                            ),
                                     ) {
                                         Column(
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .padding(horizontal = 14.dp, vertical = 12.dp),
-                                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                                                .padding(14.dp),
+                                            verticalArrangement = Arrangement.spacedBy(10.dp),
                                         ) {
                                             Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clickable { notesExpanded = !notesExpanded },
                                                 verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                horizontalArrangement = Arrangement.spacedBy(10.dp),
                                             ) {
                                                 Icon(
                                                     imageVector = Icons.Rounded.SystemUpdateAlt,
@@ -350,64 +369,94 @@ fun HomeScreen(
                                                     tint = colors.statusActive,
                                                     modifier = Modifier.size(18.dp),
                                                 )
-                                                Text(
-                                                    text = "发现应用新版本 ${appUpdate.tagName}",
-                                                    style = MaterialTheme.typography.titleSmall,
-                                                    color = colors.statusActive,
-                                                    modifier = Modifier.weight(1f),
-                                                )
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(
+                                                        text = "新版本 ${appUpdate.tagName}",
+                                                        style = MaterialTheme.typography.titleSmall,
+                                                        color = colors.textPrimary,
+                                                    )
+                                                    Text(
+                                                        text = if (notesExpanded) "点击收起更新日志" else "点击展开更新日志",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = colors.statusActive,
+                                                    )
+                                                }
                                                 Surface(
                                                     onClick = viewModel::dismissAppUpdateBanner,
                                                     shape = CircleShape,
-                                                    color = colors.surface1,
-                                                    modifier = Modifier.size(26.dp),
+                                                    color = colors.surface2,
+                                                    modifier = Modifier.size(28.dp),
                                                 ) {
                                                     Box(contentAlignment = Alignment.Center) {
                                                         Icon(
                                                             imageVector = Icons.Rounded.Close,
-                                                            contentDescription = "忽略本次更新提示",
+                                                            contentDescription = "忽略本次更新",
                                                             tint = colors.textSecondary,
                                                             modifier = Modifier.size(14.dp),
                                                         )
                                                     }
                                                 }
                                             }
-                                            Text(
-                                                text = summaryLine,
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = colors.textSecondary,
-                                                maxLines = 2,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            AnimatedVisibility(
+                                                visible = notesExpanded,
+                                                enter = fadeIn(MotionSpecs.standardTween(160)) + expandVertically(MotionSpecs.drawerTween(200)),
+                                                exit = fadeOut(MotionSpecs.fastExitTween()) + shrinkVertically(MotionSpecs.drawerTween(160)),
                                             ) {
-                                                Button(
-                                                    onClick = {
-                                                        val target = appUpdate.apkDownloadUrl ?: appUpdate.htmlUrl
-                                                        runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(target))) }
-                                                    },
-                                                    modifier = Modifier.weight(1f).height(38.dp).pressScale(),
-                                                    shape = RoundedCornerShape(11.dp),
-                                                    colors = ButtonDefaults.buttonColors(
-                                                        containerColor = colors.statusActive,
-                                                        contentColor = colors.onPrimary,
-                                                    ),
-                                                ) {
-                                                    Text("下载更新", style = MaterialTheme.typography.labelMedium)
-                                                }
-                                                Surface(
-                                                    onClick = {
-                                                        runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(appUpdate.htmlUrl))) }
-                                                    },
-                                                    shape = RoundedCornerShape(11.dp),
-                                                    color = colors.surface1,
-                                                    border = BorderStroke(1.dp, colors.outlineSubtle),
-                                                    modifier = Modifier.weight(0.7f).height(38.dp).pressScale(),
-                                                ) {
-                                                    Box(contentAlignment = Alignment.Center) {
-                                                        Text("发布详情", style = MaterialTheme.typography.labelMedium, color = colors.textPrimary)
+                                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                                    Surface(
+                                                        shape = RoundedCornerShape(12.dp),
+                                                        color = colors.surface2,
+                                                        modifier = Modifier.fillMaxWidth(),
+                                                    ) {
+                                                        Column(
+                                                            modifier = Modifier.padding(12.dp),
+                                                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                                                        ) {
+                                                            if (cleanNotes.isEmpty()) {
+                                                                Text(
+                                                                    text = "该版本未附带更新说明，可前往发布页查看。",
+                                                                    style = MaterialTheme.typography.bodySmall,
+                                                                    color = colors.textSecondary,
+                                                                )
+                                                            } else {
+                                                                cleanNotes.forEach { line ->
+                                                                    Text(
+                                                                        text = line,
+                                                                        style = MaterialTheme.typography.bodySmall,
+                                                                        color = colors.textPrimary,
+                                                                    )
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                    Row(
+                                                        modifier = Modifier.fillMaxWidth(),
+                                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                                    ) {
+                                                        androidx.compose.material3.OutlinedButton(
+                                                            onClick = {
+                                                                runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(appUpdate.htmlUrl))) }
+                                                            },
+                                                            modifier = Modifier.weight(1f).height(42.dp).pressScale(),
+                                                            shape = RoundedCornerShape(12.dp),
+                                                            border = BorderStroke(1.dp, colors.outlineSubtle),
+                                                        ) {
+                                                            Text("发布页", style = MaterialTheme.typography.labelMedium)
+                                                        }
+                                                        Button(
+                                                            onClick = {
+                                                                val target = GitHubUpdateChecker.resolveDownloadUrl(appUpdate, state.githubMirrorEnabled)
+                                                                runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(target))) }
+                                                            },
+                                                            modifier = Modifier.weight(1f).height(42.dp).pressScale(),
+                                                            shape = RoundedCornerShape(12.dp),
+                                                            colors = ButtonDefaults.buttonColors(
+                                                                containerColor = colors.primary,
+                                                                contentColor = colors.onPrimary,
+                                                            ),
+                                                        ) {
+                                                            Text("下载更新", style = MaterialTheme.typography.labelMedium)
+                                                        }
                                                     }
                                                 }
                                             }
@@ -532,6 +581,7 @@ fun HomeScreen(
             onDismiss = viewModel::dismissPowerSheet,
         )
     }
+
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -566,17 +616,17 @@ private fun HeroKernelCard(
     val titleText = when {
         status != null && status.kernelActive -> "内核已激活"
         status != null -> "内核未激活"
-        migrationReady -> "准备迁移至 PhaseRoot"
+        migrationReady -> "内核迁移"
         state.errorCode == "EACCES" -> "口令校验失败"
         else -> "未连接"
     }
 
     val subtitleText = when {
-        status != null && status.kernelActive -> "已接入 ${status.bootPartitionName} · 点击管理连接与镜像"
-        status != null -> "等待连接 · 点击配置口令或修补镜像"
-        migrationReady -> "已检测到 ${state.directRootChannelLabel ?: "外部 Root"} · 无需先输入口令，一键设置并刷入"
+        status != null && status.kernelActive -> "${status.bootPartitionName} · 管理连接与镜像修补"
+        status != null -> "等待连接 · 配置访问口令或修补镜像"
+        migrationReady -> "检测到 ${state.directRootChannelLabel ?: "外部 Root"}，可直接迁移并刷写 PhaseRoot"
         state.errorMessage != null -> state.errorMessage
-        else -> "点击配置访问口令或修补镜像"
+        else -> "配置访问口令或修补 boot 镜像"
     }
 
     val borderColorState = animateColorAsState(
@@ -724,7 +774,7 @@ private fun HeroKernelCard(
                                     modifier = Modifier.size(15.dp),
                                 )
                                 Text(
-                                    text = "开始迁移刷入",
+                                    text = "开始内核迁移",
                                     style = MaterialTheme.typography.labelMedium,
                                     color = colors.statusActive,
                                     maxLines = 1,
@@ -735,7 +785,7 @@ private fun HeroKernelCard(
                     }
 
                     if (status != null) {
-                        Spacer(modifier = Modifier.height(16.dp))
+                        Spacer(modifier = Modifier.height(14.dp))
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -746,40 +796,27 @@ private fun HeroKernelCard(
                                 colors.statusDegraded
                             }
                             StatusBadge(label = "SELinux ${status.selinuxMode}", tint = selinuxColor)
-                            // The authorization daemon signs root grants: when offline, all su requests fail closed.
                             StatusBadge(
-                                label = if (status.daemonReady) "授权服务 在线" else "授权服务 离线",
-                                tint = if (status.daemonReady) selinuxColor else colors.statusDanger,
+                                label = if (status.daemonReady) "授权服务在线" else "授权服务离线",
+                                tint = if (status.daemonReady) colors.statusActive else colors.statusDanger,
                             )
-                            StatusBadge(label = "入口 ${status.entryLabel}", tint = colors.textSecondary)
-                            StatusBadge(
-                                label = if (status.kernelsuActive) "KernelSU 运行中" else "独立运行",
-                                tint = if (status.kernelsuActive) colors.statusDegraded else colors.statusMuted,
-                            )
-                            when (state.bootSlotInfo?.updateState) {
-                                KernelUpdateState.UPDATE_AVAILABLE -> {
-                                    Surface(
-                                        onClick = onOpenDirectFlash,
-                                        shape = RoundedCornerShape(999.dp),
-                                        color = colors.statusDegraded.copy(alpha = 0.14f),
-                                        border = BorderStroke(1.dp, colors.statusDegraded.copy(alpha = 0.36f)),
-                                        modifier = Modifier.pressScale(),
-                                    ) {
-                                        Text(
-                                            text = "有内核更新",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = colors.statusDegraded,
-                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                                        )
-                                    }
-                                }
-                                KernelUpdateState.UP_TO_DATE -> {
-                                    StatusBadge(
-                                        label = "内核已同步",
-                                        tint = colors.statusActive,
+                            if (state.bootSlotInfo?.updateState == KernelUpdateState.UPDATE_AVAILABLE) {
+                                Surface(
+                                    onClick = onOpenDirectFlash,
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = colors.statusDegraded.copy(alpha = 0.14f),
+                                    border = BorderStroke(1.dp, colors.statusDegraded.copy(alpha = 0.36f)),
+                                    modifier = Modifier.pressScale(),
+                                ) {
+                                    Text(
+                                        text = "内核可更新",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = colors.statusDegraded,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                                     )
                                 }
-                                else -> Unit
+                            } else if (status.kernelsuActive) {
+                                StatusBadge(label = "KernelSU 共存", tint = colors.statusDegraded)
                             }
                         }
                     }
@@ -1124,20 +1161,29 @@ private fun DeviceTelemetryCard(
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 SpecCell(
-                    label = "内核",
-                    value = telemetry.kernelVersion,
-                    isMono = true,
-                    maxLines = 2,
-                    copyable = true,
-                    modifier = Modifier.weight(1.25f),
-                )
-                SpecCell(
                     label = "安全补丁",
                     value = telemetry.securityPatch,
                     isMono = true,
-                    modifier = Modifier.weight(0.85f),
+                    modifier = Modifier.weight(1f),
+                )
+                SpecCell(
+                    label = "架构",
+                    value = telemetry.abi,
+                    isMono = true,
+                    modifier = Modifier.weight(1f),
                 )
             }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            SpecCell(
+                label = "内核版本",
+                value = telemetry.kernelVersion,
+                isMono = true,
+                maxLines = 2,
+                copyable = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
             }
         }
     }
@@ -1220,331 +1266,7 @@ private fun SpecCell(
     }
 }
 
-@Composable
-private fun CompactSelfTestBar(
-    state: HomeUiState,
-    onRunSelfTest: () -> Unit,
-) {
-    val colors = PhaseRootThemeTokens.colors
-    val reducedMotion = LocalReducedMotion.current
-    val canRun = !state.isRunningSelfTest && state.status != null
 
-    Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .then(
-                if (reducedMotion) Modifier else Modifier.animateContentSize(MotionSpecs.SheetContentSpring),
-            ),
-        shape = RoundedCornerShape(22.dp),
-        color = colors.surface1,
-        border = BorderStroke(1.dp, colors.outlineSubtle),
-        tonalElevation = 0.dp,
-        shadowElevation = 0.dp,
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 18.dp, vertical = 14.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "提权链路自检",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = colors.textPrimary,
-                    )
-                    Spacer(modifier = Modifier.height(2.dp))
-                    Text(
-                        text = "验证提权与自动还原闭环",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = colors.textSecondary,
-                    )
-                }
-                Spacer(modifier = Modifier.width(12.dp))
-                Button(
-                    onClick = onRunSelfTest,
-                    enabled = canRun,
-                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 0.dp),
-                    modifier = Modifier
-                        .height(44.dp)
-                        .pressScale(enabled = canRun),
-                    shape = RoundedCornerShape(22.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = colors.primary,
-                        contentColor = colors.onPrimary,
-                        disabledContainerColor = colors.surface2,
-                        disabledContentColor = colors.statusMuted,
-                    ),
-                ) {
-                    Crossfade(
-                        targetState = state.isRunningSelfTest,
-                        animationSpec = tween(
-                            if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else MotionSpecs.BUTTON_CROSSFADE_MS,
-                        ),
-                        label = "self_test_btn_crossfade",
-                    ) { running ->
-                        if (running) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
-                                strokeWidth = 2.dp,
-                                color = colors.onPrimary,
-                            )
-                        } else {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(
-                                    imageVector = Icons.Rounded.PlayArrow,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text(text = "自检", style = MaterialTheme.typography.labelMedium)
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (state.selfTestError != null) {
-                Spacer(modifier = Modifier.height(10.dp))
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(colors.statusDanger.copy(alpha = 0.14f))
-                        .padding(10.dp),
-                ) {
-                    Text(
-                        text = state.selfTestError,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = colors.statusDanger,
-                    )
-                }
-            }
-
-            AnimatedVisibility(
-                visible = state.isRunningSelfTest,
-                enter = fadeIn(MotionSpecs.standardTween(180)) + expandVertically(MotionSpecs.drawerTween(240)),
-                exit = fadeOut(MotionSpecs.standardTween(140)) + shrinkVertically(MotionSpecs.drawerTween(200)),
-            ) {
-                Column {
-                    Spacer(modifier = Modifier.height(12.dp))
-                    SelfTestPipelineStepper(
-                        isRunning = true,
-                        result = null,
-                    )
-                }
-            }
-
-            state.selfTestResult?.let { result ->
-                Spacer(modifier = Modifier.height(12.dp))
-                SelfTestResultPanel(result = result)
-            }
-        }
-    }
-}
-
-@Composable
-private fun HeroQuickActionDeck(
-    isRefreshing: Boolean,
-    isRunningSelfTest: Boolean,
-    canRunSelfTest: Boolean,
-    onConnect: () -> Unit,
-    onPatch: () -> Unit,
-    onRefresh: () -> Unit,
-    onSelfTest: () -> Unit,
-) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        QuickDeckTile(
-            icon = Icons.Rounded.Key,
-            label = "连接口令",
-            onClick = onConnect,
-            modifier = Modifier.weight(1f),
-        )
-        QuickDeckTile(
-            icon = Icons.Rounded.AutoFixHigh,
-            label = "修补镜像",
-            onClick = onPatch,
-            modifier = Modifier.weight(1f),
-        )
-        QuickDeckTile(
-            icon = Icons.Rounded.Refresh,
-            label = "刷新状态",
-            isBusy = isRefreshing,
-            enabled = !isRefreshing,
-            onClick = onRefresh,
-            modifier = Modifier.weight(1f),
-        )
-        QuickDeckTile(
-            icon = Icons.Rounded.PlayArrow,
-            label = "一键自检",
-            isBusy = isRunningSelfTest,
-            enabled = canRunSelfTest,
-            onClick = onSelfTest,
-            modifier = Modifier.weight(1f),
-        )
-    }
-}
-
-@Composable
-private fun QuickDeckTile(
-    icon: ImageVector,
-    label: String,
-    isBusy: Boolean = false,
-    enabled: Boolean = true,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val colors = PhaseRootThemeTokens.colors
-    val haptic = LocalHapticFeedback.current
-    Surface(
-        onClick = {
-            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-            onClick()
-        },
-        enabled = enabled,
-        shape = RoundedCornerShape(14.dp),
-        color = colors.surface2,
-        border = BorderStroke(1.dp, colors.outlineSubtle),
-        modifier = modifier
-            .height(60.dp)
-            .pressScale(enabled = enabled, pressedScale = 0.95f),
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 4.dp, vertical = 8.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center,
-        ) {
-            if (isBusy) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(16.dp),
-                    strokeWidth = 2.dp,
-                    color = colors.textPrimary,
-                )
-            } else {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = label,
-                    tint = if (enabled) colors.textPrimary else colors.statusMuted,
-                    modifier = Modifier.size(17.dp),
-                )
-            }
-            Spacer(modifier = Modifier.height(5.dp))
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelSmall,
-                color = if (enabled) colors.textSecondary else colors.statusMuted,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-    }
-}
-
-@Composable
-private fun SelfTestPipelineStepper(
-    isRunning: Boolean,
-    result: SelfTestResult?,
-) {
-    val colors = PhaseRootThemeTokens.colors
-    val steps = if (result != null) {
-        listOf(
-            "当前态" to "UID ${result.uidBefore}",
-            "提权态" to "UID ${result.uidElevated}",
-            "已还原" to "UID ${result.uidReverted}",
-        )
-    } else {
-        listOf(
-            "当前态" to "采样中",
-            "提权态" to "验证中",
-            "已还原" to "待闭环",
-        )
-    }
-
-    val activeTint = when {
-        isRunning -> colors.statusDegraded
-        result?.passed == true -> colors.statusActive
-        else -> colors.statusDanger
-    }
-
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .background(colors.surface1)
-            .padding(horizontal = 10.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        steps.forEachIndexed { idx, (title, detail) ->
-            val nodeDone = result != null || (isRunning && idx == 0)
-            val nodeColor = if (nodeDone) activeTint else colors.statusMuted
-            Column(
-                modifier = Modifier.weight(1f),
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(22.dp)
-                        .clip(CircleShape)
-                        .background(nodeColor.copy(alpha = 0.16f)),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    if (isRunning && idx == 1) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(12.dp),
-                            strokeWidth = 1.8.dp,
-                            color = activeTint,
-                        )
-                    } else if (result?.passed == true) {
-                        Icon(
-                            imageVector = Icons.Rounded.Check,
-                            contentDescription = null,
-                            tint = activeTint,
-                            modifier = Modifier.size(13.dp),
-                        )
-                    } else {
-                        Text(
-                            text = "${idx + 1}",
-                            style = PhaseRootMonoStyle,
-                            color = nodeColor,
-                        )
-                    }
-                }
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = colors.textPrimary,
-                    maxLines = 1,
-                )
-                Text(
-                    text = detail,
-                    style = PhaseRootMonoStyle,
-                    color = nodeColor,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            if (idx < steps.lastIndex) {
-                Box(
-                    modifier = Modifier
-                        .width(18.dp)
-                        .height(2.dp)
-                        .clip(CircleShape)
-                        .background(if (result != null) activeTint.copy(alpha = 0.55f) else colors.outlineSubtle),
-                )
-            }
-        }
-    }
-}
 
 @Composable
 private fun StatusBadge(
@@ -1628,125 +1350,5 @@ private fun HashCopyRow(
                 modifier = Modifier.size(18.dp),
             )
         }
-    }
-}
-
-@Composable
-private fun SelfTestResultPanel(result: SelfTestResult) {
-    val colors = PhaseRootThemeTokens.colors
-    val context = LocalContext.current
-    val haptic = LocalHapticFeedback.current
-    val badgeColor = if (result.passed) colors.statusActive else colors.statusDanger
-    var copied by remember { mutableStateOf(false) }
-
-    LaunchedEffect(copied) {
-        if (copied) {
-            delay(1500L)
-            copied = false
-        }
-    }
-
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .background(colors.surface2)
-            .padding(12.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        SelfTestPipelineStepper(
-            isRunning = false,
-            result = result,
-        )
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = "自检回执",
-                style = MaterialTheme.typography.labelMedium,
-                color = colors.textSecondary,
-            )
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Surface(
-                    shape = RoundedCornerShape(8.dp),
-                    color = colors.surface1,
-                    border = BorderStroke(1.dp, colors.outlineSubtle),
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable {
-                            val summary = buildString {
-                                appendLine("SelfTest: ${if (result.passed) "PASSED" else "FAILED"}")
-                                appendLine("UID: ${result.uidBefore} -> ${result.uidElevated} -> ${result.uidReverted}")
-                                appendLine("SELinux: ${result.ctxBefore} -> ${result.ctxElevated} -> ${result.ctxReverted}")
-                                append("CapEff: ${result.capEff}")
-                            }
-                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            cm.setPrimaryClip(ClipData.newPlainText("PhaseRoot 自检回执", summary))
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            copied = true
-                        },
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Icon(
-                            imageVector = if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
-                            contentDescription = "复制自检回执",
-                            tint = if (copied) colors.statusActive else colors.textSecondary,
-                            modifier = Modifier.size(13.dp),
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text(
-                            text = if (copied) "已复制" else "复制",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (copied) colors.statusActive else colors.textSecondary,
-                        )
-                    }
-                }
-                StatusBadge(
-                    label = if (result.passed) "通过 · 已还原" else "异常",
-                    tint = badgeColor,
-                )
-            }
-        }
-        SelfTestTraceLine(
-            label = "UID",
-            value = "${result.uidBefore} -> ${result.uidElevated} -> ${result.uidReverted}",
-        )
-        SelfTestTraceLine(
-            label = "SELinux",
-            value = "${result.ctxBefore} -> ${result.ctxElevated} -> ${result.ctxReverted}",
-        )
-        SelfTestTraceLine(
-            label = "CapEff",
-            value = result.capEff,
-        )
-    }
-}
-
-@Composable
-private fun SelfTestTraceLine(
-    label: String,
-    value: String,
-) {
-    val colors = PhaseRootThemeTokens.colors
-    Column {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelSmall,
-            color = colors.textSecondary,
-        )
-        Text(
-            text = value,
-            style = PhaseRootMonoStyle,
-            color = colors.textPrimary,
-        )
     }
 }

@@ -5,13 +5,18 @@ import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -31,10 +36,14 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
@@ -59,7 +68,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.phaseroot.manager.BuildConfig
 import com.phaseroot.manager.data.bridge.ClientEnrollmentKey
 import com.phaseroot.manager.data.model.ThemeMode
+import com.phaseroot.manager.ui.components.PhaseRootMark
 import com.phaseroot.manager.ui.components.PhaseRootSegmentedControl
+import com.phaseroot.manager.util.GitHubUpdateChecker
 import com.phaseroot.manager.ui.components.PhaseRootSnackbarHost
 import com.phaseroot.manager.ui.components.PhaseRootSwitch
 import com.phaseroot.manager.ui.components.StaggeredEntrance
@@ -89,6 +100,7 @@ fun SettingsScreen(
     val resolver = context.contentResolver
     val scope = rememberCoroutineScope()
     var entranceSettled by rememberSaveable { mutableStateOf(false) }
+    var showAboutScreen by rememberSaveable { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         if (!entranceSettled) {
@@ -135,26 +147,56 @@ fun SettingsScreen(
         },
     ) { innerPadding ->
         val bottomSpace = if (isExpandedWidth) 28.dp else 108.dp
-        LazyColumn(
+        AnimatedContent(
+            targetState = showAboutScreen,
+            transitionSpec = {
+                if (reducedMotion) {
+                    fadeIn(tween(MotionSpecs.REDUCED_FADE_MS)) togetherWith
+                        fadeOut(tween(MotionSpecs.REDUCED_FADE_MS))
+                } else if (targetState) {
+                    (slideInHorizontally(MotionSpecs.drawerTween(260)) { it / 4 } + fadeIn(MotionSpecs.standardTween(200))) togetherWith
+                        (slideOutHorizontally(MotionSpecs.drawerTween(220)) { -it / 6 } + fadeOut(MotionSpecs.fastExitTween(140)))
+                } else {
+                    (slideInHorizontally(MotionSpecs.drawerTween(240)) { -it / 6 } + fadeIn(MotionSpecs.standardTween(180))) togetherWith
+                        (slideOutHorizontally(MotionSpecs.drawerTween(220)) { it / 4 } + fadeOut(MotionSpecs.fastExitTween(140)))
+                }
+            },
+            label = "settings_about_nav",
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding),
-            contentPadding = PaddingValues(
-                start = 16.dp,
-                end = 16.dp,
-                top = 16.dp,
-                bottom = bottomSpace,
-            ),
-            verticalArrangement = Arrangement.spacedBy(18.dp),
+        ) { isAbout ->
+            if (isAbout) {
+                AboutScreen(
+                    isExpandedWidth = isExpandedWidth,
+                    onBack = { showAboutScreen = false },
+                )
+            } else {
+        Column(
+            modifier = Modifier.fillMaxSize(),
         ) {
-            item(key = "header") {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 Text(
                     text = "设置",
                     style = MaterialTheme.typography.headlineSmall,
                     color = colors.textPrimary,
-                    modifier = Modifier.padding(start = 4.dp),
                 )
             }
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(
+                    start = 16.dp,
+                    end = 16.dp,
+                    top = 2.dp,
+                    bottom = bottomSpace,
+                ),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
 
             item(key = "appearance_section") {
                 StaggeredEntrance(index = 0, animate = !entranceSettled) {
@@ -190,7 +232,7 @@ fun SettingsScreen(
                     SettingsGroup(title = "实验性功能") {
                         SettingToggleRow(
                             title = "SVE",
-                            subtitle = "为指定未授权应用提供独立视图与隐私隔离，开启后可在「授权」页按应用配置。",
+                            subtitle = "Subject View Emulation，为未授权应用提供独立视图隔离，开启后可在「授权」页按应用配置。",
                             checked = state.sveStatus.enabled,
                             isBusy = state.isSveBusy,
                             onCheckedChange = {
@@ -201,9 +243,9 @@ fun SettingsScreen(
                         val statusText = when {
                             state.isSveBusy -> "正在切换 SVE..."
                             state.sveStatus.enabled && state.sveStatus.runtimeUids.size != state.sveStatus.uids.size ->
-                                "已开启 · 内核生效 ${state.sveStatus.runtimeUids.size} / 共配置 ${state.sveStatus.uids.size} 个应用"
-                            state.sveStatus.enabled -> "已开启 · 正在保护 ${state.sveStatus.runtimeUids.size} 个应用"
-                            else -> "未开启"
+                                "已启用 · 内核生效 ${state.sveStatus.runtimeUids.size} / 已配置 ${state.sveStatus.uids.size} 个应用"
+                            state.sveStatus.enabled -> "已启用 · 生效应用 ${state.sveStatus.runtimeUids.size} 个"
+                            else -> "未启用"
                         }
                         val statusColor by animateColorAsState(
                             targetValue = if (state.sveStatus.enabled) MaterialTheme.colorScheme.primary else colors.textSecondary,
@@ -227,38 +269,16 @@ fun SettingsScreen(
 
             item(key = "env_section") {
                 StaggeredEntrance(index = 2, animate = !entranceSettled) {
-                    SettingsGroup(title = "环境隐藏") {
+                    SettingsGroup(title = "安全与环境") {
                         val bootPropSubtitle = when {
                             state.bootPropStatus.persisted && state.bootPropStatus.hardened ->
                                 "已生效 · 引导状态已对齐"
-                            state.bootPropStatus.persisted && !state.bootPropStatus.hardened -> {
-                                val diag = buildList {
-                                    if (state.bootPropStatus.flashLocked.isNotBlank()) add("locked=${state.bootPropStatus.flashLocked}")
-                                    if (state.bootPropStatus.verifiedBootState.isNotBlank()) add("vbs=${state.bootPropStatus.verifiedBootState}")
-                                    if (state.bootPropStatus.vbmetaState.isNotBlank()) add("vbmeta=${state.bootPropStatus.vbmetaState}")
-                                    if (state.bootPropStatus.verityMode.isNotBlank()) add("verity=${state.bootPropStatus.verityMode}")
-                                }.joinToString(" · ")
-                                if (diag.isNotBlank()) {
-                                    "已开启持久化，但部分属性尚未生效（$diag），可点击重试"
-                                } else {
-                                    "已开启持久化，但部分属性尚未生效，可点击重试"
-                                }
-                            }
+                            state.bootPropStatus.persisted && !state.bootPropStatus.hardened ->
+                                "部分引导属性尚未生效，可点击下方重试"
                             state.bootPropStatus.hardened ->
                                 "本次运行有效 · 重启后恢复默认"
-                            else -> {
-                                val diag = buildList {
-                                    if (state.bootPropStatus.flashLocked.isNotBlank()) add("locked=${state.bootPropStatus.flashLocked}")
-                                    if (state.bootPropStatus.verifiedBootState.isNotBlank()) add("vbs=${state.bootPropStatus.verifiedBootState}")
-                                    if (state.bootPropStatus.vbmetaState.isNotBlank()) add("vbmeta=${state.bootPropStatus.vbmetaState}")
-                                    if (state.bootPropStatus.verityMode.isNotBlank()) add("verity=${state.bootPropStatus.verityMode}")
-                                }.joinToString(" · ")
-                                if (diag.isNotBlank()) {
-                                    "保持系统引导状态属性一致（当前 $diag）"
-                                } else {
-                                    "保持系统引导状态属性一致，降低环境检测干扰。"
-                                }
-                            }
+                            else ->
+                                "保持系统引导状态属性一致，降低环境检测干扰"
                         }
                         SettingToggleRow(
                             title = "Bootloader 属性隐藏",
@@ -270,135 +290,247 @@ fun SettingsScreen(
                             },
                         )
                         if (state.bootPropStatus.persisted && !state.bootPropStatus.hardened && !state.isPropBusy) {
-                            TextButton(
+                            Spacer(modifier = Modifier.height(6.dp))
+                            OutlinedButton(
                                 onClick = viewModel::reapplyBootProps,
-                                modifier = Modifier.pressScale(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(40.dp)
+                                    .pressScale(),
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, colors.outlineSubtle),
                             ) {
-                                Text("立即重试对齐")
+                                Text("重新对齐属性", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(12.dp))
+                        HorizontalDivider(color = colors.outlineSubtle, thickness = 1.dp)
+                        Spacer(modifier = Modifier.height(12.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "客户端公钥",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = colors.textPrimary,
+                                )
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = "导出本机公钥文件，用于设备登记",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.textSecondary,
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = { exportClientKey.launch("phaseroot-client-public.pem") },
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, colors.outlineSubtle),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                                modifier = Modifier
+                                    .height(36.dp)
+                                    .pressScale(),
+                            ) {
+                                Text("导出", style = MaterialTheme.typography.labelMedium)
                             }
                         }
                     }
                 }
             }
 
-            item(key = "client_enrollment") {
-                StaggeredEntrance(index = 3, animate = !entranceSettled) {
-                    SettingsGroup(title = "客户端公钥") {
-                        Text(
-                            "导出本机公钥文件，用于设备登记。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = colors.textSecondary,
-                        )
-                        TextButton(
-                            onClick = { exportClientKey.launch("phaseroot-client-public.pem") },
-                            modifier = Modifier.pressScale(),
-                        ) {
-                            Text("导出公钥")
-                        }
-                    }
-                }
-            }
-
-            item(key = "about_section") {
+            item(key = "update_section") {
                 StaggeredEntrance(index = 4, animate = !entranceSettled) {
-                    SettingsGroup(title = "关于") {
-                        Text(
-                            text = "PhaseRoot v${BuildConfig.VERSION_NAME}",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = colors.textPrimary,
+                    SettingsGroup(title = "更新与网络") {
+                        SettingToggleRow(
+                            title = "GitHub 镜像加速",
+                            subtitle = "未开启 VPN 时可打开，检查更新与下载安装包将走国内镜像",
+                            checked = state.appPreferences.githubMirrorEnabled,
+                            onCheckedChange = viewModel::setGithubMirrorEnabled,
                         )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = "无感内核权限管理 · 模块环境 · 隔离视图",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = colors.textSecondary,
-                        )
-                        Spacer(modifier = Modifier.height(6.dp))
-                        Text(
-                            text = "架构：arm64-v8a · 协议：GPL-2.0-only",
-                            style = PhaseRootMonoStyle,
-                            color = colors.statusMuted,
-                        )
-                        Spacer(modifier = Modifier.height(10.dp))
+                        Spacer(modifier = Modifier.height(12.dp))
                         HorizontalDivider(color = colors.outlineSubtle, thickness = 1.dp)
-                        Spacer(modifier = Modifier.height(6.dp))
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        Spacer(modifier = Modifier.height(12.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
-                            TextButton(
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "应用更新",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = colors.textPrimary,
+                                )
+                                Spacer(modifier = Modifier.height(2.dp))
+                                val statusLine = state.updateCheckStatusText
+                                    ?: "当前版本 v${BuildConfig.VERSION_NAME}"
+                                Text(
+                                    text = statusLine,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (state.updateCheckResult?.hasUpdate == true) {
+                                        colors.statusActive
+                                    } else {
+                                        colors.textSecondary
+                                    },
+                                )
+                            }
+                            Button(
                                 onClick = viewModel::checkForUpdates,
                                 enabled = !state.isCheckingUpdate,
+                                shape = RoundedCornerShape(12.dp),
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
                                 modifier = Modifier.pressScale(enabled = !state.isCheckingUpdate),
                             ) {
                                 if (state.isCheckingUpdate) {
                                     CircularProgressIndicator(
                                         modifier = Modifier.size(14.dp),
                                         strokeWidth = 2.dp,
-                                        color = colors.primary,
+                                        color = colors.onPrimary,
                                     )
                                     Spacer(modifier = Modifier.width(6.dp))
-                                    Text("检查中…")
+                                    Text("检查中", style = MaterialTheme.typography.labelMedium)
                                 } else {
-                                    Text("检查更新")
+                                    Text("检查更新", style = MaterialTheme.typography.labelMedium)
                                 }
                             }
-                            TextButton(
-                                onClick = {
-                                    runCatching {
-                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/basic409/PhaseRoot")))
-                                    }
-                                },
-                                modifier = Modifier.pressScale(),
-                            ) {
-                                Text("GitHub 仓库")
-                            }
-                            TextButton(
-                                onClick = {
-                                    runCatching {
-                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/basic409/PhaseRoot/issues")))
-                                    }
-                                },
-                                modifier = Modifier.pressScale(),
-                            ) {
-                                Text("问题反馈")
-                            }
-                        }
-                        state.updateCheckStatusText?.let { msg ->
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = msg,
-                                style = PhaseRootMonoStyle,
-                                color = colors.statusActive,
-                            )
                         }
                         state.updateCheckResult?.takeIf { it.hasUpdate }?.let { info ->
-                            Spacer(modifier = Modifier.height(6.dp))
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                androidx.compose.material3.Button(
-                                    onClick = {
-                                        val target = info.apkDownloadUrl ?: info.htmlUrl
-                                        runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(target))) }
-                                    },
-                                    modifier = Modifier.pressScale(),
+                            val noteLines = remember(info.releaseNotes) {
+                                info.releaseNotes.lineSequence()
+                                    .map { it.trim() }
+                                    .filter { it.isNotEmpty() && !it.startsWith("---") && !it.startsWith("```") }
+                                    .map { line ->
+                                        when {
+                                            line.startsWith("#") -> line.trimStart('#', ' ').replace("**", "")
+                                            line.startsWith("- ") || line.startsWith("* ") -> "• " + line.drop(2).replace("**", "").replace("`", "")
+                                            else -> line.replace("**", "").replace("`", "")
+                                        }
+                                    }
+                                    .take(12)
+                                    .toList()
+                            }
+                            Spacer(modifier = Modifier.height(12.dp))
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = colors.surface2,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
                                 ) {
-                                    Text("下载 ${info.tagName}")
+                                    Text(
+                                        text = "${info.tagName} 更新日志",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = colors.statusActive,
+                                    )
+                                    if (noteLines.isEmpty()) {
+                                        Text(
+                                            text = "该版本未附带更新说明，可前往发布页查看。",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = colors.textSecondary,
+                                        )
+                                    } else {
+                                        noteLines.forEach { line ->
+                                            Text(
+                                                text = line,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = colors.textPrimary,
+                                            )
+                                        }
+                                    }
                                 }
-                                TextButton(
+                            }
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                androidx.compose.material3.OutlinedButton(
                                     onClick = {
                                         runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(info.htmlUrl))) }
                                     },
-                                    modifier = Modifier.pressScale(),
+                                    modifier = Modifier.weight(1f).height(42.dp).pressScale(),
+                                    shape = RoundedCornerShape(12.dp),
+                                    border = BorderStroke(1.dp, colors.outlineSubtle),
                                 ) {
-                                    Text("发布页")
+                                    Text("发布页", style = MaterialTheme.typography.labelMedium)
+                                }
+                                Button(
+                                    onClick = {
+                                        val target = GitHubUpdateChecker.resolveDownloadUrl(info, state.appPreferences.githubMirrorEnabled)
+                                        runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(target))) }
+                                    },
+                                    modifier = Modifier.weight(1f).height(42.dp).pressScale(),
+                                    shape = RoundedCornerShape(12.dp),
+                                ) {
+                                    Text("下载 ${info.tagName}", style = MaterialTheme.typography.labelMedium)
                                 }
                             }
                         }
                     }
                 }
             }
+
+            item(key = "about_entry") {
+                StaggeredEntrance(index = 4, animate = !entranceSettled) {
+                    Surface(
+                        onClick = { showAboutScreen = true },
+                        shape = RoundedCornerShape(22.dp),
+                        color = colors.surface1,
+                        border = BorderStroke(1.dp, colors.outlineSubtle),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .pressScale(pressedScale = 0.985f),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = colors.surface2,
+                                border = BorderStroke(1.dp, colors.outlineSubtle),
+                                modifier = Modifier.size(40.dp),
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    PhaseRootMark(size = 22.dp, tint = colors.textPrimary)
+                                }
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "关于 PhaseRoot",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = colors.textPrimary,
+                                )
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = "v${BuildConfig.VERSION_NAME} · 开发者 basic409 · 架构与开源信息",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.textSecondary,
+                                )
+                            }
+                            Icon(
+                                imageVector = Icons.Rounded.ChevronRight,
+                                contentDescription = "进入关于页面",
+                                tint = colors.textSecondary,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                    }
+                }
+            }
+            }
+        }
+            }
         }
     }
+
 }
 
 @Composable

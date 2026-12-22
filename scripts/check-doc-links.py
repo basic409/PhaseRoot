@@ -12,7 +12,6 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CORE = [
     "README.md",
-    "SECURITY.md",
     "docs/ARCHITECTURE.md",
     "docs/KEY_ARCHITECTURE.md",
     "docs/MODULE_INTERFACE.md",

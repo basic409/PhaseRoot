@@ -351,4 +351,5 @@ data class AppPreferences(
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val dynamicColor: Boolean = false,
     val reducedMotion: Boolean = false,
+    val githubMirrorEnabled: Boolean = false,
 )

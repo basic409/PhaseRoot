@@ -2,7 +2,7 @@
 
 本文描述 PhaseRoot 的分层结构、内核载荷与钩子、协议与命令字、状态布局、策略与派生表、主体两阶段提交、启动对账及模块运行时，并记录当前已知的架构边界。
 
-相关文档：[密钥与鉴权体系](KEY_ARCHITECTURE.md) · [模块接口规范](MODULE_INTERFACE.md) · [主体视图仿真与隔离（SVE）](SVE.md) · [安全模型](../SECURITY.md) · [使用手册](USAGE.md)
+相关文档：[密钥与鉴权架构](KEY_ARCHITECTURE.md) · [模块接口规范](MODULE_INTERFACE.md) · [Subject View Emulation (SVE)](SVE.md) · [使用手册](USAGE.md)
 
 ---
 
@@ -15,7 +15,7 @@ boot.img ──▶│ patch-engine：解析 → 符号/偏移推导 → 载荷�
                                         │ 同一份 shared-abi 契约
             ┌────────────────────────────── 设备侧 ────────────────────────────────────┐
             │ kernel-stub（EL1, no_std）   pr-su（入口）   pr-daemon（判定/变更）      │
-            │ prctl（CLI）                 pr-sve（仿真入口）   Manager（Kotlin）        │
+            │ prctl（CLI）                 pr-sve（SVE 入口）   Manager（Kotlin）        │
             └───────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -53,10 +53,10 @@ boot.img ──▶│ patch-engine：解析 → 符号/偏移推导 → 载荷�
 | `crypto-kern` | EL1 | `no_std`、零分配的 HMAC-SHA256 与常量时间比较 | [lib.rs](../crates/crypto-kern/src/lib.rs) |
 | `crypto-host` | 宿主 | 口令派生、配置装配与校验工具 | [lib.rs](../crates/crypto-host/src/lib.rs) |
 | `patch-engine` | 宿主 | boot 镜像解析、kallsyms/ksymtab、结构偏移推导、空洞与注入点筛选、注入、init.rc 产物 | [main.rs](../crates/patch-engine/src/main.rs) · [inject.rs](../crates/patch-engine/src/inject.rs) |
-| `kernel-stub` | EL1 | 跳板、握手状态机、命令分发、su 重定向与视图仿真、管理树与 `/proc` 规则、启动重放、init.rc 重定向 | [lib.rs](../crates/kernel-stub/src/lib.rs) · [handshake.rs](../crates/kernel-stub/src/handshake.rs) · [boottrigger.rs](../crates/kernel-stub/src/boottrigger.rs) |
+| `kernel-stub` | EL1 | 跳板、握手状态机、命令分发、su 重定向与 SVE、管理树与 `/proc` 规则、启动重放、init.rc 重定向 | [lib.rs](../crates/kernel-stub/src/lib.rs) · [handshake.rs](../crates/kernel-stub/src/handshake.rs) · [boottrigger.rs](../crates/kernel-stub/src/boottrigger.rs) |
 | `pr-keys` | 宿主/设备 | Argon2id 派生、P-256 签名、ECIES 封装、对称封装与指纹 | [lib.rs](../crates/pr-keys/src/lib.rs) |
 | `pr-daemon` | 设备（aarch64） | 持有私钥、挑战应答、策略解析、ADMIN 鉴权、账本绑定与开机慢段调度 | [main.rs](../crates/pr-daemon/src/main.rs) · [rules.rs](../crates/pr-daemon/src/rules.rs) · [ledger.rs](../crates/pr-daemon/src/ledger.rs) |
-| `pr-cli` | 设备/宿主 | `prctl`（策略/模块/自检/启动阶段）、`pr-su`（`PHASE_SU` + 看门狗）、`pr-sve`（仿真入口） | [main.rs](../crates/pr-cli/src/main.rs) · [su_bin.rs](../crates/pr-cli/src/su_bin.rs) · [sve.rs](../crates/pr-cli/src/sve.rs) |
+| `pr-cli` | 设备/宿主 | `prctl`（策略/模块/自检/启动阶段）、`pr-su`（`PHASE_SU` + 看门狗）、`pr-sve`（SVE 入口） | [main.rs](../crates/pr-cli/src/main.rs) · [su_bin.rs](../crates/pr-cli/src/su_bin.rs) · [sve.rs](../crates/pr-cli/src/sve.rs) |
 | `pr-jni` | Android | 零依赖 `no_std` JNI 的 6 参数 raw syscall 桥（独立 workspace） | [lib.rs](../crates/pr-jni/src/lib.rs) |
 
 `kernel-stub` 面向 `aarch64-unknown-none-softfloat` 构建；其它目标保留最小实现，使宿主侧 `cargo test --workspace` 与 `clippy` 可直接运行。
@@ -152,7 +152,7 @@ nonce/response 的构造、TTL、槽位与会话绑定校验详见 [KEY_ARCHITEC
 | 钩子 | 判定 | 行为 |
 | --- | --- | --- |
 | `su` 查找 | 调用者 uid ∈ 允许表 | 重定向至真实入口 `/data/local/tmp/.pr_su` |
-| `su` 查找 | 不在允许表 | 重定向至仿真入口 `/data/local/tmp/.pr_sve`，并登记视图表 |
+| `su` 查找 | 不在允许表 | 重定向至 SVE 入口 `/data/local/tmp/.pr_sve`，并登记视图表 |
 | 管理树访问 | uid ∈ 树拒绝表 | 拒绝访问；`tree_unavailable` 时按保守侧回答 |
 | `init` 打开 boot 脚本 | `tgid==1 && uid==0`，路径逐字节等于目标且只读 | 重定向至 staging 的 init.rc；backing 查找失败则用原指针重跑原函数 |
 | `/proc` 访问 | `uid >= 10000` 且 ∈ 树拒绝表 | 目录粒度隔离：`/proc` 与 `/proc/<other>` 返回 `-ENOENT`，允许 `/proc/self` 与 `/proc/thread-self` |
@@ -301,4 +301,4 @@ nonce/response 的构造、TTL、槽位与会话绑定校验详见 [KEY_ARCHITEC
 - 未闭合提交在确认前只允许向保守侧移动。
 - 派生表缺少 `#pr-table` 表头不得作为重放源；`replay.block` 存在时不重放。
 - 视图发布失败不得留下半棵树，也不得让入口指向不存在的树。
-- 仿真入口不得携带密钥、不得触达内核通道。
+- SVE 入口不得携带密钥、不得触达内核通道。

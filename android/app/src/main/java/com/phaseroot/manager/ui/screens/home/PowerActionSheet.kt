@@ -9,14 +9,13 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -49,28 +48,32 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.phaseroot.manager.ui.components.pressScale
 import com.phaseroot.manager.ui.motion.LocalReducedMotion
 import com.phaseroot.manager.ui.motion.MotionSpecs
-import com.phaseroot.manager.ui.theme.PhaseRootMonoStyle
 import com.phaseroot.manager.ui.theme.PhaseRootThemeTokens
 import com.phaseroot.manager.util.RebootMode
-import kotlinx.coroutines.launch
+
+private data class PowerModeItem(
+    val mode: RebootMode,
+    val icon: ImageVector,
+    val title: String,
+    val desc: String,
+)
 
 /**
- * Flagship Power & Reboot Sheet — replaces legacy inline red confirmation buttons with a calm
- * two-stage instrument dock, live slot/post-flash context, and a 2x2 precision bento boot grid.
+ * Clean, strictly symmetric Power & Reboot sheet:
+ * - Equal-height 2x2 boot mode grid (`IntrinsicSize.Max` + `fillMaxHeight`)
+ * - 50/50 balanced Cancel / Confirm bar with zero redundant nested containers
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -88,16 +91,7 @@ fun PowerActionSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val selectedMode = state.selectedRebootMode
     val postFlash = state.powerSheetPostFlash
-
     val accent = if (postFlash) colors.statusActive else colors.primary
-    val ambientGlow = remember(accent, colors.isDark) {
-        Brush.radialGradient(
-            colors = listOf(
-                accent.copy(alpha = if (colors.isDark) 0.16f else 0.08f),
-                Color.Transparent,
-            ),
-        )
-    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -109,7 +103,6 @@ fun PowerActionSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(ambientGlow)
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp)
                 .navigationBarsPadding()
@@ -125,7 +118,7 @@ fun PowerActionSheet(
                 Surface(
                     shape = RoundedCornerShape(12.dp),
                     color = accent.copy(alpha = 0.14f),
-                    border = BorderStroke(1.dp, accent.copy(alpha = 0.36f)),
+                    border = BorderStroke(1.dp, accent.copy(alpha = 0.32f)),
                 ) {
                     Box(
                         modifier = Modifier.size(40.dp),
@@ -135,7 +128,7 @@ fun PowerActionSheet(
                             imageVector = Icons.Rounded.PowerSettingsNew,
                             contentDescription = null,
                             tint = accent,
-                            modifier = Modifier.size(21.dp),
+                            modifier = Modifier.size(20.dp),
                         )
                     }
                 }
@@ -146,12 +139,10 @@ fun PowerActionSheet(
                         color = colors.textPrimary,
                     )
                     Spacer(modifier = Modifier.height(2.dp))
-                    val subtitle = if (postFlash) {
-                        "新内核已写入 · 重启后生效"
-                    } else if (state.directRootAvailable) {
-                        "当前通道：${state.directRootChannelLabel ?: "Root 已就绪"}"
-                    } else {
-                        "需先连接内核或授予 Root 权限"
+                    val subtitle = when {
+                        postFlash -> "新内核已写入 · 重启后生效"
+                        state.directRootAvailable -> "Root 通道已就绪"
+                        else -> "需先连接内核或获取 Root 权限"
                     }
                     Text(
                         text = subtitle,
@@ -186,20 +177,25 @@ fun PowerActionSheet(
                 }
             }
 
-            // Hero Primary Mode Card — Normal Reboot
+            // Primary Normal Reboot Card
             val isNormalSelected = selectedMode == RebootMode.NORMAL
             val normalBorder by animateColorAsState(
                 targetValue = if (isNormalSelected) accent.copy(alpha = 0.55f) else colors.outlineSubtle,
                 animationSpec = tween(if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else 160),
                 label = "power_normal_border",
             )
+            val normalBg by animateColorAsState(
+                targetValue = if (isNormalSelected) accent.copy(alpha = if (colors.isDark) 0.12f else 0.08f) else colors.surface2,
+                animationSpec = tween(if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else 160),
+                label = "power_normal_bg",
+            )
             Surface(
                 onClick = {
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     onSelectRebootMode(RebootMode.NORMAL)
                 },
-                shape = RoundedCornerShape(18.dp),
-                color = if (isNormalSelected) accent.copy(alpha = if (colors.isDark) 0.11f else 0.07f) else colors.surface2,
+                shape = RoundedCornerShape(16.dp),
+                color = normalBg,
                 border = BorderStroke(1.dp, normalBorder),
                 modifier = Modifier
                     .fillMaxWidth()
@@ -208,35 +204,37 @@ fun PowerActionSheet(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(16.dp),
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(44.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(accent.copy(alpha = 0.16f)),
+                            .size(40.dp)
+                            .clip(RoundedCornerShape(11.dp))
+                            .background(if (isNormalSelected) accent.copy(alpha = 0.18f) else colors.surface1),
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.RestartAlt,
                             contentDescription = null,
-                            tint = accent,
-                            modifier = Modifier.size(24.dp),
+                            tint = if (isNormalSelected) accent else colors.textPrimary,
+                            modifier = Modifier.size(22.dp),
                         )
                     }
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = RebootMode.NORMAL.label,
-                            style = MaterialTheme.typography.titleMedium,
+                            text = "重启系统",
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                             color = colors.textPrimary,
                         )
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
-                            text = RebootMode.NORMAL.subtitle,
+                            text = "正常重启设备并加载内核",
                             style = MaterialTheme.typography.bodySmall,
                             color = colors.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                     if (isNormalSelected) {
@@ -250,48 +248,50 @@ fun PowerActionSheet(
                 }
             }
 
-            // Advanced Boot Modes — 2x2 Precision Bento Grid
-            Text(
-                text = "高级启动模式",
-                style = MaterialTheme.typography.labelMedium,
-                color = colors.textSecondary,
-                modifier = Modifier.padding(start = 2.dp),
-            )
+            // Strictly Symmetric 2x2 Advanced Boot Mode Grid
             val advancedModes = listOf(
-                Triple(RebootMode.USERSPACE, Icons.Rounded.Bolt, "软重启"),
-                Triple(RebootMode.RECOVERY, Icons.Rounded.BuildCircle, "Recovery"),
-                Triple(RebootMode.BOOTLOADER, Icons.Rounded.DeveloperBoard, "Bootloader"),
-                Triple(RebootMode.FASTBOOTD, Icons.Rounded.Usb, "Fastbootd"),
+                PowerModeItem(RebootMode.USERSPACE, Icons.Rounded.Bolt, "软重启", "仅重启系统框架"),
+                PowerModeItem(RebootMode.RECOVERY, Icons.Rounded.BuildCircle, "Recovery", "进入恢复模式"),
+                PowerModeItem(RebootMode.BOOTLOADER, Icons.Rounded.DeveloperBoard, "Bootloader", "进入引导加载器"),
+                PowerModeItem(RebootMode.FASTBOOTD, Icons.Rounded.Usb, "Fastbootd", "进入动态分区刷机"),
             )
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 advancedModes.chunked(2).forEach { rowModes ->
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(IntrinsicSize.Max),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        rowModes.forEach { (mode, icon, shortLabel) ->
-                            val selected = selectedMode == mode
+                        rowModes.forEach { item ->
+                            val selected = selectedMode == item.mode
                             val tileBorder by animateColorAsState(
                                 targetValue = if (selected) accent.copy(alpha = 0.55f) else colors.outlineSubtle,
                                 animationSpec = tween(if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else 150),
-                                label = "power_mode_border_${mode.name}",
+                                label = "power_mode_border_${item.mode.name}",
+                            )
+                            val tileBg by animateColorAsState(
+                                targetValue = if (selected) accent.copy(alpha = if (colors.isDark) 0.12f else 0.08f) else colors.surface2,
+                                animationSpec = tween(if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else 150),
+                                label = "power_mode_bg_${item.mode.name}",
                             )
                             Surface(
                                 onClick = {
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    onSelectRebootMode(mode)
+                                    onSelectRebootMode(item.mode)
                                 },
                                 shape = RoundedCornerShape(16.dp),
-                                color = if (selected) accent.copy(alpha = if (colors.isDark) 0.11f else 0.07f) else colors.surface2,
+                                color = tileBg,
                                 border = BorderStroke(1.dp, tileBorder),
                                 modifier = Modifier
                                     .weight(1f)
+                                    .fillMaxHeight()
                                     .pressScale(),
                             ) {
                                 Column(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(13.dp),
+                                        .padding(14.dp),
                                     verticalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
                                     Row(
@@ -301,39 +301,43 @@ fun PowerActionSheet(
                                     ) {
                                         Box(
                                             modifier = Modifier
-                                                .size(30.dp)
+                                                .size(32.dp)
                                                 .clip(RoundedCornerShape(9.dp))
                                                 .background(if (selected) accent.copy(alpha = 0.18f) else colors.surface1),
                                             contentAlignment = Alignment.Center,
                                         ) {
                                             Icon(
-                                                imageVector = icon,
+                                                imageVector = item.icon,
                                                 contentDescription = null,
                                                 tint = if (selected) accent else colors.textPrimary,
-                                                modifier = Modifier.size(16.dp),
+                                                modifier = Modifier.size(17.dp),
                                             )
                                         }
                                         if (selected) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(7.dp)
-                                                    .clip(CircleShape)
-                                                    .background(accent),
+                                            Icon(
+                                                imageVector = Icons.Rounded.CheckCircle,
+                                                contentDescription = "已选择",
+                                                tint = accent,
+                                                modifier = Modifier.size(18.dp),
                                             )
                                         }
                                     }
-                                    Text(
-                                        text = shortLabel,
-                                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                                        color = colors.textPrimary,
-                                        maxLines = 1,
-                                    )
-                                    Text(
-                                        text = mode.subtitle,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = colors.textSecondary,
-                                        maxLines = 2,
-                                    )
+                                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text(
+                                            text = item.title,
+                                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                            color = colors.textPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            text = item.desc,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = colors.textSecondary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -341,178 +345,132 @@ fun PowerActionSheet(
                 }
             }
 
-            // Unified Two-Stage Confirmation Dock
+            // Clean Action Area (no redundant nested container)
             if (!state.directRootAvailable) {
                 Surface(
-                    shape = RoundedCornerShape(16.dp),
+                    shape = RoundedCornerShape(14.dp),
                     color = colors.surface2,
                     border = BorderStroke(1.dp, colors.outlineSubtle),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Column(
-                        modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.WarningAmber,
-                                contentDescription = null,
-                                tint = colors.statusDegraded,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Text(
-                                text = "未检测到可用权限，完成连接或授予 Root 后即可重启。",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = colors.textSecondary,
-                                modifier = Modifier.weight(1f),
-                            )
-                        }
-                        OutlinedButton(
-                            onClick = onSwitchToConnect,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(44.dp)
-                                .pressScale(),
-                            shape = RoundedCornerShape(12.dp),
-                            border = BorderStroke(1.dp, colors.outlineSubtle),
-                        ) {
-                            Text("前往连接")
-                        }
+                        Icon(
+                            imageVector = Icons.Rounded.WarningAmber,
+                            contentDescription = null,
+                            tint = colors.statusDegraded,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Text(
+                            text = "尚未获取 Root 权限，请先连接内核。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.textSecondary,
+                            modifier = Modifier.weight(1f),
+                        )
                     }
+                }
+                OutlinedButton(
+                    onClick = onSwitchToConnect,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .pressScale(),
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, colors.outlineSubtle),
+                ) {
+                    Text("前往连接")
                 }
             } else {
                 val armed = state.confirmRebootPending
-                val armedBorder by animateColorAsState(
-                    targetValue = if (armed) colors.statusDanger.copy(alpha = 0.50f) else colors.outlineSubtle,
-                    animationSpec = tween(if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else 150),
-                    label = "power_dock_border",
-                )
-                Surface(
-                    shape = RoundedCornerShape(18.dp),
-                    color = if (armed) colors.statusDanger.copy(alpha = 0.10f) else colors.surface2,
-                    border = BorderStroke(1.dp, armedBorder),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        AnimatedContent(
-                            targetState = armed,
-                            transitionSpec = {
-                                fadeIn(tween(if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else 120)) togetherWith
-                                    fadeOut(tween(MotionSpecs.EXIT_FADE_MS))
-                            },
-                            label = "power_dock_stage",
-                        ) { isArmed ->
-                            if (isArmed) {
-                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.WarningAmber,
-                                            contentDescription = null,
-                                            tint = colors.statusDanger,
-                                            modifier = Modifier.size(16.dp),
-                                        )
-                                        Text(
-                                            text = "即将执行：${selectedMode.label}（${selectedMode.subtitle}）",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = colors.statusDanger,
-                                            modifier = Modifier.weight(1f),
-                                        )
-                                    }
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                    ) {
-                                        Button(
-                                            onClick = {
-                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                onRequestReboot()
-                                            },
-                                            enabled = !state.isRebooting,
-                                            modifier = Modifier
-                                                .weight(1.35f)
-                                                .height(46.dp)
-                                                .pressScale(enabled = !state.isRebooting),
-                                            shape = RoundedCornerShape(13.dp),
-                                            colors = ButtonDefaults.buttonColors(
-                                                containerColor = colors.statusDanger,
-                                                contentColor = colors.onPrimary,
-                                            ),
-                                        ) {
-                                            if (state.isRebooting) {
-                                                CircularProgressIndicator(
-                                                    modifier = Modifier.size(16.dp),
-                                                    strokeWidth = 2.dp,
-                                                    color = colors.onPrimary,
-                                                )
-                                                Spacer(modifier = Modifier.width(8.dp))
-                                                Text("正在重启…")
-                                            } else {
-                                                Text("确认执行")
-                                            }
-                                        }
-                                        OutlinedButton(
-                                            onClick = onCancelReboot,
-                                            enabled = !state.isRebooting,
-                                            modifier = Modifier
-                                                .weight(0.85f)
-                                                .height(46.dp)
-                                                .pressScale(enabled = !state.isRebooting),
-                                            shape = RoundedCornerShape(13.dp),
-                                            border = BorderStroke(1.dp, colors.outlineSubtle),
-                                        ) {
-                                            Text("取消")
-                                        }
-                                    }
-                                }
-                            } else {
-                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Button(
-                                        onClick = {
-                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                            onRequestReboot()
-                                        },
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .height(50.dp)
-                                            .pressScale(),
-                                        shape = RoundedCornerShape(14.dp),
-                                        colors = ButtonDefaults.buttonColors(
-                                            containerColor = if (postFlash) colors.statusActive else colors.primary,
-                                            contentColor = if (postFlash) colors.onPrimary else colors.onPrimary,
-                                        ),
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.PowerSettingsNew,
-                                            contentDescription = null,
-                                            modifier = Modifier.size(18.dp),
-                                        )
-                                        Spacer(modifier = Modifier.width(8.dp))
-                                        Text(
-                                            text = if (selectedMode == RebootMode.NORMAL) {
-                                                if (postFlash) "重启并激活新内核" else "重启系统"
-                                            } else {
-                                                "重启至 ${selectedMode.label}"
-                                            },
-                                        )
-                                    }
-                                    Text(
-                                        text = "重启前会自动同步缓存，保障分区数据完整。",
-                                        style = PhaseRootMonoStyle,
-                                        color = colors.textSecondary,
+                AnimatedContent(
+                    targetState = armed,
+                    transitionSpec = {
+                        fadeIn(tween(if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else 140)) togetherWith
+                            fadeOut(tween(MotionSpecs.EXIT_FADE_MS))
+                    },
+                    label = "power_confirm_bar",
+                ) { isArmed ->
+                    if (isArmed) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            OutlinedButton(
+                                onClick = onCancelReboot,
+                                enabled = !state.isRebooting,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .pressScale(enabled = !state.isRebooting),
+                                shape = RoundedCornerShape(14.dp),
+                                border = BorderStroke(1.dp, colors.outlineSubtle),
+                            ) {
+                                Text("取消", maxLines = 1)
+                            }
+                            Button(
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    onRequestReboot()
+                                },
+                                enabled = !state.isRebooting,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .pressScale(enabled = !state.isRebooting),
+                                shape = RoundedCornerShape(14.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = colors.statusDanger,
+                                    contentColor = colors.onPrimary,
+                                ),
+                            ) {
+                                if (state.isRebooting) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                        color = colors.onPrimary,
                                     )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text("重启中…", maxLines = 1)
+                                } else {
+                                    Text("确认重启", maxLines = 1)
                                 }
                             }
+                        }
+                    } else {
+                        Button(
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                onRequestReboot()
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .pressScale(),
+                            shape = RoundedCornerShape(14.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (postFlash) colors.statusActive else colors.primary,
+                                contentColor = colors.onPrimary,
+                            ),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.PowerSettingsNew,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = if (selectedMode == RebootMode.NORMAL) {
+                                    if (postFlash) "重启并启用新内核" else "重启系统"
+                                } else {
+                                    "重启至 ${selectedMode.label}"
+                                },
+                                maxLines = 1,
+                            )
                         }
                     }
                 }

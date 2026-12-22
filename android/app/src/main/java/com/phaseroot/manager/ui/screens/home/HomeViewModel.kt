@@ -142,6 +142,8 @@ data class HomeUiState(
     // GitHub release update check
     val appUpdateInfo: AppUpdateInfo? = null,
     val appUpdateDismissed: Boolean = false,
+    val showAppUpdateSheet: Boolean = false,
+    val githubMirrorEnabled: Boolean = false,
 )
 
 class HomeViewModel(
@@ -177,8 +179,14 @@ class HomeViewModel(
             _uiState.update { it.copy(deviceTelemetry = telemetry) }
         }
         viewModelScope.launch {
+            repository.appPreferences.collect { prefs ->
+                _uiState.update { it.copy(githubMirrorEnabled = prefs.githubMirrorEnabled) }
+            }
+        }
+        viewModelScope.launch {
+            val useMirror = repository.appPreferences.value.githubMirrorEnabled
             val result = withContext(Dispatchers.IO) {
-                runCatching { GitHubUpdateChecker.checkLatestRelease() }.getOrNull()
+                runCatching { GitHubUpdateChecker.checkLatestRelease(useMirror = useMirror) }.getOrNull()
             }
             if (result is UpdateCheckResult.Success && result.info.hasUpdate) {
                 _uiState.update { it.copy(appUpdateInfo = result.info) }
@@ -1078,6 +1086,10 @@ class HomeViewModel(
 
     fun dismissAppUpdateBanner() {
         _uiState.update { it.copy(appUpdateDismissed = true) }
+    }
+
+    fun setGithubMirrorEnabled(enabled: Boolean) {
+        repository.setGithubMirrorEnabled(enabled)
     }
 
     fun clearSnackbar() {

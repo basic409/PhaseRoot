@@ -39,4 +39,53 @@ class GitHubUpdateCheckerTest {
         val same = GitHubUpdateChecker.parseReleasesJson(json, "0.1.0-beta4")
         assertFalse(same!!.hasUpdate)
     }
+
+    @Test
+    fun resolveDownloadUrl_routes_through_default_mirror_when_enabled() {
+        val info = AppUpdateInfo(
+            tagName = "v0.2.0-beta",
+            versionName = "0.2.0-beta",
+            title = "PhaseRoot v0.2.0-beta",
+            isPrerelease = true,
+            releaseNotes = "",
+            htmlUrl = "https://github.com/basic409/PhaseRoot/releases/tag/v0.2.0-beta",
+            apkDownloadUrl = "https://github.com/basic409/PhaseRoot/releases/download/v0.2.0-beta/PhaseRootManager-v0.2.0-beta-arm64-v8a.apk",
+            apkSizeBytes = 100L,
+            hasUpdate = true,
+        )
+        assertEquals(
+            "https://github.com/basic409/PhaseRoot/releases/download/v0.2.0-beta/PhaseRootManager-v0.2.0-beta-arm64-v8a.apk",
+            GitHubUpdateChecker.resolveDownloadUrl(info, useMirror = false),
+        )
+        assertEquals(
+            "https://gh-proxy.com/https://github.com/basic409/PhaseRoot/releases/download/v0.2.0-beta/PhaseRootManager-v0.2.0-beta-arm64-v8a.apk",
+            GitHubUpdateChecker.resolveDownloadUrl(info, useMirror = true),
+        )
+    }
+
+    @Test
+    fun parseReleasesAtom_extracts_tag_and_notes() {
+        val atom = """
+            <feed xmlns="http://www.w3.org/2005/Atom">
+              <entry>
+                <title>PhaseRoot v0.2.0-beta</title>
+                <link rel="alternate" type="text/html" href="https://github.com/basic409/PhaseRoot/releases/tag/v0.2.0-beta"/>
+                <content type="html">&lt;p&gt;Fixed &amp;amp; improved&lt;/p&gt;</content>
+              </entry>
+              <entry>
+                <title>PhaseRoot v0.1.0-beta5</title>
+                <link rel="alternate" type="text/html" href="https://github.com/basic409/PhaseRoot/releases/tag/v0.1.0-beta5"/>
+                <content type="html">&lt;p&gt;Older&lt;/p&gt;</content>
+              </entry>
+            </feed>
+        """.trimIndent()
+        val info = GitHubUpdateChecker.parseReleasesAtom(atom, "0.1.0-beta5")
+        assertNotNull(info)
+        info!!
+        assertEquals("v0.2.0-beta", info.tagName)
+        assertEquals("0.2.0-beta", info.versionName)
+        assertTrue(info.isPrerelease)
+        assertTrue(info.hasUpdate)
+        assertTrue(info.releaseNotes.contains("Fixed & improved"))
+    }
 }

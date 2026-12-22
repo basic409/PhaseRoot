@@ -190,6 +190,40 @@ fn resolve_caller_proc() -> Option<(u32, String)> {
     None
 }
 
+/// Parses `<uid>=<pkg>` lines from the shim `.uidmap` for `uid` (also matching the primary-user
+/// appId so multi-user UIDs resolve).
+fn parse_uidmap_for_uid(raw: &str, uid: u32) -> Vec<String> {
+    let app_id = uid % 100_000;
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let Some((u, pkg)) = line.trim().split_once('=') else {
+            continue;
+        };
+        let Ok(entry_uid) = u.parse::<u32>() else {
+            continue;
+        };
+        let pkg = pkg.trim();
+        if pkg.is_empty() {
+            continue;
+        }
+        if entry_uid == uid || entry_uid == app_id {
+            let s = pkg.to_string();
+            if !out.contains(&s) {
+                out.push(s);
+            }
+        }
+    }
+    out
+}
+
+/// Reads the package list for `uid` from `<SHIM_DIR>/.uidmap`.
+fn read_caller_pkgs_from_uidmap(uid: u32) -> Vec<String> {
+    let Ok(raw) = std::fs::read_to_string(format!("{SHIM_DIR}/.uidmap")) else {
+        return Vec::new();
+    };
+    parse_uidmap_for_uid(&raw, uid)
+}
+
 /// Caller identity tuple `(pid, uid, package_or_proc)` used for self-scoped emulation.
 fn caller_identity() -> (u32, u32, String) {
     let uid_str = caller_uid();
@@ -198,7 +232,10 @@ fn caller_identity() -> (u32, u32, String) {
         Some((pid, proc_name)) => (pid, uid, proc_name),
         None => {
             let fallback = if uid >= 10000 {
-                format!("com.android.app.u0_a{}", uid - 10000)
+                read_caller_pkgs_from_uidmap(uid)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| format!("com.android.app.u0_a{}", uid - 10000))
             } else {
                 "com.android.shell".to_string()
             };
@@ -585,13 +622,7 @@ fn probe_more(c: &str) -> Option<String> {
     }
     if let Some(rest) = c.strip_prefix("pm path ") {
         let target = rest.trim();
-        let (pid, uid, pkg) = caller_identity();
-        if target == pkg && uid >= 10000 {
-            let apk = read_caller_apk_path(pid, &pkg)
-                .unwrap_or_else(|| format!("/data/app/{pkg}/base.apk"));
-            return Some(format!("package:{apk}"));
-        }
-        return Some(String::new());
+        return Some(answer_pm_path(target));
     }
     if let Some(rest) = c.strip_prefix("dumpsys ") {
         if c.contains(['|', ';', '&', '>', '<', '`', '\n']) {
@@ -651,9 +682,29 @@ fn probe_more(c: &str) -> Option<String> {
             let pm_cmd = c.replacen("cmd package", "pm", 1);
             Some(answer_pm_list_packages(&pm_cmd))
         }
+        c if c.starts_with("cmd package path ") => {
+            let pkg = c.strip_prefix("cmd package path ").unwrap_or("").trim();
+            Some(answer_pm_path(pkg))
+        }
+        c if c.starts_with("pm path ") => {
+            let pkg = c.strip_prefix("pm path ").unwrap_or("").trim();
+            Some(answer_pm_path(pkg))
+        }
         c if c.starts_with("cmd activity") => probe_answer("dumpsys activity activities"),
         _ => None,
     }
+}
+
+fn answer_pm_path(pkg: &str) -> String {
+    let (pid, uid, caller_pkg) = caller_identity();
+    let from_uidmap = read_caller_pkgs_from_uidmap(uid);
+    let is_caller = uid >= 10000 && (pkg == caller_pkg || from_uidmap.iter().any(|p| p == pkg));
+    if is_caller {
+        let apk =
+            read_caller_apk_path(pid, pkg).unwrap_or_else(|| format!("/data/app/{pkg}/base.apk"));
+        return format!("package:{apk}");
+    }
+    String::new()
 }
 
 /// Formats `pm list packages` output scoped to the caller application.
@@ -662,49 +713,86 @@ fn answer_pm_list_packages(c: &str) -> String {
     let mut only_third_party = false;
     let mut only_system = false;
     let mut with_path = false;
-    let mut filter: Option<&str> = None;
-    for tok in rest.split_whitespace() {
+    let mut with_uid = false;
+    let mut filter_uid: Option<u32> = None;
+    let mut filter: Option<String> = None;
+    let mut toks = rest.split_whitespace();
+    while let Some(tok) = toks.next() {
         match tok {
             "-3" => only_third_party = true,
             "-s" => only_system = true,
             "-f" => with_path = true,
+            "-U" => with_uid = true,
+            "--uid" => {
+                if let Some(v) = toks.next().and_then(|s| s.parse::<u32>().ok()) {
+                    filter_uid = Some(v);
+                }
+            }
+            "--user" => {
+                let _ = toks.next();
+            }
+            t if t.starts_with("--uid=") => {
+                if let Some(v) = t.strip_prefix("--uid=").and_then(|s| s.parse::<u32>().ok()) {
+                    filter_uid = Some(v);
+                }
+            }
+            t if t.starts_with("--user=") => {}
             t if t.starts_with('-') => {}
-            t if filter.is_none() => filter = Some(t),
+            t if filter.is_none() => filter = Some(t.to_string()),
             _ => {}
         }
     }
     let (pid, uid, pkg) = caller_identity();
-    let sys_pkgs = [
-        "android",
-        "com.android.systemui",
-        "com.android.settings",
-        "com.android.shell",
+    let sys_pkgs: [(&str, u32); 4] = [
+        ("android", 1000),
+        ("com.android.systemui", 1000),
+        ("com.android.settings", 1000),
+        ("com.android.shell", 2000),
     ];
-    let mut entries: Vec<(String, bool)> = Vec::new();
-    if only_third_party && !only_system {
+    let mut entries: Vec<(String, bool, u32)> = Vec::new();
+    let uidmap_pkgs = if uid >= 10000 {
+        read_caller_pkgs_from_uidmap(uid)
+    } else {
+        Vec::new()
+    };
+    let add_caller = |entries: &mut Vec<(String, bool, u32)>| {
         if uid >= 10000 {
-            entries.push((pkg, false));
+            if !uidmap_pkgs.is_empty() {
+                for p in &uidmap_pkgs {
+                    if !entries.iter().any(|(e, _, _)| e == p) {
+                        entries.push((p.clone(), false, uid));
+                    }
+                }
+            } else if !entries.iter().any(|(p, _, _)| p == &pkg) {
+                entries.push((pkg.clone(), false, uid));
+            }
         }
+    };
+    if only_third_party && !only_system {
+        add_caller(&mut entries);
     } else if only_system && !only_third_party {
-        for s in sys_pkgs {
-            entries.push((s.to_string(), true));
+        for (s, suid) in sys_pkgs {
+            entries.push((s.to_string(), true, suid));
         }
     } else {
-        for s in sys_pkgs {
-            entries.push((s.to_string(), true));
+        for (s, suid) in sys_pkgs {
+            entries.push((s.to_string(), true, suid));
         }
-        if uid >= 10000 && !entries.iter().any(|(p, _)| p == &pkg) {
-            entries.push((pkg, false));
-        }
+        add_caller(&mut entries);
     }
     let mut lines = Vec::new();
-    for (name, is_sys) in entries {
-        if let Some(sub) = filter {
-            if !name.contains(sub) {
+    for (name, is_sys, entry_uid) in entries {
+        if let Some(target_uid) = filter_uid {
+            if entry_uid != target_uid {
                 continue;
             }
         }
-        if with_path {
+        if let Some(ref sub) = filter {
+            if !name.contains(sub.as_str()) {
+                continue;
+            }
+        }
+        let mut line = if with_path {
             let apk = if name == "android" {
                 "/system/framework/framework-res.apk".to_string()
             } else if is_sys {
@@ -713,10 +801,14 @@ fn answer_pm_list_packages(c: &str) -> String {
                 read_caller_apk_path(pid, &name)
                     .unwrap_or_else(|| format!("/data/app/{name}/base.apk"))
             };
-            lines.push(format!("package:{apk}={name}"));
+            format!("package:{apk}={name}")
         } else {
-            lines.push(format!("package:{name}"));
+            format!("package:{name}")
+        };
+        if with_uid {
+            line.push_str(&format!(" uid:{entry_uid}"));
         }
+        lines.push(line);
     }
     lines.join("\n")
 }
@@ -1370,5 +1462,37 @@ mod tests {
             .status()
             .expect("spawn");
         assert_eq!(status_code(st), 3);
+    }
+
+    #[test]
+    fn pm_list_packages_handles_uid_and_user_flags() {
+        let ans = super::answer_pm_list_packages("pm list packages --user 0 -f -U");
+        assert!(ans.contains("package:android"), "{ans}");
+        assert!(ans.contains("uid:1000"), "{ans}");
+        assert!(
+            !ans.contains("package:0") && !ans.contains("package:0\n"),
+            "--user value must not become filter: {ans}"
+        );
+        // Non-existent uid yields empty output, not garbage
+        let none = super::answer_pm_list_packages("pm list packages --uid 999999");
+        assert!(none.is_empty(), "{none}");
+        let eq_none = super::answer_pm_list_packages("pm list packages --uid=999999");
+        assert!(eq_none.is_empty(), "{eq_none}");
+    }
+
+    #[test]
+    fn uidmap_resolves_uid_and_primary_app_id() {
+        let raw = "com.maple.detect 10310 0 /data/user/0/com.maple.detect 0 1 0\n\
+                   com.foo 1010310 0 /data/user/10/com.foo 0 1 0\n\
+                   android 1000 0 /system 0 0 0\n";
+        assert_eq!(
+            super::parse_uidmap_for_uid(raw, 10310),
+            vec!["com.maple.detect".to_string(), "com.foo".to_string()]
+        );
+        assert_eq!(
+            super::parse_uidmap_for_uid(raw, 1010310),
+            vec!["com.maple.detect".to_string(), "com.foo".to_string()]
+        );
+        assert!(super::parse_uidmap_for_uid(raw, 1000).is_empty());
     }
 }

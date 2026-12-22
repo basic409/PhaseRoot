@@ -27,33 +27,182 @@ sealed class UpdateCheckResult {
  */
 object GitHubUpdateChecker {
     private const val RELEASES_API_URL = "https://api.github.com/repos/basic409/PhaseRoot/releases?per_page=10"
+    private const val DEFAULT_MIRROR_PREFIX = "https://gh-proxy.com/"
 
-    fun checkLatestRelease(currentVersion: String = BuildConfig.VERSION_NAME): UpdateCheckResult {
+    fun resolveDownloadUrl(
+        info: AppUpdateInfo,
+        useMirror: Boolean,
+        mirrorPrefix: String = DEFAULT_MIRROR_PREFIX,
+    ): String {
+        val raw = info.apkDownloadUrl ?: info.htmlUrl
+        if (!useMirror) return raw
+        val trimmed = mirrorPrefix.trim().let {
+            if (it.isEmpty()) "" else if (it.endsWith("/")) it else "$it/"
+        }
+        if (trimmed.isEmpty() || raw.startsWith(trimmed)) return raw
+        return trimmed + raw
+    }
+
+    fun checkLatestRelease(
+        currentVersion: String = BuildConfig.VERSION_NAME,
+        useMirror: Boolean = false,
+        mirrorPrefix: String = DEFAULT_MIRROR_PREFIX,
+    ): UpdateCheckResult {
+        val atomUrl = RELEASES_API_URL
+            .replace("api.github.com/repos/", "github.com/")
+            .substringBefore('?') + ".atom"
+        val normalizedMirror = if (useMirror) {
+            mirrorPrefix.trim().let { if (it.isEmpty()) "" else if (it.endsWith("/")) it else "$it/" }
+        } else {
+            ""
+        }
+
+        if (normalizedMirror.isNotEmpty()) {
+            val mirrorRes = fetchAtom(normalizedMirror + atomUrl, currentVersion)
+            if (mirrorRes is UpdateCheckResult.Success) return mirrorRes
+            return UpdateCheckResult.Error("镜像源连接失败，如已开启 VPN 请关闭「GitHub 镜像加速」直连")
+        }
+
+        // Default: direct GitHub REST API first
         var conn: HttpURLConnection? = null
-        return try {
+        var apiCode = -1
+        try {
             conn = (URL(RELEASES_API_URL).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
-                connectTimeout = 6000
-                readTimeout = 6000
+                connectTimeout = 7000
+                readTimeout = 7000
                 setRequestProperty("Accept", "application/vnd.github+json")
+                setRequestProperty("X-GitHub-Api-Version", "2022-11-28")
+                setRequestProperty("User-Agent", "PhaseRootManager/$currentVersion")
+            }
+            apiCode = conn.responseCode
+            if (apiCode in 200..299) {
+                val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                val info = parseReleasesJson(body, currentVersion)
+                if (info != null) return UpdateCheckResult.Success(info)
+            }
+        } catch (_: Throwable) {
+            // Fall through to rate-limit-free Atom feed
+        } finally {
+            conn?.disconnect()
+        }
+
+        // Shared VPN exit IPs frequently hit GitHub REST API's 60 req/hr 403/429 limit.
+        // Fall back seamlessly to GitHub's public Atom feed which has no REST API rate limit.
+        val atomRes = fetchAtom(atomUrl, currentVersion)
+        if (atomRes is UpdateCheckResult.Success) return atomRes
+
+        val hint = when {
+            apiCode == 403 || apiCode == 429 ->
+                "当前节点触发了 GitHub 频率限制，请稍后重试或切换 VPN 节点"
+            apiCode > 0 ->
+                "直连 GitHub 失败（HTTP $apiCode），未开 VPN 可在设置开启「GitHub 镜像加速」"
+            else ->
+                "无法连接 GitHub，如未开 VPN 可在设置开启「GitHub 镜像加速」"
+        }
+        return UpdateCheckResult.Error(hint)
+    }
+
+    private fun fetchAtom(url: String, currentVersion: String): UpdateCheckResult {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                instanceFollowRedirects = true
+                connectTimeout = 7000
+                readTimeout = 7000
+                setRequestProperty("Accept", "application/atom+xml, application/xml, text/xml")
                 setRequestProperty("User-Agent", "PhaseRootManager/$currentVersion")
             }
             val code = conn.responseCode
             if (code !in 200..299) {
-                return UpdateCheckResult.Error("GitHub API 返回 HTTP $code")
+                return UpdateCheckResult.Error("HTTP $code")
             }
             val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            val info = parseReleasesJson(body, currentVersion)
-            if (info != null) {
-                UpdateCheckResult.Success(info)
-            } else {
-                UpdateCheckResult.Error("未找到可用的发布版本")
-            }
+            val info = parseReleasesAtom(body, currentVersion)
+            if (info != null) UpdateCheckResult.Success(info) else UpdateCheckResult.Error("未找到发布版本")
         } catch (t: Throwable) {
             UpdateCheckResult.Error(t.message ?: "检查更新失败")
         } finally {
             conn?.disconnect()
         }
+    }
+
+    internal fun parseReleasesAtom(rawXml: String, currentVersion: String): AppUpdateInfo? {
+        val entryRegex = Regex("<entry\\b[^>]*>(.*?)</entry>", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+        val linkRegex = Regex("<link[^>]+href=\"([^\"]+)\"", RegexOption.IGNORE_CASE)
+        val titleRegex = Regex("<title[^>]*>(.*?)</title>", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+        val contentRegex = Regex("<content[^>]*>(.*?)</content>", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+        val repoHtmlBase = RELEASES_API_URL.replace("api.github.com/repos/", "github.com/").substringBefore("/releases")
+
+        data class AtomCandidate(
+            val tag: String,
+            val versionName: String,
+            val title: String,
+            val prerelease: Boolean,
+            val notes: String,
+            val htmlUrl: String,
+        )
+
+        val candidates = mutableListOf<AtomCandidate>()
+        for (match in entryRegex.findAll(rawXml)) {
+            val block = match.groupValues[1]
+            val href = linkRegex.find(block)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+            val htmlUrl = when {
+                href.startsWith("http") -> href
+                href.startsWith("/") -> repoHtmlBase.substringBefore("/basic409") + href
+                else -> ""
+            }
+            val tagFromUrl = htmlUrl.substringAfter("/releases/tag/", "").substringBefore('?').trim()
+            val rawTitle = unescapeXml(titleRegex.find(block)?.groupValues?.getOrNull(1)?.trim().orEmpty())
+            val tag = tagFromUrl.ifEmpty { rawTitle.substringBefore(' ').trim() }
+            if (tag.isEmpty()) continue
+            val versionName = tag.removePrefix("v").removePrefix("V")
+            val rawContent = contentRegex.find(block)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+            val cleanNotes = unescapeXml(htmlToReadableText(unescapeXml(rawContent)))
+            candidates += AtomCandidate(
+                tag = tag,
+                versionName = versionName,
+                title = rawTitle.ifEmpty { tag },
+                prerelease = versionName.contains('-'),
+                notes = cleanNotes,
+                htmlUrl = htmlUrl.ifEmpty { "$repoHtmlBase/releases/tag/$tag" },
+            )
+        }
+        val best = candidates.maxWithOrNull { a, b -> compareVersions(a.versionName, b.versionName) } ?: return null
+        val hasUpdate = compareVersions(best.versionName, currentVersion.removePrefix("v")) > 0
+        return AppUpdateInfo(
+            tagName = best.tag,
+            versionName = best.versionName,
+            title = best.title,
+            isPrerelease = best.prerelease,
+            releaseNotes = best.notes,
+            htmlUrl = best.htmlUrl,
+            apkDownloadUrl = null,
+            apkSizeBytes = 0L,
+            hasUpdate = hasUpdate,
+        )
+    }
+
+    private fun unescapeXml(s: String): String = s
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+
+    private fun htmlToReadableText(html: String): String {
+        if (html.isBlank()) return ""
+        return html
+            .replace(Regex("<li[^>]*>", RegexOption.IGNORE_CASE), "\n• ")
+            .replace(Regex("<br\\s*/?>", RegexOption.IGNORE_CASE), "\n")
+            .replace(Regex("</(p|div|h[1-6]|li|ul|ol)>", RegexOption.IGNORE_CASE), "\n")
+            .replace(Regex("<[^>]+>"), "")
+            .lines()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .joinToString("\n")
     }
 
     internal fun parseReleasesJson(rawJson: String, currentVersion: String): AppUpdateInfo? {

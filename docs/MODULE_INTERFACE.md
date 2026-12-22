@@ -2,7 +2,7 @@
 
 本文定义 PhaseRoot 用户态模块运行时（`HOST_ABI_VERSION=2`、`MODULE_RUNTIME_VERSION=5`）的清单格式、能力协商、权限模型、WebUI 桥与服务发现接口，使第三方 **TEESimulator 类 Binder HAL 代理**与 **Zygisk 类注入加载器**可以直接移植到 PhaseRoot 上运行，而无需将具体业务写死在宿主机或内核中。
 
-相关文档：[系统架构](ARCHITECTURE.md) · [密钥与鉴权体系](KEY_ARCHITECTURE.md) · [主体视图仿真与隔离（SVE）](SVE.md) · [使用手册](USAGE.md)
+相关文档：[系统架构](ARCHITECTURE.md) · [密钥与鉴权架构](KEY_ARCHITECTURE.md) · [Subject View Emulation (SVE)](SVE.md) · [使用手册](USAGE.md)
 
 ---
 

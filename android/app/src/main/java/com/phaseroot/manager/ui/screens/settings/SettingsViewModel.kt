@@ -32,6 +32,7 @@ data class SettingsUiState(
     val isPropBusy: Boolean = false,
     val isCheckingUpdate: Boolean = false,
     val updateCheckResult: AppUpdateInfo? = null,
+    val showUpdateSheet: Boolean = false,
     val updateCheckStatusText: String? = null,
     val snackbarMessage: String? = null,
 )
@@ -186,12 +187,25 @@ class SettingsViewModel(
 
     fun setReducedMotion(enabled: Boolean) = repository.setReducedMotion(enabled)
 
+    fun setGithubMirrorEnabled(enabled: Boolean) = repository.setGithubMirrorEnabled(enabled)
+
+    fun dismissUpdateSheet() {
+        _uiState.update { it.copy(showUpdateSheet = false) }
+    }
+
+    fun openUpdateSheet() {
+        if (_uiState.value.updateCheckResult != null) {
+            _uiState.update { it.copy(showUpdateSheet = true) }
+        }
+    }
+
     fun checkForUpdates() {
         if (_uiState.value.isCheckingUpdate) return
+        val useMirror = repository.appPreferences.value.githubMirrorEnabled
         _uiState.update { it.copy(isCheckingUpdate = true, updateCheckStatusText = null) }
         viewModelScope.launch {
             val res = withContext(Dispatchers.IO) {
-                runCatching { GitHubUpdateChecker.checkLatestRelease() }
+                runCatching { GitHubUpdateChecker.checkLatestRelease(useMirror = useMirror) }
                     .getOrElse { UpdateCheckResult.Error(it.message ?: "检查更新失败") }
             }
             when (res) {
@@ -199,17 +213,18 @@ class SettingsViewModel(
                     it.copy(
                         isCheckingUpdate = false,
                         updateCheckResult = res.info,
+                        showUpdateSheet = res.info.hasUpdate,
                         updateCheckStatusText = if (res.info.hasUpdate) {
                             "发现新版本 ${res.info.tagName}"
                         } else {
-                            "已是最新版本 ${com.phaseroot.manager.BuildConfig.VERSION_NAME}"
+                            "已是最新版本 v${com.phaseroot.manager.BuildConfig.VERSION_NAME}"
                         },
                     )
                 }
                 is UpdateCheckResult.Error -> _uiState.update {
                     it.copy(
                         isCheckingUpdate = false,
-                        updateCheckStatusText = "检查失败：${res.message}",
+                        updateCheckStatusText = res.message,
                     )
                 }
             }

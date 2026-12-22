@@ -438,65 +438,92 @@ fun ModulesScreen(
     }
 
     state.pendingRemoval?.let { selected ->
-        AlertDialog(
-            onDismissRequest = viewModel::dismissRemoval,
+        val removeSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { if (!state.removalInProgress) viewModel.dismissRemoval() },
+            sheetState = removeSheetState,
             containerColor = colors.surface1,
-            shape = RoundedCornerShape(24.dp),
-            titleContentColor = colors.textPrimary,
-            textContentColor = colors.textSecondary,
-            title = { Text("确认卸载该模块？", style = MaterialTheme.typography.titleMedium) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            contentColor = colors.textPrimary,
+            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .navigationBarsPadding()
+                    .padding(bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(
-                        text = "${selected.name}（${selected.id}）",
-                        style = PhaseRootMonoStyle,
+                        text = "卸载「${selected.name}」",
+                        style = MaterialTheme.typography.titleMedium,
                         color = colors.textPrimary,
                     )
                     Text(
-                        text = "将删除模块文件与私有数据，并执行卸载脚本（如有）；已保存的本地 ZIP 副本不受影响。",
-                        style = MaterialTheme.typography.bodySmall,
+                        text = selected.id,
+                        style = PhaseRootMonoStyle,
                         color = colors.textSecondary,
                     )
-                    state.removalError?.let {
-                        Text(it, style = MaterialTheme.typography.bodySmall, color = colors.statusDanger)
-                    }
                 }
-            },
-            confirmButton = {
-                Button(
-                    onClick = viewModel::confirmRemoval,
-                    enabled = !state.removalInProgress && state.removalAvailable,
-                    shape = RoundedCornerShape(12.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = colors.statusDanger,
-                        contentColor = Color.White,
-                    ),
+                Text(
+                    text = "将删除模块文件与私有数据，并执行卸载脚本（如有）；已保存的本地 ZIP 副本不受影响。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.textSecondary,
+                )
+                state.removalError?.let {
+                    Text(it, style = MaterialTheme.typography.bodySmall, color = colors.statusDanger)
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Crossfade(
-                        targetState = state.removalInProgress,
-                        animationSpec = tween(
-                            if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else MotionSpecs.BUTTON_CROSSFADE_MS,
+                    OutlinedButton(
+                        onClick = viewModel::dismissRemoval,
+                        enabled = !state.removalInProgress,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .pressScale(enabled = !state.removalInProgress),
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, colors.outlineSubtle),
+                    ) {
+                        Text("取消", color = colors.textPrimary)
+                    }
+                    Button(
+                        onClick = viewModel::confirmRemoval,
+                        enabled = !state.removalInProgress && state.removalAvailable,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .pressScale(enabled = !state.removalInProgress && state.removalAvailable),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = colors.statusDanger,
+                            contentColor = Color.White,
                         ),
-                        label = "module_remove_crossfade",
-                    ) { removing ->
-                        if (removing) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
-                                strokeWidth = 2.dp,
-                                color = Color.White,
-                            )
-                        } else {
-                            Text("确认卸载")
+                    ) {
+                        Crossfade(
+                            targetState = state.removalInProgress,
+                            animationSpec = tween(
+                                if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else MotionSpecs.BUTTON_CROSSFADE_MS,
+                            ),
+                            label = "module_remove_crossfade",
+                        ) { removing ->
+                            if (removing) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = Color.White,
+                                )
+                            } else {
+                                Text("确认卸载")
+                            }
                         }
                     }
                 }
-            },
-            dismissButton = {
-                TextButton(onClick = viewModel::dismissRemoval, enabled = !state.removalInProgress) {
-                    Text("取消", color = colors.textSecondary)
-                }
-            },
-        )
+            }
+        }
     }
 
     state.zipPreview?.let { selected ->
@@ -893,130 +920,132 @@ private fun ModuleCard(
                 }
             }
 
-            Spacer(modifier = Modifier.height(14.dp))
-            HorizontalDivider(color = colors.outlineSubtle, thickness = 1.dp)
-            Spacer(modifier = Modifier.height(12.dp))
+            Spacer(modifier = Modifier.height(10.dp))
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (mod.isDaemon) {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = if (mod.running) colors.statusActive.copy(alpha = 0.14f) else colors.surface2,
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            if (mod.running) {
+                                LivePulseDot(
+                                    color = colors.statusActive,
+                                    reducedMotion = reducedMotion,
+                                )
+                            }
+                            Text(
+                                text = if (mod.running) "运行中 · PID ${mod.pid ?: "?"}" else if (mod.autostart) "守护 · 开机自启" else "守护进程",
+                                style = PhaseRootMonoStyle,
+                                color = if (mod.running) colors.statusActive else colors.textSecondary,
+                            )
+                        }
+                    }
+                }
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = colors.surface2,
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Code,
+                            contentDescription = null,
+                            tint = colors.textSecondary,
+                            modifier = Modifier.size(13.dp),
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = mod.entry,
+                            style = PhaseRootMonoStyle,
+                            color = colors.textSecondary,
+                        )
+                    }
+                }
+            }
 
-            // Footer metadata + compact right-aligned tactile Run pill
+            Spacer(modifier = Modifier.height(12.dp))
+            HorizontalDivider(color = colors.outlineSubtle, thickness = 1.dp)
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // Dedicated, uncluttered action bar
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                FlowRow(
-                    modifier = Modifier.weight(1f),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = colors.surface2,
-                    ) {
-                        Text(
-                            text = mod.capsHex,
-                            style = PhaseRootMonoStyle,
-                            color = colors.textPrimary,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                        )
+                    if (mod.hasWebroot) {
+                        OutlinedButton(
+                            onClick = onWebUi,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, colors.outlineSubtle),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                            modifier = Modifier
+                                .height(36.dp)
+                                .pressScale(),
+                        ) {
+                            Text("WebUI", style = MaterialTheme.typography.labelMedium)
+                        }
                     }
                     Surface(
-                        shape = RoundedCornerShape(8.dp),
+                        onClick = onLogs,
+                        shape = RoundedCornerShape(10.dp),
                         color = colors.surface2,
+                        modifier = Modifier
+                            .size(36.dp)
+                            .pressScale(),
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
+                        Box(contentAlignment = Alignment.Center) {
                             Icon(
-                                imageVector = Icons.Rounded.Code,
-                                contentDescription = null,
+                                imageVector = Icons.Rounded.Description,
+                                contentDescription = "查看模块日志",
                                 tint = colors.textSecondary,
-                                modifier = Modifier.size(13.dp),
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text(
-                                text = mod.entry,
-                                style = PhaseRootMonoStyle,
-                                color = colors.textSecondary,
+                                modifier = Modifier.size(17.dp),
                             )
                         }
                     }
-                    if (mod.isDaemon) {
+                    if (allowRemoval || item.isRemoving) {
                         Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = if (mod.running) colors.statusActive.copy(alpha = 0.14f) else colors.surface2,
+                            onClick = onRemove,
+                            enabled = allowRemoval && item.canRemove(),
+                            shape = RoundedCornerShape(10.dp),
+                            color = colors.surface2,
+                            modifier = Modifier
+                                .size(36.dp)
+                                .pressScale(enabled = allowRemoval && item.canRemove()),
                         ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                            ) {
-                                if (mod.running) {
-                                    LivePulseDot(
-                                        color = colors.statusActive,
-                                        reducedMotion = reducedMotion,
+                            Box(contentAlignment = Alignment.Center) {
+                                if (item.isRemoving) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(15.dp),
+                                        strokeWidth = 2.dp,
+                                        color = colors.statusDanger,
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Rounded.DeleteOutline,
+                                        contentDescription = "卸载模块 ${mod.name}",
+                                        tint = if (allowRemoval && item.canRemove()) colors.statusDanger else colors.statusMuted,
+                                        modifier = Modifier.size(17.dp),
                                     )
                                 }
-                                Text(
-                                    text = if (mod.running) "PID ${mod.pid ?: "?"}" else if (mod.autostart) "守护 · 自启" else "守护",
-                                    style = PhaseRootMonoStyle,
-                                    color = if (mod.running) colors.statusActive else colors.textSecondary,
-                                )
                             }
                         }
                     }
                 }
-
-                Spacer(modifier = Modifier.width(6.dp))
-
-                if (allowRemoval || item.isRemoving) {
-                    IconButton(
-                        onClick = onRemove,
-                        enabled = allowRemoval && item.canRemove(),
-                        modifier = Modifier
-                            .size(44.dp)
-                            .pressScale(enabled = allowRemoval && item.canRemove()),
-                    ) {
-                        if (item.isRemoving) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
-                                strokeWidth = 2.dp,
-                                color = colors.statusDanger,
-                            )
-                        } else {
-                            Icon(
-                                imageVector = Icons.Rounded.DeleteOutline,
-                                contentDescription = "卸载模块 ${mod.name}",
-                                tint = if (allowRemoval && item.canRemove()) colors.statusDanger else colors.statusMuted,
-                                modifier = Modifier.size(19.dp),
-                            )
-                        }
-                    }
-                }
-
-                if (mod.hasWebroot) {
-                    TextButton(
-                        onClick = onWebUi,
-                        modifier = Modifier.pressScale(),
-                    ) {
-                        Text("WebUI", style = MaterialTheme.typography.labelMedium)
-                    }
-                }
-                IconButton(
-                    onClick = onLogs,
-                    modifier = Modifier
-                        .size(44.dp)
-                        .pressScale(),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Description,
-                        contentDescription = "查看模块日志",
-                        tint = colors.textSecondary,
-                        modifier = Modifier.size(19.dp),
-                    )
-                }
-
-                Spacer(modifier = Modifier.width(4.dp))
 
                 val isStopAction = mod.isDaemon && mod.running
                 val canPress = !item.isRemoving && !item.isRunning && (isStopAction || mod.enabled)
@@ -1035,9 +1064,9 @@ private fun ModuleCard(
                     enabled = canPress,
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 0.dp),
                     modifier = Modifier
-                        .height(44.dp)
+                        .height(38.dp)
                         .pressScale(enabled = canPress),
-                    shape = RoundedCornerShape(22.dp),
+                    shape = RoundedCornerShape(12.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = btnContainerColor,
                         contentColor = btnContentColor,
@@ -1063,7 +1092,7 @@ private fun ModuleCard(
                                 Icon(
                                     imageVector = if (isStopAction) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
                                     contentDescription = null,
-                                    modifier = Modifier.size(16.dp),
+                                    modifier = Modifier.size(15.dp),
                                 )
                                 Spacer(modifier = Modifier.width(4.dp))
                                 Text(

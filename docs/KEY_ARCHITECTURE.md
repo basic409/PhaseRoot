@@ -2,7 +2,7 @@
 
 本文说明 PhaseRoot 的密钥派生、设备配置块、EL1 握手会话、`ADMIN` 鉴权通道与信任边界。所有参数与标签均与源码一致，供审计与移植参考。
 
-相关文档：[系统架构](ARCHITECTURE.md) · [主体视图仿真与隔离（SVE）](SVE.md) · [安全模型](../SECURITY.md) · [使用手册](USAGE.md)
+相关文档：[系统架构](ARCHITECTURE.md) · [Subject View Emulation (SVE)](SVE.md) · [模块接口规范](MODULE_INTERFACE.md) · [使用手册](USAGE.md)
 
 ---
 
@@ -180,8 +180,8 @@ response  = HMAC-SHA256(verify_key, "phaseroot/response/v1" || le64(challenge) |
 | `pr-su`（入口） | 调用者 | 无（仅内嵌公钥指纹） | 发起一次 `PHASE_SU`；判定在内核允许表，无权即返回 `-EPERM` |
 | `pr-daemon` | root 用户态 | P-256 私钥（内存）、`ADMIN` MAC Key、`verify_key` | 持有私钥与 `ADMIN` 通道；服务口仅限 `0600` + peer `uid=0` |
 | `prctl` | root / 调用者 | 仅在操作显式传入 `--secrets` 时加载 | 下发变更需 `--secrets`；校验入口与策略状态 |
-| `pr-sve`（仿真入口） | 调用者自身 uid | **无** | 无内核通道、不读管理树；仅按探测形态返回合成视图 |
+| `pr-sve`（SVE 入口） | 调用者自身 uid | **无** | 无内核通道、不读管理树；仅按探测形态返回合成视图 |
 | Manager | 应用 uid | Android Keystore 包裹口令（用户输入派生） | 不内置密钥；通过 `ADMIN` 或内核直连发起请求 |
 | `boot.img` | 静态信任根 | 含 `PatchConfig` 派生材料 | 可提取 `fast_fail_key` / `verify_key`，因此能改写或提取 boot 镜像的主体不在防护范围内 |
 
-核心结论：**入口、视图仿真层与 Manager 均不持有签名私钥**。真正决定权限的两点只有「内核允许表」与「守护侧持有私钥的授权应答」；拿到入口二进制不等于拿到授权，重建 boot 镜像则在威胁模型之外。
+核心结论：**入口、SVE 层与 Manager 均不持有签名私钥**。真正决定权限的两点只有「内核允许表」与「守护侧持有私钥的授权应答」；拿到入口二进制不等于拿到授权，重建 boot 镜像则在威胁模型之外。

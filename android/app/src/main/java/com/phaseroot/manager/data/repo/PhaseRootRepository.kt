@@ -81,6 +81,8 @@ class PhaseRootRepository(
 
     fun setReducedMotion(enabled: Boolean) = tokenStore.setReducedMotion(enabled)
 
+    fun setGithubMirrorEnabled(enabled: Boolean) = tokenStore.setGithubMirrorEnabled(enabled)
+
     suspend fun getStatus(): BridgeResult<KernelStatus> = activeBridge().status()
 
     /** Start the authorization daemon (passphrase is only used to derive the key and discarded immediately). */

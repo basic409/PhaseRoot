@@ -68,6 +68,11 @@ class TokenStore(context: Context) {
         _appPreferences.value = readAppPreferences()
     }
 
+    fun setGithubMirrorEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_GITHUB_MIRROR, enabled).apply()
+        _appPreferences.value = readAppPreferences()
+    }
+
     private fun readBridgeConfig(): BridgeConfig {
         val key64 = prefs.getString(KEY_DERIVED_64HEX, "")?.trim().orEmpty()
         val hasValidKey = decodeHexToken(key64) != null
@@ -86,6 +91,7 @@ class TokenStore(context: Context) {
             themeMode = mode,
             dynamicColor = false,
             reducedMotion = prefs.getBoolean(KEY_REDUCED_MOTION, false),
+            githubMirrorEnabled = prefs.getBoolean(KEY_GITHUB_MIRROR, false),
         )
     }
 
@@ -98,6 +104,7 @@ class TokenStore(context: Context) {
         private const val KEY_DERIVED_64HEX = "derived_key_64hex"
         private const val KEY_THEME_MODE = "theme_mode"
         private const val KEY_REDUCED_MOTION = "reduced_motion"
+        private const val KEY_GITHUB_MIRROR = "github_mirror_enabled"
 
         fun decodeHexToken(hex: String): ByteArray? {
             val cleaned = hex.trim()
