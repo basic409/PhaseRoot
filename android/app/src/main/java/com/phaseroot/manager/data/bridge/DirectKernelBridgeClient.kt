@@ -2037,10 +2037,10 @@ class DirectKernelBridgeClient(
      */
     suspend fun startDaemon(passphrase: String): BridgeResult<Boolean> = withContext(kernelDispatcher) {
         if (passphrase.isEmpty()) {
-            return@withContext BridgeResult.Error("EBADPASS", "口令不能为空")
+            return@withContext BridgeResult.Error("EBADPASS", "密钥不能为空")
         }
         val ctx = appContext
-            ?: return@withContext BridgeResult.Error("ENOCONTEXT", "缺少应用上下文，无法准备口令文件")
+            ?: return@withContext BridgeResult.Error("ENOCONTEXT", "缺少应用上下文，无法准备密钥文件")
         val saltPath = "/data/adb/phaseroot/keys/salt.bin"
         val secretsPath = "/data/adb/phaseroot/secrets"
         val sealedPassPath = "/data/adb/phaseroot/pass.sealed"

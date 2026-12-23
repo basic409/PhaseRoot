@@ -190,23 +190,38 @@ fn resolve_caller_proc() -> Option<(u32, String)> {
     None
 }
 
-/// Parses `<uid>=<pkg>` lines from the shim `.uidmap` for `uid` (also matching the primary-user
-/// appId so multi-user UIDs resolve).
+/// Parses `.uidmap` entries for `uid` (also matching the primary-user appId so multi-user
+/// UIDs resolve). Accepts both `uid=package` and `/data/system/packages.list` style
+/// `package uid ...` lines.
 fn parse_uidmap_for_uid(raw: &str, uid: u32) -> Vec<String> {
+    if uid < 10000 {
+        return Vec::new();
+    }
     let app_id = uid % 100_000;
     let mut out = Vec::new();
     for line in raw.lines() {
-        let Some((u, pkg)) = line.trim().split_once('=') else {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let parsed = if let Some((u, pkg)) = line.split_once('=') {
+            u.trim()
+                .parse::<u32>()
+                .ok()
+                .map(|entry_uid| (entry_uid, pkg.trim()))
+        } else {
+            let mut fields = line.split_whitespace();
+            let pkg = fields.next();
+            let entry_uid = fields.next().and_then(|s| s.parse::<u32>().ok());
+            pkg.zip(entry_uid).map(|(pkg, entry_uid)| (entry_uid, pkg))
+        };
+        let Some((entry_uid, pkg)) = parsed else {
             continue;
         };
-        let Ok(entry_uid) = u.parse::<u32>() else {
-            continue;
-        };
-        let pkg = pkg.trim();
         if pkg.is_empty() {
             continue;
         }
-        if entry_uid == uid || entry_uid == app_id {
+        if entry_uid == uid || entry_uid % 100_000 == app_id {
             let s = pkg.to_string();
             if !out.contains(&s) {
                 out.push(s);
@@ -1467,7 +1482,10 @@ mod tests {
     #[test]
     fn pm_list_packages_handles_uid_and_user_flags() {
         let ans = super::answer_pm_list_packages("pm list packages --user 0 -f -U");
-        assert!(ans.contains("package:android"), "{ans}");
+        assert!(
+            ans.contains("package:/system/framework/framework-res.apk=android"),
+            "{ans}"
+        );
         assert!(ans.contains("uid:1000"), "{ans}");
         assert!(
             !ans.contains("package:0") && !ans.contains("package:0\n"),

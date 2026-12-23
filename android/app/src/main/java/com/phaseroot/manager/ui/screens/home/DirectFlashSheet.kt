@@ -43,7 +43,11 @@ import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Warning
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Button
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -56,7 +60,6 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -76,6 +79,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.phaseroot.manager.data.bridge.KeyDerivation
 import com.phaseroot.manager.ui.components.PhaseRootMark
 import com.phaseroot.manager.ui.components.pressScale
 import com.phaseroot.manager.ui.motion.LocalReducedMotion
@@ -86,7 +90,6 @@ import com.phaseroot.manager.util.BootInspectState
 import com.phaseroot.manager.util.InitBootCheckState
 import com.phaseroot.manager.util.KernelUpdateState
 import kotlinx.coroutines.launch
-import java.security.SecureRandom
 
 private data class PipelineStage(
     val index: Int,
@@ -840,7 +843,7 @@ fun DirectFlashSheet(
                                         modifier = Modifier.size(16.dp),
                                     )
                                     Text(
-                                        text = "设置访问口令",
+                                        text = "设置密钥",
                                         style = MaterialTheme.typography.titleSmall,
                                         color = colors.textPrimary,
                                         modifier = Modifier.weight(1f),
@@ -852,11 +855,7 @@ fun DirectFlashSheet(
                                         modifier = Modifier
                                             .clip(RoundedCornerShape(6.dp))
                                             .clickable {
-                                                val rng = SecureRandom()
-                                                val bytes = ByteArray(12)
-                                                rng.nextBytes(bytes)
-                                                val token = bytes.joinToString("") { "%02x".format(it) }
-                                                inlinePassphrase = token
+                                                inlinePassphrase = KeyDerivation.generateReadablePrivateKey()
                                                 inlinePassVisible = true
                                                 inlinePassCopied = false
                                             }
@@ -873,7 +872,7 @@ fun DirectFlashSheet(
                                     singleLine = true,
                                     placeholder = {
                                         Text(
-                                            text = "输入或随机生成访问口令",
+                                            text = "输入或随机生成密钥",
                                             style = MaterialTheme.typography.bodySmall,
                                             color = colors.statusMuted,
                                         )
@@ -881,14 +880,15 @@ fun DirectFlashSheet(
                                     visualTransformation = if (inlinePassVisible) VisualTransformation.None else PasswordVisualTransformation(),
                                     trailingIcon = {
                                         Row(verticalAlignment = Alignment.CenterVertically) {
-                                            TextButton(
+                                            IconButton(
                                                 onClick = { inlinePassVisible = !inlinePassVisible },
-                                                modifier = Modifier.height(32.dp),
+                                                modifier = Modifier.size(32.dp),
                                             ) {
-                                                Text(
-                                                    text = if (inlinePassVisible) "隐藏" else "显示",
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    maxLines = 1,
+                                                Icon(
+                                                    imageVector = if (inlinePassVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                                    contentDescription = if (inlinePassVisible) "隐藏密钥" else "显示密钥",
+                                                    tint = colors.textSecondary,
+                                                    modifier = Modifier.size(18.dp),
                                                 )
                                             }
                                             if (inlinePassphrase.isNotEmpty()) {
@@ -903,7 +903,7 @@ fun DirectFlashSheet(
                                                 ) {
                                                     Icon(
                                                         imageVector = if (inlinePassCopied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
-                                                        contentDescription = "复制口令",
+                                                        contentDescription = "复制密钥",
                                                         tint = if (inlinePassCopied) colors.statusActive else colors.textSecondary,
                                                         modifier = Modifier.size(15.dp),
                                                     )
@@ -914,7 +914,7 @@ fun DirectFlashSheet(
                                     shape = RoundedCornerShape(12.dp),
                                 )
                                 Text(
-                                    text = "该口令同时用于派生你的 PhaseRoot 私钥，刷入重启后需用同一口令连接；系统重启后无法找回，请妥善保存。",
+                                    text = "该密钥同时用于派生你的 PhaseRoot 私钥，刷入重启后需用同一密钥连接；系统重启后无法找回，请妥善保存。",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = colors.textSecondary,
                                 )
@@ -924,7 +924,7 @@ fun DirectFlashSheet(
                     val ctaText = when {
                         state.isDirectFlashing -> state.directFlashStageTitle.ifBlank { "正在刷写分区…" }
                         blocked -> "校验未通过 · 已阻止刷写"
-                        needsPassphraseSetup -> "保存口令并刷写 $slotLabel"
+                        needsPassphraseSetup -> "保存密钥并刷写 $slotLabel"
                         slotInfo?.updateState == KernelUpdateState.UPDATE_AVAILABLE -> "更新内核至 $slotLabel"
                         slotInfo?.updateState == KernelUpdateState.UP_TO_DATE -> "重新刷写 $slotLabel"
                         else -> "修补并刷写 $slotLabel"
@@ -1147,7 +1147,7 @@ fun DirectFlashSheet(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Icon(Icons.Rounded.Key, contentDescription = null, tint = colors.textSecondary, modifier = Modifier.size(14.dp))
-                        Text("口令连接", style = MaterialTheme.typography.labelSmall, color = colors.textSecondary, maxLines = 1)
+                        Text("密钥连接", style = MaterialTheme.typography.labelSmall, color = colors.textSecondary, maxLines = 1)
                     }
                 }
                 Surface(

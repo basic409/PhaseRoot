@@ -541,7 +541,7 @@ class BootDirectFlasher internal constructor(
             emit(
                 DirectFlashStageEvent(
                     stepIndex = 1, totalSteps = 7, stageTitle = "缺少密钥",
-                    logLine = "请先完成一次口令连接以派生本地内核密钥，再执行直接刷入。",
+                    logLine = "请先完成一次密钥连接以派生本地内核密钥，再执行直接刷入。",
                     error = "缺少派生密钥",
                 )
             )

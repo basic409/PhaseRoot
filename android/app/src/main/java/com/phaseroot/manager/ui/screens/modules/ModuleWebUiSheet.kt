@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
 import android.net.Uri
 import android.util.LruCache
+import android.view.MotionEvent
 import android.view.ViewGroup
 import android.webkit.JavascriptInterface
 import android.webkit.ValueCallback
@@ -69,6 +70,19 @@ private const val WEBUI_HOST = "mui.kernelsu.org"
 private const val WEBUI_ORIGIN = "https://$WEBUI_HOST"
 private const val WEBUI_CSP =
     "default-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob:; frame-src 'none'; object-src 'none'; connect-src 'self'; base-uri 'self'"
+
+internal object WebUiDisplayPolicy {
+    const val SUPPORT_ZOOM = false
+    const val BUILT_IN_ZOOM_CONTROLS = false
+    const val DISPLAY_ZOOM_CONTROLS = false
+    const val USE_WIDE_VIEWPORT = false
+    const val LOAD_WITH_OVERVIEW_MODE = false
+    const val TEXT_ZOOM = 100
+}
+
+/** True for a touch event that should be consumed to prevent multi-finger pinch zoom. */
+internal fun shouldBlockWebUiMultiTouch(action: Int, pointerCount: Int): Boolean =
+    pointerCount > 1 || action == MotionEvent.ACTION_POINTER_DOWN || action == MotionEvent.ACTION_POINTER_UP
 
 internal fun isTrustedWebUiOrigin(
     scheme: String?,
@@ -240,12 +254,30 @@ fun ModuleWebUiOverlay(
                                 setBackgroundColor(AndroidColor.TRANSPARENT)
                                 settings.javaScriptEnabled = true
                                 settings.domStorageEnabled = true
-                                settings.setSupportZoom(false)
-                                settings.builtInZoomControls = false
-                                settings.displayZoomControls = false
-                                settings.useWideViewPort = true
-                                settings.loadWithOverviewMode = false
-                                settings.textZoom = 100
+                                settings.setSupportZoom(WebUiDisplayPolicy.SUPPORT_ZOOM)
+                                settings.builtInZoomControls = WebUiDisplayPolicy.BUILT_IN_ZOOM_CONTROLS
+                                settings.displayZoomControls = WebUiDisplayPolicy.DISPLAY_ZOOM_CONTROLS
+                                settings.useWideViewPort = WebUiDisplayPolicy.USE_WIDE_VIEWPORT
+                                settings.loadWithOverviewMode = WebUiDisplayPolicy.LOAD_WITH_OVERVIEW_MODE
+                                settings.textZoom = WebUiDisplayPolicy.TEXT_ZOOM
+                                var multiTouchGesture = false
+                                setOnTouchListener { _, event ->
+                                    when {
+                                        shouldBlockWebUiMultiTouch(event.actionMasked, event.pointerCount) -> {
+                                            multiTouchGesture = true
+                                            true
+                                        }
+                                        multiTouchGesture -> {
+                                            if (event.actionMasked == MotionEvent.ACTION_UP ||
+                                                event.actionMasked == MotionEvent.ACTION_CANCEL
+                                            ) {
+                                                multiTouchGesture = false
+                                            }
+                                            true
+                                        }
+                                        else -> false
+                                    }
+                                }
                                 settings.allowFileAccess = false
                                 settings.allowContentAccess = false
                                 @Suppress("DEPRECATION")

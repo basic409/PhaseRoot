@@ -2,6 +2,7 @@
 package com.phaseroot.manager.ui.screens.modules
 
 import java.io.File
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -44,5 +45,21 @@ class ModuleWebUiSecurityTest {
         } finally {
             base.deleteRecursively()
         }
+    }
+
+    @Test
+    fun webUiDisablesZoomAndBlocksMultiTouch() {
+        assertFalse(WebUiDisplayPolicy.SUPPORT_ZOOM)
+        assertFalse(WebUiDisplayPolicy.BUILT_IN_ZOOM_CONTROLS)
+        assertFalse(WebUiDisplayPolicy.DISPLAY_ZOOM_CONTROLS)
+        assertFalse(WebUiDisplayPolicy.USE_WIDE_VIEWPORT)
+        assertFalse(WebUiDisplayPolicy.LOAD_WITH_OVERVIEW_MODE)
+        assertEquals(100, WebUiDisplayPolicy.TEXT_ZOOM)
+
+        assertFalse(shouldBlockWebUiMultiTouch(android.view.MotionEvent.ACTION_DOWN, 1))
+        assertFalse(shouldBlockWebUiMultiTouch(android.view.MotionEvent.ACTION_MOVE, 1))
+        assertTrue(shouldBlockWebUiMultiTouch(android.view.MotionEvent.ACTION_POINTER_DOWN, 2))
+        assertTrue(shouldBlockWebUiMultiTouch(android.view.MotionEvent.ACTION_MOVE, 2))
+        assertTrue(shouldBlockWebUiMultiTouch(android.view.MotionEvent.ACTION_POINTER_UP, 2))
     }
 }

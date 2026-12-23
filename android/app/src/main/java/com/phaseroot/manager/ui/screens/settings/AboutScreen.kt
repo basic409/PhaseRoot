@@ -411,7 +411,7 @@ fun AboutScreen(
                             AboutFeatureRow(
                                 icon = Icons.Rounded.Key,
                                 title = "独立密钥鉴权与防重放",
-                                description = "设备口令派生双密钥树，EL1 两阶段 HMAC-SHA256 握手，默认 fail-closed。",
+                                description = "设备密钥派生双密钥树，EL1 两阶段 HMAC-SHA256 握手，默认 fail-closed。",
                             )
                             HorizontalDivider(color = colors.outlineSubtle, thickness = 1.dp)
                             AboutFeatureRow(

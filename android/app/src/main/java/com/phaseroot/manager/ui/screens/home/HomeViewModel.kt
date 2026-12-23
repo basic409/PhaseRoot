@@ -569,9 +569,9 @@ class HomeViewModel(
      * starts the one-click direct patch & flash in a single step — no separate setup sheet required.
      */
     fun savePassphraseAndStartDirectFlash(rawPassphrase: String) {
-        val cleaned = rawPassphrase.trim()
+        val cleaned = KeyDerivation.normalizePrivateKey(rawPassphrase)
         if (cleaned.isEmpty()) {
-            _uiState.update { it.copy(snackbarMessage = "访问口令不能为空") }
+            _uiState.update { it.copy(snackbarMessage = "密钥不能为空") }
             return
         }
         if (_uiState.value.isDirectFlashing) return
@@ -607,7 +607,7 @@ class HomeViewModel(
         }
         val secretsRaw = repository.kernelSecretsRaw()
         if (secretsRaw == null) {
-            _uiState.update { it.copy(snackbarMessage = "请先在「口令连接」中输入访问口令并连接") }
+            _uiState.update { it.copy(snackbarMessage = "请先在「密钥连接」中输入密钥并连接") }
             return
         }
         val entryId = (secretsRaw[0].toInt() and 0xFF) or ((secretsRaw[1].toInt() and 0xFF) shl 8)
@@ -826,10 +826,10 @@ class HomeViewModel(
 
     fun connectWithPrivateKey() {
         val state = _uiState.value
-        val raw = state.rawKeyInput.trim()
+        val raw = KeyDerivation.normalizePrivateKey(state.rawKeyInput)
         if (raw.isEmpty()) {
             _uiState.update {
-                it.copy(keyValidationError = "请输入创建凭据文件时使用的连接口令")
+                it.copy(keyValidationError = "请输入创建凭据文件时使用的密钥")
             }
             return
         }
@@ -855,7 +855,7 @@ class HomeViewModel(
                         val started = repository.startDaemon(raw)
                         if (started is BridgeResult.Success) {
                             (repository.getStatus() as? BridgeResult.Success)?.let { status = it.data }
-                            daemonNote = " · 授权服务已启动（口令已封装，重启免输入）"
+                            daemonNote = " · 授权服务已启动（密钥已封装，重启免输入）"
                         } else if (started is BridgeResult.Error) {
                             daemonNote = " · 授权服务启动失败：${started.message}"
                         }
@@ -863,9 +863,9 @@ class HomeViewModel(
                         // When no passphrase was entered, try starting from the Keystore-wrapped passphrase (post-reboot case).
                         if (repository.startDaemonFromVault()) {
                             (repository.getStatus() as? BridgeResult.Success)?.let { status = it.data }
-                            daemonNote = " · 授权服务已通过已保存口令启动"
+                            daemonNote = " · 授权服务已通过已保存密钥启动"
                         } else {
-                            daemonNote = " · 已保存口令无法解封，请重新输入"
+                            daemonNote = " · 已保存密钥无法解封，请重新输入"
                         }
                     }
                     if (status.daemonReady) {
@@ -883,7 +883,7 @@ class HomeViewModel(
                             errorCode = null,
                             errorMessage = null,
                             connectFeedbackOk = true,
-                            connectFeedback = "已通过口令连接 · SELinux ${status.selinuxMode}" + daemonNote,
+                            connectFeedback = "已通过密钥连接 · SELinux ${status.selinuxMode}" + daemonNote,
                         )
                     }
                 }
@@ -906,7 +906,7 @@ class HomeViewModel(
      * directly to the active boot.img patch job.
      */
     fun createKeyFileForPatch(rawPrivateKey: String) {
-        val cleaned = rawPrivateKey.trim()
+        val cleaned = KeyDerivation.normalizePrivateKey(rawPrivateKey)
         if (cleaned.isEmpty()) return
         viewModelScope.launch {
             val pair = repository.savePrivateKey(cleaned)

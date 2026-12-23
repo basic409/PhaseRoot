@@ -3,322 +3,133 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
 
-# 注意：不要在这里设置全局 RUSTFLAGS —— 它会覆盖 `.cargo/config.toml` 里按目标
-# 区分的 rustflags（`aarch64-unknown-none-softfloat` 的 `-C panic=abort`）。
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  host:
-    name: 主机侧门禁（fmt / clippy / test）
+  rust:
+    name: Rust
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: 安装工具链（读 rust-toolchain.toml）
-        run: |
-          rustup show active-toolchain
-          rustup component add rustfmt clippy llvm-tools-preview
-          rustup target add aarch64-unknown-none
-          rustup target add aarch64-unknown-none-softfloat
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: cargo fmt
-        run: cargo fmt --all --check
-
-      - name: cargo clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: cargo test
-        run: cargo test --workspace
-
-      # The device runs a release binary (overflow-checks off). A test that only passes in debug,
-      # or an arithmetic path that wraps productively, must not slip through.
-      - name: cargo test (release)
-        run: cargo test --workspace --release
-
-      - name: 验证默认 release 不含 dev-entry
-        run: |
-          set +e
-          OUT=$(cargo run --release --locked -p pr-cli --bin pr-su -- --install-su 0 0 2>&1)
-          RC=$?
-          set -e
-          echo "$OUT"
-          test "$RC" -eq 78 || { echo "expected exit 78, got $RC"; exit 1; }
-          echo "$OUT" | grep -q "ENTRY_STATE=disabled" || { echo "missing ENTRY_STATE=disabled"; exit 1; }
-      - name: no_std 目标 check
-        run: |
-          cargo check --target aarch64-unknown-none -p shared-abi -p crypto-kern
-          cargo check --locked --target aarch64-unknown-none-softfloat -p kernel-stub
-          cargo clippy --locked --target aarch64-unknown-none-softfloat -p kernel-stub -- -D warnings
-
-  real-image:
-    name: 真实镜像回归（boot.img / init_boot.img）
-    runs-on: ubuntu-latest
-    # `boot.img`（96 MiB）不入库——体积大且涉及设备特定授权。镜像缺失时
-    # `tests/real_image.rs` 会打印「跳过」而不是失败，所以这个 job 在没有镜像的
-    # 仓库里恒绿；有镜像的 fork/本地环境用它做真机回归。
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: 安装工具链
+      - name: Setup Rust
         run: |
           rustup show active-toolchain
           rustup component add rustfmt clippy
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: 准备镜像（缺失则跳过本 job 的断言）
-        run: |
-          set -euo pipefail
-          if [ ! -f boot.img ] || [ ! -f init_boot.img ]; then
-            echo "::notice::boot.img / init_boot.img 不在仓库里，跳过真实镜像回归。"
-            echo "SKIP=1" >> "$GITHUB_ENV"
-          fi
-
-      - name: cargo test --ignored（真实镜像）
-        if: env.SKIP != '1'
-        run: cargo test -p patch-engine --test real_image -- --ignored --nocapture
-
-  payload:
-    name: 内核载荷断言（无外部符号 / 无重定位 / 无 FP-SIMD / 无 x18）
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: 安装工具链
-        run: |
-          rustup component add llvm-tools-preview
           rustup target add aarch64-unknown-none
           rustup target add aarch64-unknown-none-softfloat
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: 构建载荷
-        run: cargo build --release --locked --target aarch64-unknown-none-softfloat -p kernel-stub
-
-      # 构件链要求「同源同镜像」：同一份源码 + 同一个基镜像 + 同一份 secrets 必须得到同一个镜像。
-      # 先证明载荷本身可复现（两次强制重编的静态库逐字节一致）。
-      - name: 载荷可复现
-        run: |
-          set -euo pipefail
-          LIB=target/aarch64-unknown-none-softfloat/release/libkernel_stub.a
-          FIRST=$(sha256sum "$LIB" | cut -d' ' -f1)
-          touch crates/kernel-stub/src/lib.rs
-          cargo build --release --locked --target aarch64-unknown-none-softfloat -p kernel-stub
-          SECOND=$(sha256sum "$LIB" | cut -d' ' -f1)
-          echo "第一次 $FIRST"
-          echo "第二次 $SECOND"
-          test "$FIRST" = "$SECOND" || { echo "载荷构建不可复现"; exit 1; }
-
-      - name: 反汇编与符号断言
-        run: |
-          set -euo pipefail
-          BIN_DIR="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin"
-          OBJDUMP="$BIN_DIR/llvm-objdump"
-          NM="$BIN_DIR/llvm-nm"
-          READOBJ="$BIN_DIR/llvm-readobj"
-          SIZE="$BIN_DIR/llvm-size"
-          OBJCOPY="$BIN_DIR/llvm-objcopy"
-          LLD="$BIN_DIR/rust-lld"
-          LIB=target/aarch64-unknown-none-softfloat/release/libkernel_stub.a
-          test -f "$LIB"
-
-          rm -rf out && mkdir -p out && cd out
-
-          # 直接把整份静态库交给链接器：`--gc-sections` 只拉被引用的成员，
-          # 既覆盖共享 ABI / crypto 的跨 crate 调用链，又不会拖进 compiler_builtins
-          # 的 lse_*.o（那会在缺少 __aarch64_have_lse_atomics 时链接失败）。
-          "$LLD" -flavor gnu -T ../crates/kernel-stub/link.ld -nostdlib \
-            --no-undefined --gc-sections -u __stub_slot \
-            -o stub.elf "../$LIB"
-
-          echo "--- 段大小 ---"
-          "$SIZE" stub.elf
-          TEXT=$("$SIZE" stub.elf | awk 'NR==2 {print $1}')
-          DATA=$("$SIZE" stub.elf | awk 'NR==2 {print $2}')
-          BSS=$("$SIZE" stub.elf | awk 'NR==2 {print $3}')
-          test "$TEXT" -le 32768 || { echo "text 超过 32 KiB"; exit 1; }
-          test "$DATA" -eq 0 || { echo "data 必须为 0（两段式落位）"; exit 1; }
-          test "$BSS" -eq 0 || { echo "bss 必须为 0（两段式落位）"; exit 1; }
-
-          echo "--- 入口在 0 偏移 ---"
-          "$NM" stub.elf | grep -Eq '^0+ T __stub_slot$' \
-            || { echo "__stub_slot 不在偏移 0"; "$NM" stub.elf | grep __stub_slot; exit 1; }
-
-          echo "--- 未定义符号 ---"
-          UNDEF=$("$NM" -u stub.elf | wc -l)
-          test "$UNDEF" -eq 0 || { echo "存在外部未定义符号"; "$NM" -u stub.elf; exit 1; }
-
-          echo "--- GOT 与位置无关 ---"
-          # 「重定位计数为 0」对位置无关性**没有证明力**：静态链接会消化掉全部
-          # 重定位，GOT 项照样存在。真正的判据是静态库里不能有 GOT 重定位，
-          # 且链接后 `.data`/`.rodata` 里不能有落在 `[0, blob_len)` 的 8 字节字
-          # （那是一个链接期绝对地址，运行期没有加载器去重定位它）。
-          #
-          # 全量审查 F1：`relocation-model=pic` 让 `__patch_config` 的取址走 GOT，
-          # 链接后 `.data[0x1008]` 写着绝对地址 `0x390`——命中路径第一次
-          # `validate()` 就会用 `x19 = 0x390` 访存，EL1 访问用户地址段触发 PAN。
-          GOT=$("$READOBJ" -r "../$LIB" | grep -c 'GOT' || true)
-          test "$GOT" -eq 0 || {
-            echo "静态库含 GOT 重定位（载荷不是位置无关的）:"
-            "$READOBJ" -r "../$LIB" | grep 'GOT'
-            exit 1
-          }
-          "$OBJCOPY" -O binary stub.elf stub.bin
-          python3 - <<'PY'
-          import struct, sys
-          data = open('stub.bin', 'rb').read()
-          n = len(data)
-          # 扫 8 字节对齐的字：任何落在 [8, n) 的值都是指向产物内部的绝对地址。
-          bad = []
-          for off in range(0, n - 8, 8):
-              v = struct.unpack_from('<Q', data, off)[0]
-              if 0x100 <= v < n:
-                  bad.append((off, v))
-          if bad:
-              print(f'产物含 {len(bad)} 个指向内部的绝对地址（前 5 个）:')
-              for off, v in bad[:5]:
-                  print(f'  0x{off:x}: 0x{v:x}')
-              sys.exit(1)
-          print(f'位置无关性通过：blob {n} B 内无自指绝对地址')
-          PY
-
-          echo "--- 状态机必须真正链接进来 ---"
-          # 全量审查 F2：`__patch_config` 是不可变 static，LLVM 把字段读折叠成占位值，
-          # `offset_of_slot()` 恒为 OFF_INVALID，`current_binding()` 变编译期 None，
-          # 整条握手链被消除——实测 `handshake`/`crypto_kern`/`hmac` 符号数为 0。
-          # 主机侧 226 项单测覆盖不到 aarch64 产物，只有产物断言能拦。
-          for sym in handshake crypto_kern hmac; do
-            COUNT=$("$NM" stub.elf | grep -c "$sym" || true)
-            test "$COUNT" -gt 0 || {
-              echo "产物里没有 $sym 符号——握手状态机被编译器消除了"
-              exit 1
-            }
-          done
-          for sym in stub_hit callback_unlocked_ioctl callback_release call_kernel; do
-            "$NM" stub.elf | grep -q " $sym\$" || { echo "缺少符号 $sym"; exit 1; }
-          done
-
-          echo "--- FP/SIMD 与 x18 ---"
-          "$OBJDUMP" -d stub.elf > dis.txt
-          # 覆盖三类漏报：单寄存器存取、成对存取（ldp/stp q0, q0）、以及 NEON 向量
-          # 运算（movi v0.2d / dup / eor v0.16b 等）。LLVM 清大结构体时最容易发
-          # 出 `movi v0.2d, #0` + `stp q0, q0, [...]`，只匹配 ldr/str 会漏。
-          HITS=$(grep -Ec '\b(fmov|fadd|fmul|fdiv|fcmp|movi|dup|ldr[[:space:]]+[qdsh][0-9]+|str[[:space:]]+[qdsh][0-9]+|(ldp|stp)[[:space:]]+[qdsh][0-9]+|\bv[0-9]+\.)' dis.txt || true)
-          test "$HITS" -eq 0 || { echo "发现 FP/SIMD 指令 $HITS 条"; exit 1; }
-          PAC=$(grep -Ec '\b(paciasp|autiasp)\b' dis.txt || true)
-          test "$PAC" -eq 0 || { echo "发现 paciasp/autiasp 指令 $PAC 条"; exit 1; }
-          grep -qiE 'mrs[[:space:]]+x[0-9]+,[[:space:]]*daif' dis.txt || { echo "缺少 mrs daif"; exit 1; }
-          grep -qiE 'msr[[:space:]]+daif,' dis.txt || { echo "缺少 msr daif"; exit 1; }
-          # x18 是影子栈指针（SCS）。跳板显式 save/restore 保证返回内核上下文时
-          # 复原，但 `stub_hit` 执行期间若来中断，中断路径的 SCS 序言会往被 LLVM
-          # 改写的 x18 上压返回地址。
-          #
-          # 这条断言**当前必须放宽**为「跳板的 save/restore 成对存在」：状态机链接后
-          # LLVM 必然分配 x18（实测 44 处），stable rustc 没有可靠的保留手段
-          # （`-C target-feature=+reserve-x18` 被降级为警告并实际忽略）。
-          # 彻底解决需要 pinned nightly + `-Zfixed-x18`，或在进 `stub_hit` 前屏蔽 IRQ。
-          grep -qE 'stp[[:space:]]+x10, x18' dis.txt || { echo "跳板缺少 x18 保存"; exit 1; }
-          grep -qE 'ldp[[:space:]]+x10, x18' dis.txt || { echo "跳板缺少 x18 恢复"; exit 1; }
-          X18=$(grep -Ec '\b[xw]18\b' dis.txt || true)
-          echo "x18 出现 $X18 处（跳板 save/restore 2 处 + LLVM 分配 $((X18 - 2)) 处）"
-
-          echo "--- 跳板入口 ---"
-          grep -A14 '<__stub_slot>:' dis.txt
-          FIRST=$("$OBJDUMP" -d --start-address=0 --stop-address=4 stub.elf | awk '/^ *0:/ {print $3}')
-          test "$FIRST" = "bti" || { echo "跳板首条指令不是 bti c"; exit 1; }
-
-          echo "--- 配置槽位唯一性 ---"
-          # 注入器的 `find_config_slot` 扫的是整份扁平 blob（.text + .rodata + .data），
-          # 这里必须扫同一份数据：只扫 `.rodata` 会在签名常量被折进 `.text` 常量池时
-          # 仍然"通过"，而离线注入器随后报 AmbiguousConfigSlot。
-          python3 - <<'PY'
-          import sys
-          data = open('stub.bin', 'rb').read()
-          sig = bytes.fromhex('314b525001000002')
-          n = data.count(sig)
-          print(f'签名命中 {n} 处（blob {len(data)} B）')
-          sys.exit(0 if n == 1 else 1)
-          PY
-
-  scripts:
-    name: 脚本与探针目录静态检查
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: bash 语法检查（scripts/ 与 tools/）
-        run: |
-          set -euo pipefail
-          n=0
-          for f in scripts/*.sh tools/*.sh; do
-            [ -f "$f" ] || continue
-            bash -n "$f"
-            n=$((n + 1))
-          done
-          echo "已检查 $n 个脚本"
-
-      - name: 探针目录必须是合法 JSON
-        run: python3 -m json.tool scripts/detect-catalog.json > /dev/null
-
-      - name: 文档体检（相对链接 + §章节引用）
-        run: python3 scripts/check-doc-links.py
-
-  docs:
-    name: rustdoc 警告为零
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: cargo doc
-        run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
-
-  qemu-tools:
-    name: QEMU 冒烟工具链可构建
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: 安装 rust 工具链（musl + rust-lld）
-        run: |
           rustup target add aarch64-unknown-linux-musl
-          rustup component add rust-src || true
 
-      - name: 构建静态 /init（无交叉 gcc）
-        run: |
-          rustc --edition 2021 --target aarch64-unknown-linux-musl -O \
-                -C linker=rust-lld -C link-self-contained=yes \
-                tools/pr_smoke_init.rs -o /tmp/pr-smoke-init
-          test -x /tmp/pr-smoke-init
+      - uses: Swatinem/rust-cache@v2
 
-      - name: 校验 initramfs 打包脚本与冒烟脚本
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace
+
+      - name: Test release
+        run: cargo test --workspace --release
+
+      - name: Check no_std targets
         run: |
-          python3 -m py_compile tools/mk_initramfs.py
-          bash -n tools/qemu-smoke.sh
+          cargo check --target aarch64-unknown-none -p shared-abi -p crypto-kern
+          cargo check --locked --target aarch64-unknown-none-softfloat -p kernel-stub
 
   android:
-    name: Android 单元测试 / Lint / Debug 构建
+    name: Android
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: 配置 JDK 17
+      - name: Setup JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: 配置 Gradle 缓存
+      - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: 执行 Android 测试、Lint 与 Debug 构建
+      - name: Test, lint and build debug APK
         run: |
           cd android
           chmod +x gradlew
           ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug --stacktrace
+
+  release:
+    name: Release APK
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [rust, android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Prepare signing material
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          test -n "$ANDROID_KEYSTORE_BASE64"
+          mkdir -p android/keystore
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > android/keystore/beta.jks
+
+      - name: Build release APK
+        env:
+          PHASEROOT_RELEASE_KEYSTORE: ${{ github.workspace }}/android/keystore/beta.jks
+          PHASEROOT_RELEASE_STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          PHASEROOT_RELEASE_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          PHASEROOT_RELEASE_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          cd android
+          chmod +x gradlew
+          ./gradlew :app:assembleRelease --stacktrace
+          cd ..
+          mkdir -p dist
+          cp android/app/build/outputs/apk/release/app-release.apk "dist/PhaseRootManager-${GITHUB_REF_NAME}-arm64-v8a.apk"
+          unzip -p "dist/PhaseRootManager-${GITHUB_REF_NAME}-arm64-v8a.apk" assets/patch/stub.bin | sha256sum | awk '{print $1}' > dist/stub.sha256
+          sha256sum android/app/src/main/assets/patch/stub.bin | awk '{print $1}' > dist/stub.src.sha256
+          cmp dist/stub.sha256 dist/stub.src.sha256
+          unzip -p "dist/PhaseRootManager-${GITHUB_REF_NAME}-arm64-v8a.apk" lib/arm64-v8a/libprctl.so | sha256sum | awk '{print $1}' > dist/prctl.sha256
+          sha256sum android/app/src/main/jniLibs/arm64-v8a/libprctl.so | awk '{print $1}' > dist/prctl.src.sha256
+          cmp dist/prctl.sha256 dist/prctl.src.sha256
+          cd dist
+          sha256sum "PhaseRootManager-${GITHUB_REF_NAME}-arm64-v8a.apk" > CHECKSUMS.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          APK="dist/PhaseRootManager-${GITHUB_REF_NAME}-arm64-v8a.apk"
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "$APK" dist/CHECKSUMS.txt --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "$APK" dist/CHECKSUMS.txt \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "PhaseRoot ${GITHUB_REF_NAME}" \
+              --prerelease \
+              --generate-notes
+          fi

@@ -106,7 +106,7 @@ import com.phaseroot.manager.util.BootImageMetadata
 import kotlinx.coroutines.launch
 
 enum class SetupSheetTab(val label: String) {
-    CONNECT("口令连接"),
+    CONNECT("密钥连接"),
     PATCH("镜像修补"),
 }
 
@@ -214,7 +214,7 @@ fun KernelSetupSheet(
                         color = colors.textPrimary,
                     )
                     Text(
-                        text = "配置访问口令，或修补原厂 boot 镜像",
+                        text = "配置密钥，或修补原厂 boot 镜像",
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.textSecondary,
                     )
@@ -305,8 +305,8 @@ private fun PrivateKeyConnectTab(
         PhaseRootInputField(
             value = state.rawKeyInput,
             onValueChange = onUpdateRawKey,
-            label = "访问口令",
-            placeholder = "输入创建凭据文件时设置的口令",
+            label = "密钥",
+            placeholder = "输入创建凭据文件时设置的密钥",
             errorText = state.keyValidationError,
             modifier = Modifier.horizontalShake(shakeTrigger),
             visualTransformation = if (revealKey) {
@@ -326,7 +326,7 @@ private fun PrivateKeyConnectTab(
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.ContentPaste,
-                            contentDescription = "粘贴口令",
+                            contentDescription = "粘贴密钥",
                             tint = colors.textSecondary,
                             modifier = Modifier.size(18.dp),
                         )
@@ -337,7 +337,7 @@ private fun PrivateKeyConnectTab(
                     ) {
                         Icon(
                             imageVector = if (revealKey) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                            contentDescription = if (revealKey) "隐藏口令" else "显示口令",
+                            contentDescription = if (revealKey) "隐藏密钥" else "显示密钥",
                             tint = colors.textSecondary,
                             modifier = Modifier.size(18.dp),
                         )
@@ -433,7 +433,7 @@ private fun BootPatchTab(
 
     fun copyRawKey(text: String) {
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        val clip = ClipData.newPlainText("PhaseRoot 连接口令", text)
+        val clip = ClipData.newPlainText("PhaseRoot 连接密钥", text)
         clip.description.extras = PersistableBundle().apply {
             putBoolean("android.content.extra.IS_SENSITIVE", true)
         }
@@ -678,7 +678,7 @@ private fun BootPatchTab(
                             Text(
                                 text = state.patchKeyFileFingerprint?.let { "文件 SHA-256 ${it.take(16)}…" }
                                     ?: if (state.patchKeyFileName != null) "密钥文件已生成"
-                                    else "选择已有凭据文件，或创建新口令",
+                                    else "选择已有凭据文件，或创建新密钥",
                                 style = PhaseRootMonoStyle,
                                 color = colors.textSecondary,
                                 maxLines = 1,
@@ -783,8 +783,8 @@ private fun BootPatchTab(
                                     newKeyInput = it
                                     copiedNewKey = false
                                 },
-                                label = "访问口令",
-                                placeholder = "输入口令或点击随机生成",
+                                label = "密钥",
+                                placeholder = "输入密钥或点击随机生成",
                             )
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -824,7 +824,7 @@ private fun BootPatchTab(
                                         modifier = Modifier.size(15.dp),
                                     )
                                     Spacer(modifier = Modifier.width(4.dp))
-                                    Text(if (copiedNewKey) "已复制" else "复制口令", maxLines = 1)
+                                    Text(if (copiedNewKey) "已复制" else "复制密钥", maxLines = 1)
                                 }
                             }
                             Button(

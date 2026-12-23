@@ -21,7 +21,7 @@
 
 - **原厂 `boot.img` 直修**：内置离线镜像解析与符号偏移推导引擎，直接基于原厂 `boot.img` 完成修补；不改动 `init_boot` / ramdisk、不挂载外部 `.ko`、无常驻监听端口，适配 GKI `5.10` / `5.15` / `6.1` / `6.6`。
 - **Subject View Emulation (SVE)**：授权表、视图表与管理树按 UID 解耦。未授权应用看到的运行表面与原厂系统一致，无 `su` 暴露与全局挂载污染。
-- **独立密钥鉴权**：由设备口令与设备盐派生双密钥树；EL1 握手采用两阶段 HMAC-SHA256 挑战—应答与防重放校验，默认 fail-closed，发布构建关闭高风险调试入口。
+- **独立密钥鉴权**：由设备密钥与设备盐派生双密钥树；EL1 握手采用两阶段 HMAC-SHA256 挑战—应答与防重放校验，默认 fail-closed，发布构建关闭高风险调试入口。
 - **应用内刷写与内核迁移**：Manager 内置原厂分区备份、镜像修补、内核刷写、SHA-256 回读校验与多模式重启，支持从 KernelSU 等方案直接迁移并清理旧 Root 残留。
 - **用户态模块生态（ABI v2）**：内核仅保留最小判定与钩子层，模块运行在用户态，支持细粒度能力掩码、SELinux 域策略、依赖拓扑解析与独立安全 WebUI。
 
@@ -33,7 +33,7 @@
 
 1. 在仓库 Releases 页面下载并安装最新的 PhaseRoot Manager APK。
 2. 打开应用，检测到现有 Root 通道后点击首页 **开始内核迁移**（或右上角 **内核刷写**）。
-3. 设置设备访问口令（用于派生内核密钥，重启后连接需使用同一口令），点击刷写。
+3. 设置设备密钥（用于派生内核密钥，重启后连接需使用同一密钥），点击刷写。
 4. 应用将自动备份原厂 `boot` 分区、修补并刷写镜像、执行 SHA-256 回读校验，完成后按提示重启；重启后可在应用内按需清理旧 Root 残留。
 
 ### 2. 无 Root 设备（镜像修补 + Fastboot）
@@ -47,7 +47,7 @@ fastboot flash boot boot-patched.img
 fastboot reboot
 ```
 
-4. 重启进入系统后，打开 Manager 使用同一口令完成内核连接。
+4. 重启进入系统后，打开 Manager 使用同一密钥完成内核连接。
 
 ---
 
@@ -97,7 +97,7 @@ flowchart TB
 | `crates/kernel-stub` | EL1 `no_std` 内核组件：`__stub_slot` 跳板、两阶段握手、`su`/管理树/`/proc`/`init.rc` 钩子与启动重放 |
 | `crates/shared-abi` | 三端共享 ABI：512 B `PatchConfig`（含版本与指纹）、偏移/符号槽、`0x4B00` 控制命令字 |
 | `crates/patch-engine` | 离线镜像引擎：GKI 镜像解析、符号与结构体偏移推导、注入点筛选、重打包与 KernelSU ramdisk 清理 |
-| `crates/crypto-kern` / `crypto-host` / `pr-keys` | 零分配内核 HMAC、口令派生、P-256 签名封装与密钥指纹 |
+| `crates/crypto-kern` / `crypto-host` / `pr-keys` | 零分配内核 HMAC、密钥派生、P-256 签名封装与密钥指纹 |
 | `crates/pr-daemon` / `pr-cli` | 授权守护进程与 `prctl` / `pr-su` / `pr-sve` 用户态二进制 |
 | `android/` · `scripts/` | PhaseRoot Manager 客户端（Kotlin / Jetpack Compose）与构建运维脚本 |
 
@@ -107,7 +107,7 @@ flowchart TB
 
 ### 密钥与鉴权
 
-口令与设备盐派生根密钥后分流为两条独立密钥树：用户态签名私钥仅驻留内存，内核握手材料封装在 512 B `PatchConfig` 中随 `boot.img` 写入。EL1 握手采用两阶段寄存器 HMAC-SHA256 挑战—应答、短 TTL 单次握手槽与 `(start_time, uid)` 会话绑定；`ADMIN` 通道叠加 root peer 校验、时间窗与持久化回执防重放。详见 **[密钥与鉴权架构](docs/KEY_ARCHITECTURE.md)**。
+密钥与设备盐派生根密钥后分流为两条独立密钥树：用户态签名私钥仅驻留内存，内核握手材料封装在 512 B `PatchConfig` 中随 `boot.img` 写入。EL1 握手采用两阶段寄存器 HMAC-SHA256 挑战—应答、短 TTL 单次握手槽与 `(start_time, uid)` 会话绑定；`ADMIN` 通道叠加 root peer 校验、时间窗与持久化回执防重放。详见 **[密钥与鉴权架构](docs/KEY_ARCHITECTURE.md)**。
 
 ### Subject View Emulation (SVE)
 

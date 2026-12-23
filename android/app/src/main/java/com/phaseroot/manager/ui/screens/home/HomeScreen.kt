@@ -721,16 +721,16 @@ private fun HeroKernelCard(
         status != null && status.kernelActive -> "内核已激活"
         status != null -> "内核未激活"
         migrationReady -> "内核迁移"
-        state.errorCode == "EACCES" -> "口令校验失败"
+        state.errorCode == "EACCES" -> "密钥校验失败"
         else -> "未连接"
     }
 
     val subtitleText = when {
         status != null && status.kernelActive -> "${status.bootPartitionName} · 管理连接与镜像修补"
-        status != null -> "等待连接 · 配置访问口令或修补镜像"
+        status != null -> "等待连接 · 配置密钥或修补镜像"
         migrationReady -> "检测到 ${state.directRootChannelLabel ?: "外部 Root"}，可直接迁移并刷写 PhaseRoot"
         state.errorMessage != null -> state.errorMessage
-        else -> "配置访问口令或修补 boot 镜像"
+        else -> "配置密钥或修补 boot 镜像"
     }
 
     val borderColorState = animateColorAsState(

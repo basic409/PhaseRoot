@@ -39,18 +39,21 @@ object KeyDerivation {
     const val KEY_LENGTH_BITS = 256
 
     private const val PASSPHRASE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+    private const val GENERATED_KEY_LENGTH = 24
     private val secureRandom = SecureRandom()
 
-    fun generateReadablePrivateKey(): String {
-        val groups = (0 until 4).map {
-            buildString(4) {
-                repeat(4) {
-                    append(PASSPHRASE_ALPHABET[secureRandom.nextInt(PASSPHRASE_ALPHABET.length)])
-                }
-            }
+    /**
+     * Generates the single UI key format used by both kernel connection and boot flashing:
+     * 24 characters from an unambiguous uppercase alphabet, with no separators.
+     */
+    fun generateReadablePrivateKey(): String = buildString(GENERATED_KEY_LENGTH) {
+        repeat(GENERATED_KEY_LENGTH) {
+            append(PASSPHRASE_ALPHABET[secureRandom.nextInt(PASSPHRASE_ALPHABET.length)])
         }
-        return "PR-${groups.joinToString("-")}"
     }
+
+    /** Trims user input while preserving legacy manually-entered keys for compatibility. */
+    fun normalizePrivateKey(rawPrivateKey: String): String = rawPrivateKey.trim()
 
     fun deriveSaltBytes(publicKey: String = APP_PUBLIC_KEY): ByteArray {
         val md = MessageDigest.getInstance("SHA-256")
@@ -63,7 +66,7 @@ object KeyDerivation {
         rawPrivateKey: String,
         publicKey: String = APP_PUBLIC_KEY,
     ): ByteArray {
-        val normalized = rawPrivateKey.trim()
+        val normalized = normalizePrivateKey(rawPrivateKey)
         require(normalized.isNotEmpty()) { "私钥不能为空" }
         val salt = deriveSaltBytes(publicKey)
         val spec = PBEKeySpec(
@@ -84,7 +87,7 @@ object KeyDerivation {
         rawPrivateKey: String,
         publicKey: String = APP_PUBLIC_KEY,
     ): DerivedKeyPair {
-        val normalized = rawPrivateKey.trim()
+        val normalized = normalizePrivateKey(rawPrivateKey)
         val keyBytes = deriveKeyBytes(normalized, publicKey)
         return DerivedKeyPair(
             rawPrivateKey = normalized,
