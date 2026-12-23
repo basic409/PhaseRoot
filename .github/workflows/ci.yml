@@ -124,12 +124,18 @@ jobs:
         run: |
           set -euo pipefail
           APK="dist/PhaseRootManager-${GITHUB_REF_NAME}-arm64-v8a.apk"
+          NOTES=".github/release-notes/${GITHUB_REF_NAME}.md"
+          if [ ! -f "$NOTES" ]; then
+            echo "Missing release notes: $NOTES" >&2
+            exit 1
+          fi
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --notes-file "$NOTES"
             gh release upload "$GITHUB_REF_NAME" "$APK" dist/CHECKSUMS.txt --repo "$GITHUB_REPOSITORY" --clobber
           else
             gh release create "$GITHUB_REF_NAME" "$APK" dist/CHECKSUMS.txt \
               --repo "$GITHUB_REPOSITORY" \
               --title "PhaseRoot ${GITHUB_REF_NAME}" \
-              --prerelease \
-              --generate-notes
+              --notes-file "$NOTES" \
+              --prerelease
           fi

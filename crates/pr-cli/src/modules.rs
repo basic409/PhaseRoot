@@ -1206,6 +1206,10 @@ fn boot_stage_marker_dir(state_dir: &Path, boot_id: &str, stage: BootStage) -> P
         .join(stage_name)
 }
 
+fn boot_stage_marker_should_retry(previous: Option<&str>) -> bool {
+    previous.map(str::trim) != Some("succeeded")
+}
+
 fn prune_stale_boot_markers(state_dir: &Path, current_boot: &str) {
     let root = state_dir.join("run").join("boot-stages");
     let Ok(entries) = fs::read_dir(&root) else {
@@ -1409,13 +1413,12 @@ pub fn run_boot_stage_once(
             if trimmed == "succeeded" {
                 continue;
             }
-            // Previously failed or crashed mid-start: do NOT skip as success (P1-2).
-            eprintln!(
-                "boot-stage: {} previous state was '{trimmed}'; reporting failure",
-                meta.id
-            );
-            results.push((meta.id, 1));
-            continue;
+            if boot_stage_marker_should_retry(Some(trimmed)) {
+                eprintln!(
+                    "boot-stage: {} previous state was '{trimmed}'; retrying",
+                    meta.id
+                );
+            }
         }
         if let Err(e) = crate::safe_fs::write_private_atomic(&state_file, b"started\n") {
             eprintln!(
@@ -3490,6 +3493,20 @@ mod compatibility_tests {
             b"persisted"
         );
         assert!(!base.join("teesim/.pr-installing").exists());
+    }
+
+    #[test]
+    fn boot_stage_marker_only_skips_succeeded() {
+        assert!(!boot_stage_marker_should_retry(Some("succeeded")));
+        assert!(!boot_stage_marker_should_retry(Some(" succeeded\n")));
+        assert!(boot_stage_marker_should_retry(Some("started")));
+        assert!(boot_stage_marker_should_retry(Some("failed not_running")));
+        assert!(boot_stage_marker_should_retry(Some(
+            "failed daemon: daemon exited immediately"
+        )));
+        assert!(boot_stage_marker_should_retry(Some("failed rc=1")));
+        assert!(boot_stage_marker_should_retry(Some("")));
+        assert!(boot_stage_marker_should_retry(None));
     }
 
     #[test]
