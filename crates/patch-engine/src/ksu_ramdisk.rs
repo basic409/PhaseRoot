@@ -433,16 +433,13 @@ pub fn restore_ksu_boot(data: &[u8]) -> Result<(Vec<u8>, KsuRestoreReport), KsuR
             out[start + recompressed.len()..start + ramdisk_slot].fill(0);
             out
         } else {
-            let rebuilt = img.rebuild(data, img.kernel, &recompressed);
-            if rebuilt.len() > data.len() {
-                return Err(KsuRamdiskError::Overflow {
-                    need: rebuilt.len(),
-                    have: data.len(),
-                });
-            }
-            let mut padded = rebuilt;
-            padded.resize(data.len(), 0);
-            padded
+            img.rebuild_to_size(data, img.kernel, &recompressed, data.len())
+                .map_err(|e| match e {
+                    crate::bootimg::BootError::Truncated { need, have } => {
+                        KsuRamdiskError::Overflow { need, have }
+                    }
+                    other => KsuRamdiskError::BadBootImage(other.to_string()),
+                })?
         };
 
     let report = KsuRestoreReport {

@@ -101,6 +101,21 @@ class BootStageJobService : JobService() {
             scheduleKeepJob(context)
             scheduleChargeJob(context)
         }
+
+        /** Cancels all scheduled boot jobs and removes per-stage guard markers. */
+        fun cancelAll(context: Context) {
+            runCatching {
+                context.getSystemService(JobScheduler::class.java)?.let { s ->
+                    s.cancel(JOB_BOOT)
+                    s.cancel(JOB_KEEP)
+                    s.cancel(JOB_CHARGE)
+                    s.cancel(JOB_DELAYED)
+                }
+            }
+            for (kind in BootStageGuard.Kind.values()) {
+                runCatching { BootStageGuard.abort(context, kind) }
+            }
+        }
     }
 }
 

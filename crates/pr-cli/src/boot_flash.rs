@@ -1192,67 +1192,127 @@ fn read_selinux_label_path(path: &Path) -> Option<Vec<u8>> {
     Some(strip_selinux_mcs(&buf[..n as usize]))
 }
 
-/// Repairs `/data/misc/keystore/{persistent,perboot}.sqlite*` so stock `keystore2` can open them.
+#[cfg(unix)]
+fn read_raw_selinux_label_path(path: &Path) -> Option<Vec<u8>> {
+    use std::os::unix::ffi::OsStrExt;
+    let cpath = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let name = b"security.selinux\0";
+    let mut buf = [0u8; 256];
+    let n = unsafe {
+        libc::lgetxattr(
+            cpath.as_ptr(),
+            name.as_ptr() as *const libc::c_char,
+            buf.as_mut_ptr() as *mut libc::c_void,
+            buf.len(),
+        )
+    };
+    if n <= 0 {
+        return None;
+    }
+    Some(normalize_raw_selinux_xattr(&buf[..n as usize]))
+}
+
+/// Best-effort SELinux context relabel on Android (`/system/bin/restorecon -RF <path>`).
+pub fn restorecon_best_effort(path: &str) {
+    let _ = std::process::Command::new("/system/bin/restorecon")
+        .arg("-RF")
+        .arg(path)
+        .status();
+}
+
+fn is_keystore_db_name(name: &str) -> bool {
+    name.starts_with("persistent.sqlite") || name.starts_with("perboot.sqlite")
+}
+
+/// Repairs `/data/misc/keystore` (recursively into `user_*` subdirectories) so stock `keystore2`
+/// can open its SQLite databases and per-user keystore directories after booting stock `boot.img`.
 ///
-/// Only touches files when the directory itself is owned by a non-root keystore uid (1017 on
+/// Only touches entries when the root directory itself is owned by a non-root keystore uid (1017 on
 /// Android), preserving ownership when keystore is not present or the directory belongs to root.
 pub fn repair_keystore_dir() -> Result<KeystoreRepairReport, String> {
     repair_keystore_dir_at(Path::new("/data/misc/keystore"), None)
 }
 
-pub fn repair_keystore_dir_at(
+fn repair_keystore_dir_inner(
     dir: &Path,
-    override_owner: Option<(u32, u32)>,
-) -> Result<KeystoreRepairReport, String> {
-    let meta = match fs::symlink_metadata(dir) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(KeystoreRepairReport::default())
-        }
-        Err(e) => return Err(format!("stat {}: {e}", dir.display())),
+    exp_uid: u32,
+    exp_gid: u32,
+    expected_label: &[u8],
+    depth: u32,
+    report: &mut KeystoreRepairReport,
+) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
     };
-    if !meta.is_dir() || meta.file_type().is_symlink() {
-        return Err(format!("{} is not a regular directory", dir.display()));
-    }
-    #[cfg(unix)]
-    let (exp_uid, exp_gid) = {
-        use std::os::unix::fs::MetadataExt;
-        override_owner.unwrap_or((meta.uid(), meta.gid()))
-    };
-    #[cfg(not(unix))]
-    let exp_uid = override_owner.map_or(1017, |o| o.0);
-    if exp_uid == 0 {
-        return Ok(KeystoreRepairReport::default());
-    }
-
-    #[cfg(unix)]
-    let expected_label = {
-        let mut lbl = read_selinux_label_path(dir).unwrap_or_else(|| {
-            let mut v = DEFAULT_KEYSTORE_LABEL.to_vec();
-            v.push(0);
-            v
-        });
-        if lbl.last() != Some(&0) {
-            lbl.push(0);
-        }
-        lbl
-    };
-
-    let mut report = KeystoreRepairReport::default();
-    let entries = fs::read_dir(dir).map_err(|e| format!("readdir {}: {e}", dir.display()))?;
     for entry in entries {
         let Ok(entry) = entry else { continue };
         let name = entry.file_name();
         let name_bytes = name.to_string_lossy();
-        if !name_bytes.starts_with("persistent.sqlite") && !name_bytes.starts_with("perboot.sqlite")
-        {
-            continue;
-        }
         let path = entry.path();
         let Ok(lmeta) = fs::symlink_metadata(&path) else {
             continue;
         };
-        if !lmeta.is_file() || lmeta.file_type().is_symlink() {
+        if lmeta.file_type().is_symlink() {
+            continue;
+        }
+        if lmeta.is_dir() {
+            if depth >= 3 {
+                continue;
+            }
+            // Repair ownership and SELinux label on keystore per-user subdirs (e.g. user_0).
+            if name_bytes.starts_with("user_") {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::ffi::OsStrExt;
+                    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                    if lmeta.uid() != exp_uid || lmeta.gid() != exp_gid {
+                        if let Ok(cpath) = std::ffi::CString::new(path.as_os_str().as_bytes()) {
+                            if unsafe { libc::lchown(cpath.as_ptr(), exp_uid, exp_gid) } == 0 {
+                                report.repaired_owner += 1;
+                            }
+                        }
+                    }
+                    if lmeta.mode() & 0o700 != 0o700
+                        && fs::set_permissions(
+                            &path,
+                            fs::Permissions::from_mode((lmeta.mode() & 0o777) | 0o700),
+                        )
+                        .is_ok()
+                    {
+                        report.repaired_mode += 1;
+                    }
+                    if let Some(cur_lbl) = read_raw_selinux_label_path(&path) {
+                        if cur_lbl != expected_label {
+                            if let Ok(cpath) = std::ffi::CString::new(path.as_os_str().as_bytes()) {
+                                let attr = b"security.selinux\0";
+                                if unsafe {
+                                    libc::lsetxattr(
+                                        cpath.as_ptr(),
+                                        attr.as_ptr() as *const libc::c_char,
+                                        expected_label.as_ptr() as *const libc::c_void,
+                                        expected_label.len(),
+                                        0,
+                                    )
+                                } == 0
+                                {
+                                    report.repaired_label += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                repair_keystore_dir_inner(
+                    &path,
+                    exp_uid,
+                    exp_gid,
+                    expected_label,
+                    depth + 1,
+                    report,
+                );
+            }
+            continue;
+        }
+        if !lmeta.is_file() || !is_keystore_db_name(&name_bytes) {
             continue;
         }
         let mut opts = OpenOptions::new();
@@ -1305,6 +1365,55 @@ pub fn repair_keystore_dir_at(
             }
         }
     }
+}
+
+pub fn repair_keystore_dir_at(
+    dir: &Path,
+    override_owner: Option<(u32, u32)>,
+) -> Result<KeystoreRepairReport, String> {
+    let meta = match fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(KeystoreRepairReport::default())
+        }
+        Err(e) => return Err(format!("stat {}: {e}", dir.display())),
+    };
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return Err(format!("{} is not a regular directory", dir.display()));
+    }
+    #[cfg(unix)]
+    let (exp_uid, exp_gid) = {
+        use std::os::unix::fs::MetadataExt;
+        override_owner.unwrap_or((meta.uid(), meta.gid()))
+    };
+    #[cfg(not(unix))]
+    let (exp_uid, exp_gid) = override_owner.unwrap_or((1017, 1017));
+    if exp_uid == 0 {
+        return Ok(KeystoreRepairReport::default());
+    }
+
+    #[cfg(unix)]
+    let expected_label = {
+        let mut lbl = read_selinux_label_path(dir).unwrap_or_else(|| {
+            let mut v = DEFAULT_KEYSTORE_LABEL.to_vec();
+            v.push(0);
+            v
+        });
+        if lbl.last() != Some(&0) {
+            lbl.push(0);
+        }
+        lbl
+    };
+    #[cfg(not(unix))]
+    let expected_label = {
+        let _ = (exp_uid, exp_gid);
+        let mut v = DEFAULT_KEYSTORE_LABEL.to_vec();
+        v.push(0);
+        v
+    };
+
+    let mut report = KeystoreRepairReport::default();
+    repair_keystore_dir_inner(dir, exp_uid, exp_gid, &expected_label, 0, &mut report);
     Ok(report)
 }
 
@@ -1383,6 +1492,298 @@ pub fn cmd_prepare_stock(args: &[String]) -> Result<(), String> {
         removed_files,
         privacy_reverted,
         privacy_failed
+    );
+    Ok(())
+}
+
+/// Validates that `path` is a stock Android v3/v4 `boot.img` carrying a non-empty kernel and no
+/// configured PhaseRoot `PatchConfig` (`fast_fail_key != 0`).
+pub fn validate_stock_boot_image(path: &Path) -> Result<(), String> {
+    if !path.is_file() {
+        return Err(format!("stock boot image not found: {}", path.display()));
+    }
+    let file_len = fs::metadata(path)
+        .map_err(|e| format!("stat {}: {e}", path.display()))?
+        .len();
+    if file_len <= 4096 {
+        return Err(format!("stock boot image too small: {file_len} B"));
+    }
+    let mut head = vec![0u8; 4096.min(file_len as usize)];
+    File::open(path)
+        .and_then(|mut f| f.read_exact(&mut head))
+        .map_err(|e| format!("read header {}: {e}", path.display()))?;
+    let (_version, kernel_size, _ramdisk_size) = parse_boot_header(&head)?;
+    if kernel_size == 0 {
+        return Err("stock boot image has empty kernel payload".to_string());
+    }
+    let mut f = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let scan_end = 4096u64.saturating_add(kernel_size as u64).min(file_len);
+    f.seek(SeekFrom::Start(4096))
+        .map_err(|e| format!("seek {}: {e}", path.display()))?;
+    let chunk_cap = 1024usize * 1024;
+    let cfg_size = shared_abi::SIZE;
+    let mut carry: Vec<u8> = Vec::new();
+    let mut remaining = scan_end.saturating_sub(4096);
+    while remaining > 0 {
+        let want = remaining.min(chunk_cap as u64) as usize;
+        let old_len = carry.len();
+        carry.resize(old_len + want, 0u8);
+        f.read_exact(&mut carry[old_len..])
+            .map_err(|e| format!("read kernel payload {}: {e}", path.display()))?;
+        if let Some((_, cfg)) = find_patch_config(&carry) {
+            if cfg.fast_fail_key != 0 {
+                return Err(
+                    "refusing to restore a PhaseRoot-patched boot image (contains active PatchConfig)"
+                        .to_string(),
+                );
+            }
+        }
+        if carry.len() > cfg_size {
+            let keep_from = carry.len() - cfg_size;
+            carry.drain(..keep_from);
+        }
+        remaining -= want as u64;
+    }
+    Ok(())
+}
+
+/// Removes `<state>` only when it is a non-symlink directory with a safe, non-system path.
+pub fn remove_state_dir_safely(state: &Path) -> Result<bool, String> {
+    if !state.is_absolute() {
+        return Err(format!(
+            "refusing to remove non-absolute state dir: {}",
+            state.display()
+        ));
+    }
+    let Some(name) = state.file_name().and_then(|n| n.to_str()) else {
+        return Err(format!(
+            "refusing to remove state dir without a file name: {}",
+            state.display()
+        ));
+    };
+    if name.is_empty() || name == "." || name == ".." {
+        return Err(format!(
+            "refusing to remove state dir with unsafe name: {}",
+            state.display()
+        ));
+    }
+    let normalized = state
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_string();
+    const PROTECTED: &[&str] = &[
+        "/",
+        "/data",
+        "/data/adb",
+        "/data/local",
+        "/data/local/tmp",
+        "/system",
+        "/vendor",
+        "/metadata",
+        "/data/misc",
+        "/data/misc/keystore",
+    ];
+    if PROTECTED.contains(&normalized.as_str()) {
+        return Err(format!(
+            "refusing to remove protected system directory: {normalized}"
+        ));
+    }
+    match fs::symlink_metadata(state) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!(
+                    "refusing to remove non-directory or symlink state path: {}",
+                    state.display()
+                ));
+            }
+            fs::remove_dir_all(state)
+                .map_err(|e| format!("remove state dir {}: {e}", state.display()))?;
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("stat state dir {}: {e}", state.display())),
+    }
+}
+
+fn remove_dir_if_empty_best_effort(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => fs::remove_dir(path).is_ok(),
+        _ => false,
+    }
+}
+
+fn remove_non_symlink_dir_best_effort(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
+            fs::remove_dir_all(path).is_ok()
+        }
+        _ => false,
+    }
+}
+
+/// `prctl boot uninstall [--state DIR] [--modules-dir DIR] [--slot active|_a|_b]
+/// [--stock-image <path> [--expect-sha256 <64hex>]] [--clean-foreign]`
+///
+/// Stops modules/daemon, reverts privacy snapshots, repairs keystore metadata, removes staged
+/// runtime artifacts, restores stock `boot<slot>` with readback verification, and only then removes
+/// `<state>`. If restoring `boot<slot>` fails, `<state>` and backups are preserved untouched.
+pub fn cmd_uninstall(args: &[String]) -> Result<(), String> {
+    let state = crate::state_dir(args);
+    let mods_dir = crate::take_opt(args, "--modules-dir")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(crate::modules::DEFAULT_MODULES_DIR));
+    let slot_arg = crate::take_opt(args, "--slot");
+    let stock_image = crate::take_opt(args, "--stock-image");
+    let expect_sha = crate::take_opt(args, "--expect-sha256");
+    let clean_foreign = crate::has_flag(args, "--clean-foreign");
+    // Accept `--partition boot` (default) and reject unsupported partition overrides explicitly.
+    let partition_arg = crate::take_opt(args, "--partition");
+    if let Some(p) = partition_arg.as_deref() {
+        if parse_partition_kind(Some(p))? != PartitionKind::Boot {
+            return Err("boot uninstall currently supports partition boot only".to_string());
+        }
+    }
+
+    let (slot, _) = resolve_target_slot(PartitionKind::Boot, slot_arg.as_deref())?;
+    let (default_img, default_json) = backup_stock_paths(PartitionKind::Boot, &slot);
+    let (src, expected_sha) = resolve_restore_source_and_sha(
+        &default_img,
+        &default_json,
+        stock_image.as_deref(),
+        expect_sha.as_deref(),
+    )?;
+    validate_stock_boot_image(&src)?;
+
+    // 1. Stop any running PhaseRoot modules.
+    let mut modules_stopped = 0usize;
+    if let Ok(mods) = crate::modules::list_modules(&mods_dir) {
+        for m in &mods {
+            if let Ok(true) = crate::modules::stop_module(&mods_dir, &m.id) {
+                modules_stopped += 1;
+            }
+        }
+    }
+
+    // 2. Stop the authorization daemon.
+    let socket_path = state.join("run").join("core.sock");
+    let daemon_stopped = crate::stop_daemon_best_effort(&socket_path.to_string_lossy());
+
+    // 3. Revert all privacy snapshots.
+    let state_str = state.to_string_lossy().into_owned();
+    let mut privacy_reverted = 0usize;
+    let mut privacy_failed = 0usize;
+    if let Ok(entries) = fs::read_dir(state.join("privacy")) {
+        let mut uids: Vec<u32> = entries
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter_map(|n| crate::privacy::parse_state_uid(&n))
+            .collect();
+        uids.sort_unstable();
+        uids.dedup();
+        for uid in uids {
+            match crate::privacy::revert(uid, &state_str) {
+                Ok(_) => privacy_reverted += 1,
+                Err(_) => privacy_failed += 1,
+            }
+        }
+    }
+
+    // 4. Repair keystore metadata recursively and clean runtime artifacts before stock boot.
+    let (keystore_rep, keystore_err) = match repair_keystore_dir() {
+        Ok(r) => (r, None),
+        Err(e) => (KeystoreRepairReport::default(), Some(e)),
+    };
+    let mut removed_artifacts = 0usize;
+    let artifact_files = [
+        PathBuf::from("/data/misc/keystore/.teesim-ctl"),
+        PathBuf::from("/metadata/vendor-helper/vold.rc"),
+        PathBuf::from("/data/local/tmp/.pr_su"),
+        PathBuf::from("/data/local/tmp/.pr_su.fingerprint"),
+        PathBuf::from("/data/local/tmp/.pr_sve"),
+        PathBuf::from("/data/local/tmp/.pr_sve.bak"),
+        PathBuf::from("/data/local/tmp/.pr_sve.log"),
+        PathBuf::from("/data/local/tmp/.pr_bootstrap"),
+        PathBuf::from("/data/local/tmp/.prs.sock.lock"),
+        PathBuf::from("/data/local/tmp/.prs.sock.log"),
+        PathBuf::from("/data/adb/phaseroot/phaseroot.rc"),
+    ];
+    for p in &artifact_files {
+        if remove_plain_file_best_effort(p) {
+            removed_artifacts += 1;
+        }
+    }
+    for dir in [
+        "/data/misc/keystore/.teesim",
+        "/data/local/tmp/.pr_sve_view",
+        "/data/local/tmp/.pr_sve_shim",
+    ] {
+        if remove_non_symlink_dir_best_effort(Path::new(dir)) {
+            removed_artifacts += 1;
+        }
+    }
+    let _ = remove_dir_if_empty_best_effort(Path::new("/metadata/vendor-helper"));
+    restorecon_best_effort("/data/misc/keystore");
+
+    // 5. Restore stock boot<slot> with readback verification. Fail closed: if this fails, <state>
+    // and all backups remain intact so the user can retry.
+    let (slot, resolved, bytes, sha, _backup_path) = flash_verified(
+        PartitionKind::Boot,
+        &src,
+        slot_arg.as_deref(),
+        None,
+        Some(expected_sha.as_str()),
+        true,
+    )?;
+
+    // 6. Only after verified stock restore succeeds, remove our state directory.
+    let state_removed = remove_state_dir_safely(&state)?;
+
+    // 7. Optionally remove foreign manager residues under /data/adb.
+    let (foreign_removed, foreign_outcome_json) = if clean_foreign {
+        match crate::migrate::clean_with(
+            Path::new("/data/adb"),
+            crate::migrate::CleanOptions {
+                yes: true,
+                skip_shared: false,
+            },
+        ) {
+            Ok(outcome) => {
+                let n = outcome.removed.len();
+                (n, Some(outcome.to_json(false)))
+            }
+            Err(_) => (0, None),
+        }
+    } else {
+        (0, None)
+    };
+    if clean_foreign {
+        restorecon_best_effort("/data/adb");
+    }
+    #[cfg(unix)]
+    unsafe {
+        libc::sync();
+    }
+
+    let foreign_json = foreign_outcome_json.unwrap_or_else(|| "null".to_string());
+    println!(
+        "{{\"uninstalled\":true,\"partition\":\"boot\",\"slot\":\"{}\",\"device\":\"{}\",\"bytes\":{},\"sha256\":\"{}\",\"verified\":true,\"modules_stopped\":{},\"daemon_stopped\":{},\"privacy_reverted\":{},\"privacy_failed\":{},\"removed_artifacts\":{},\"state_removed\":{},\"foreign_removed\":{},\"foreign_outcome\":{},\"keystore\":{},\"keystore_error\":{}}}",
+        json_escape(&slot),
+        json_escape(&resolved.to_string_lossy()),
+        bytes,
+        sha,
+        modules_stopped,
+        daemon_stopped,
+        privacy_reverted,
+        privacy_failed,
+        removed_artifacts,
+        state_removed,
+        foreign_removed,
+        foreign_json,
+        keystore_rep.to_json(),
+        keystore_err
+            .as_ref()
+            .map_or_else(|| "null".to_string(), |e| format!("\"{}\"", json_escape(e)))
     );
     Ok(())
 }
@@ -1678,6 +2079,77 @@ mod tests {
             assert_eq!(rep2.repaired_mode, 0);
         }
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn validate_stock_boot_image_rejects_patched_and_accepts_stock() {
+        let dir = std::env::temp_dir().join(format!("pr-stock-val-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut img = vec![0u8; 8192];
+        img[0..8].copy_from_slice(b"ANDROID!");
+        img[8..12].copy_from_slice(&2048u32.to_le_bytes());
+        img[12..16].copy_from_slice(&0u32.to_le_bytes());
+        img[20..24].copy_from_slice(&1584u32.to_le_bytes());
+        img[40..44].copy_from_slice(&4u32.to_le_bytes());
+
+        let stock_path = dir.join("stock.img");
+        fs::write(&stock_path, &img).unwrap();
+        validate_stock_boot_image(&stock_path).expect("unpatched image must pass");
+
+        // Embed an active PatchConfig inside kernel payload (starting at offset 4096).
+        let mut cfg = PatchConfig::placeholder();
+        cfg.entry_id = 7;
+        cfg.fast_fail_key = 0x1234_5678_9abc_def0;
+        cfg.verify_key = [0x5A; 32];
+        cfg.seal();
+        img[4096 + 64..4096 + 64 + shared_abi::SIZE].copy_from_slice(&cfg.to_bytes());
+        let patched_path = dir.join("patched.img");
+        fs::write(&patched_path, &img).unwrap();
+        let err = validate_stock_boot_image(&patched_path).unwrap_err();
+        assert!(
+            err.contains("PhaseRoot-patched"),
+            "expected patched rejection, got: {err}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_state_dir_safely_refuses_system_roots_and_removes_phaseroot_dir() {
+        assert!(remove_state_dir_safely(Path::new("/")).is_err());
+        assert!(remove_state_dir_safely(Path::new("/data/adb")).is_err());
+        assert!(remove_state_dir_safely(Path::new("/data/local/tmp")).is_err());
+        assert!(remove_state_dir_safely(Path::new("/system")).is_err());
+        assert!(remove_state_dir_safely(Path::new("relative/path")).is_err());
+
+        let dir = std::env::temp_dir().join(format!("pr-uninst-state-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("phaseroot").join("keys")).unwrap();
+        fs::write(dir.join("phaseroot").join("policy.json"), "{}").unwrap();
+        assert!(remove_state_dir_safely(&dir.join("phaseroot")).unwrap());
+        assert!(!dir.join("phaseroot").exists());
+        assert!(!remove_state_dir_safely(&dir.join("phaseroot")).unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repair_keystore_dir_at_recurses_into_user_subdirs() {
+        let base = std::env::temp_dir().join(format!("pr-ks-user-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let ks_dir = base.join("keystore");
+        let user0 = ks_dir.join("user_0");
+        fs::create_dir_all(&user0).unwrap();
+        fs::write(ks_dir.join("persistent.sqlite"), b"db").unwrap();
+        fs::write(user0.join("perboot.sqlite"), b"udb").unwrap();
+        fs::write(user0.join("ignored.txt"), b"other").unwrap();
+
+        let rep = repair_keystore_dir_at(&ks_dir, Some((1017, 1017))).unwrap();
+        assert_eq!(
+            rep.checked, 2,
+            "must repair root persistent.sqlite and user_0/perboot.sqlite"
+        );
         let _ = fs::remove_dir_all(&base);
     }
 

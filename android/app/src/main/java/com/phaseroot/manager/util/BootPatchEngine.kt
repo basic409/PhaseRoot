@@ -391,6 +391,45 @@ class BootPatchEngine(
         }.getOrDefault(false)
     }
 
+    /** Runs `libpatch_engine.so unpatch <in> --out <out> --force-overwrite`. */
+    fun unpatchBootImage(inputFile: File, outFile: File): Triple<Boolean, String?, String?> {
+        val patcher = nativePatcher
+        if (!patcher.canExecute() || !inputFile.isFile) {
+            return Triple(false, null, "当前 APK 缺少镜像修补引擎或输入镜像不存在")
+        }
+        outFile.parentFile?.mkdirs()
+        if (outFile.exists()) outFile.delete()
+        return runCatching {
+            val proc = ProcessBuilder(
+                patcher.absolutePath,
+                "unpatch",
+                inputFile.absolutePath,
+                "--out", outFile.absolutePath,
+                "--force-overwrite",
+            ).redirectErrorStream(true).start()
+            runCatching { proc.outputStream.close() }
+            val outBuf = StringBuilder()
+            val reader = Thread {
+                runCatching { proc.inputStream.bufferedReader(Charsets.UTF_8).use { r -> outBuf.append(r.readText()) } }
+            }.apply { isDaemon = true; start() }
+            val finished = proc.waitFor(120L, TimeUnit.SECONDS)
+            if (!finished) {
+                proc.destroyForcibly()
+                runCatching { proc.waitFor(1L, TimeUnit.SECONDS) }
+                reader.join(500)
+                return@runCatching Triple(false, null, "patch-engine unpatch 执行超时")
+            }
+            reader.join(1500)
+            val out = outBuf.toString().trim()
+            if (proc.exitValue() == 0 && outFile.isFile && outFile.length() > 4096L) {
+                val last = out.lines().lastOrNull { it.isNotBlank() } ?: "unpatch ok"
+                Triple(true, last, null)
+            } else {
+                Triple(false, out, "镜像还原引擎返回错误码 ${proc.exitValue()}")
+            }
+        }.getOrElse { Triple(false, null, it.message ?: "unpatch 执行失败") }
+    }
+
     /** Zero-overwrites a temporary secret file before deleting it. */
     private fun scrubAndDelete(file: File) {
         runCatching {

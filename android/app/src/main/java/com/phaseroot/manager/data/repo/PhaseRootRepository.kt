@@ -70,6 +70,8 @@ class PhaseRootRepository(
 
     fun getDerivedKey64Hex(): String = tokenStore.getDerivedKey64Hex()
 
+    fun clearPrivateKey() = tokenStore.clearPrivateKey()
+
     suspend fun savePrivateKey(rawPrivateKey: String): DerivedKeyPair =
         withContext(Dispatchers.Default) {
             tokenStore.savePrivateKey(rawPrivateKey)

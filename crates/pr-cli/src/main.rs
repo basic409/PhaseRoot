@@ -114,7 +114,7 @@ fn usage_text() -> String {
          daemon   start|stop|status\n\
          policy   list|allow|deny|revoke|check|flush\n\
          mod      list|install|remove|run|stop|status|logs|boot-stage|selftest|inspect|foreign-list|runtime-version|sync-avc\n\
-         boot     install-hooks|status|slot-info|dump|flash|restore|find-ksu-backup|repair-keystore|prepare-stock|reboot
+         boot     install-hooks|status|slot-info|dump|flash|restore|find-ksu-backup|repair-keystore|prepare-stock|uninstall|reboot
          migrate  scan|clean --yes|keep [--root DIR]
 device   profile [--root DIR] [--state DIR]\n\
          sve      install|status|verify|tables|feed|clean|reconcile\n\
@@ -3809,6 +3809,7 @@ fn boot_inner(args: &[String]) -> CmdResult {
         "find-ksu-backup" => boot_flash::cmd_find_ksu_backup(args),
         "repair-keystore" => boot_flash::cmd_repair_keystore(args),
         "prepare-stock" => boot_flash::cmd_prepare_stock(args),
+        "uninstall" => boot_flash::cmd_uninstall(args),
         "reboot" => boot_flash::cmd_reboot(args),
         other => Err(format!("unknown boot subcommand: {other}")),
     }
@@ -4379,6 +4380,42 @@ fn daemon_stop_verdict(
         ));
     }
     Ok(())
+}
+
+/// Stops the daemon bound to `socket` (via `<socket>.pid`) without failing when absent.
+pub(crate) fn stop_daemon_best_effort(socket: &str) -> bool {
+    let Some(pid) = read_pid_for(socket) else {
+        let _ = std::fs::remove_file(socket);
+        let _ = std::fs::remove_file(format!("{socket}.pid"));
+        return false;
+    };
+    let _ = std::process::Command::new("/system/bin/kill")
+        .arg("-TERM")
+        .arg(pid.to_string())
+        .status();
+    let mut exited = false;
+    for _ in 0..20 {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        if read_pid_for(socket).is_none() {
+            exited = true;
+            break;
+        }
+    }
+    if !exited {
+        let _ = std::process::Command::new("/system/bin/kill")
+            .arg("-KILL")
+            .arg(pid.to_string())
+            .status();
+        for _ in 0..10 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            if read_pid_for(socket).is_none() {
+                break;
+            }
+        }
+    }
+    let _ = std::fs::remove_file(socket);
+    let _ = std::fs::remove_file(format!("{socket}.pid"));
+    true
 }
 
 /// Locates the daemon via `<socket>.pid`.

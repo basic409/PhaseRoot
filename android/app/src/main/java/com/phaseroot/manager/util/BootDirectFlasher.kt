@@ -132,6 +132,19 @@ data class DirectFlashStageEvent(
     val error: String? = null,
 )
 
+data class UninstallStageEvent(
+    val stepIndex: Int,
+    val totalSteps: Int,
+    val stageTitle: String,
+    val logLine: String,
+    val completed: Boolean = false,
+    val verifiedSha256: String? = null,
+    val restoredPartition: String? = null,
+    val restoreSource: String? = null,
+    val cleanupSummary: String? = null,
+    val error: String? = null,
+)
+
 /** Injectable privileged-command seam so JVM tests can deterministically fault-inject timeouts and flash failures. */
 internal interface DirectCommandExecutor {
     fun runSuProbe(path: String, timeoutSeconds: Long = 5L): Boolean
@@ -144,6 +157,10 @@ internal interface DirectCommandExecutor {
     ): Triple<Int, String, String>
     fun inspectKsuBoot(file: File): Pair<Boolean, String>?
     fun restoreKsuBoot(inputFile: File, outFile: File): Boolean
+    fun unpatchBoot(
+        inputFile: File,
+        outFile: File,
+    ): Triple<Boolean, String?, String?>
     fun patchBoot(
         inputFile: File,
         outFile: File,
@@ -991,6 +1008,189 @@ class BootDirectFlasher internal constructor(
         return Result.success(part to sha)
     }
 
+    /**
+     * Complete in-app uninstall pipeline:
+     * 1. Query active boot slot and stock backup / partition info.
+     * 2. Prepare a verified stock `boot.img` (custom stock file -> verified stock backup -> auto-unpatch via `libpatch_engine.so unpatch`).
+     * 3. Run `prctl boot uninstall` (stop modules/daemon, revert privacy, repair keystore, restore stock `boot<slot>` with readback verification, then delete `/data/adb/phaseroot` and optional foreign residues).
+     * 4. Clean local app cache / scheduled boot jobs and private keys only after verified stock restore succeeded.
+     */
+    fun runCompleteUninstall(
+        channel: DirectRootChannel,
+        patchEngine: BootPatchEngine,
+        customStockFile: File?,
+        cleanForeign: Boolean,
+        onCleanLocalState: () -> Unit = {},
+    ): Flow<UninstallStageEvent> = runCompleteUninstallCore(
+        channel = channel,
+        bundledStubFp = bundledStubFpOverride ?: patchEngine.bundledStubFingerprint(),
+        customStockFile = customStockFile,
+        cleanForeign = cleanForeign,
+        onCleanLocalState = onCleanLocalState,
+    )
+
+    internal fun runCompleteUninstallCore(
+        channel: DirectRootChannel,
+        bundledStubFp: String,
+        customStockFile: File?,
+        cleanForeign: Boolean,
+        onCleanLocalState: () -> Unit = {},
+    ): Flow<UninstallStageEvent> = flow {
+        val total = 5
+        // Step 1: query active boot slot.
+        val info = querySlotInfoCore(channel, bundledStubFp, checkInitBoot = false).getOrElse { err ->
+            emit(
+                UninstallStageEvent(
+                    stepIndex = 1, totalSteps = total, stageTitle = "读取分区失败",
+                    logLine = err.message ?: "无法查询活动槽位",
+                    error = err.message ?: "读取分区失败",
+                )
+            )
+            return@flow
+        }
+        emit(
+            UninstallStageEvent(
+                stepIndex = 1, totalSteps = total, stageTitle = "确认活动槽位",
+                logLine = "活动分区 ${info.bootPartitionName} · ${info.partitionSizeLabel} · 原厂备份：${if (info.hasStockBackup) "已存在" else "无"}",
+            )
+        )
+
+        // Step 2: prepare verified stock boot image.
+        val workDir = cacheDir("phaseroot-direct-flash")
+        var stockFile: File? = null
+        var stockSha: String? = null
+        var restoreSource = ""
+        var passCustomImageArgs = false
+
+        if (customStockFile != null && customStockFile.isFile) {
+            stockFile = customStockFile
+            stockSha = sha256File(customStockFile)
+            restoreSource = "用户选择原厂镜像 (${customStockFile.name})"
+            passCustomImageArgs = true
+        } else if (info.hasStockBackup && info.backupSha256.isNotBlank()) {
+            restoreSource = "设备已校验原厂备份 (${info.backupPath.ifBlank { "stock_${info.bootPartitionName}.img" }})"
+        } else {
+            // No verified backup: dump current patched boot and run libpatch_engine.so unpatch.
+            val dumped = File(workDir, "current_${info.bootPartitionName}.img")
+            if (dumped.exists()) dumped.delete()
+            val (drc, dout, derr) = runBootPrctl(
+                channel, "dump", "--partition", "boot", "--out", dumped.absolutePath,
+                "--chown-uid", uidProvider().toString(),
+            )
+            if (drc != 0 || !dumped.isFile || dumped.length() <= 4096L) {
+                val msg = derr.ifBlank { dout }.ifBlank { "boot dump 失败 (rc=$drc)" }
+                emit(
+                    UninstallStageEvent(
+                        stepIndex = 2, totalSteps = total, stageTitle = "读取当前 boot 失败",
+                        logLine = msg,
+                        error = "无法读取当前 ${info.bootPartitionName}：$msg",
+                    )
+                )
+                return@flow
+            }
+            val unpatched = File(workDir, "stock_${info.bootPartitionName}.img")
+            if (unpatched.exists()) unpatched.delete()
+            val (uOk, uLog, uErr) = executor.unpatchBoot(dumped, unpatched)
+            if (!uOk || !unpatched.isFile || unpatched.length() <= 4096L) {
+                val msg = uErr ?: uLog ?: "镜像还原失败"
+                emit(
+                    UninstallStageEvent(
+                        stepIndex = 2, totalSteps = total, stageTitle = "自动剥离补丁失败",
+                        logLine = msg,
+                        error = "未找到原厂备份且自动剥离补丁失败：$msg（可选择原厂 boot.img 重试）",
+                    )
+                )
+                return@flow
+            }
+            stockFile = unpatched
+            stockSha = sha256File(unpatched)
+            restoreSource = "从当前 ${info.bootPartitionName} 自动剥离 PhaseRoot 补丁"
+            passCustomImageArgs = true
+        }
+        emit(
+            UninstallStageEvent(
+                stepIndex = 2, totalSteps = total, stageTitle = "已准备原厂镜像",
+                logLine = "$restoreSource" + (stockSha?.let { " · SHA-256 ${it.take(16)}…" } ?: ""),
+                restoreSource = restoreSource,
+            )
+        )
+
+        // Step 3: run `prctl boot uninstall`.
+        val args = mutableListOf("uninstall", "--partition", "boot")
+        if (cleanForeign) args += "--clean-foreign"
+        if (passCustomImageArgs && stockFile != null && !stockSha.isNullOrBlank()) {
+            args += listOf("--stock-image", stockFile.absolutePath, "--expect-sha256", stockSha)
+        }
+        val (urc, uout, uerr) = runBootPrctl(channel, *args.toTypedArray(), timeoutSeconds = 120L)
+        if (urc != 0) {
+            val msg = uerr.ifBlank { uout }.trim().ifBlank { "prctl boot uninstall 失败 (rc=$urc)" }
+            emit(
+                UninstallStageEvent(
+                    stepIndex = 3, totalSteps = total, stageTitle = "卸载中止 · 未清理本地状态",
+                    logLine = msg,
+                    error = msg,
+                )
+            )
+            return@flow
+        }
+        val uJson = parseLastJsonObject(uout)
+        val verifiedSha = (uJson?.get("sha256") as? String).orEmpty().ifBlank { stockSha.orEmpty() }
+        val restoredPart = (uJson?.get("partition") as? String).orEmpty().ifBlank { "boot" }
+        val modsStopped = (uJson?.get("modules_stopped") as? Number)?.toInt() ?: 0
+        val daemonStopped = (uJson?.get("daemon_stopped") as? Boolean) ?: false
+        val privacyReverted = (uJson?.get("privacy_reverted") as? Number)?.toInt() ?: 0
+        val stateRemoved = (uJson?.get("state_removed") as? Boolean) ?: false
+        val foreignRemoved = (uJson?.get("foreign_removed") as? Number)?.toInt() ?: 0
+        emit(
+            UninstallStageEvent(
+                stepIndex = 3, totalSteps = total, stageTitle = "已恢复原厂分区并回读校验",
+                logLine = "已写入 $restoredPart 并通过回读 SHA-256 校验 · 模块停止 $modsStopped · 隐私回滚 $privacyReverted" +
+                    if (stateRemoved) " · 已移除 /data/adb/phaseroot" else "",
+                verifiedSha256 = verifiedSha,
+                restoredPartition = restoredPart,
+            )
+        )
+
+        // Step 4: clean local app caches and local sensitive state.
+        var localCleaned = 0
+        runCatching {
+            val dirs = listOf("phaseroot-patch", "phaseroot-direct-flash", "phaseroot-keys")
+            for (name in dirs) {
+                val d = File(cacheRoot, name)
+                if (d.exists() && d.deleteRecursively()) localCleaned++
+            }
+        }
+        runCatching { onCleanLocalState() }
+        val cleanupSummary = buildString {
+            append("停止模块 $modsStopped")
+            if (daemonStopped) append(" · 停止守护进程")
+            if (privacyReverted > 0) append(" · 回滚隐私隔离 $privacyReverted")
+            if (stateRemoved) append(" · 清除 /data/adb/phaseroot")
+            if (foreignRemoved > 0) append(" · 清理旧管理器残留 $foreignRemoved")
+            if (localCleaned > 0) append(" · 清理本地缓存 $localCleaned")
+        }
+        emit(
+            UninstallStageEvent(
+                stepIndex = 4, totalSteps = total, stageTitle = "本地状态与残留已清理",
+                logLine = cleanupSummary,
+                cleanupSummary = cleanupSummary,
+            )
+        )
+
+        // Step 5: completed.
+        emit(
+            UninstallStageEvent(
+                stepIndex = 5, totalSteps = total, stageTitle = "彻底卸载完成",
+                logLine = "原厂 $restoredPart 已恢复并通过回读校验，请立即重启设备以原厂内核启动。",
+                completed = true,
+                verifiedSha256 = verifiedSha,
+                restoredPartition = restoredPart,
+                restoreSource = restoreSource,
+                cleanupSummary = cleanupSummary,
+            )
+        )
+    }.flowOn(Dispatchers.IO)
+
     /** Reboots the device through `libprctl.so boot reboot --mode <mode>` (requires root channel). */
     fun rebootDevice(
         channel: DirectRootChannel,
@@ -1116,6 +1316,44 @@ internal class RealDirectCommandExecutor(
             reader.join(500)
             proc.exitValue() == 0 && outFile.isFile && outFile.length() > 4096L
         }.getOrDefault(false)
+    }
+
+    override fun unpatchBoot(
+        inputFile: File,
+        outFile: File,
+    ): Triple<Boolean, String?, String?> {
+        val p = patcher
+        if (!p.canExecute() || !inputFile.isFile) {
+            return Triple(false, null, "当前 APK 缺少镜像修补引擎或输入镜像不存在")
+        }
+        outFile.parentFile?.mkdirs()
+        if (outFile.exists()) outFile.delete()
+        return runCatching {
+            val proc = ProcessBuilder(
+                p.absolutePath, "unpatch", inputFile.absolutePath,
+                "--out", outFile.absolutePath, "--force-overwrite",
+            ).redirectErrorStream(true).start()
+            runCatching { proc.outputStream.close() }
+            val outBuf = StringBuilder()
+            val reader = Thread {
+                runCatching { proc.inputStream.bufferedReader(Charsets.UTF_8).use { r -> outBuf.append(r.readText()) } }
+            }.apply { isDaemon = true; start() }
+            val finished = proc.waitFor(120L, TimeUnit.SECONDS)
+            if (!finished) {
+                proc.destroyForcibly()
+                runCatching { proc.waitFor(1L, TimeUnit.SECONDS) }
+                reader.join(500)
+                return@runCatching Triple(false, null, "patch-engine unpatch 执行超时")
+            }
+            reader.join(1500)
+            val out = outBuf.toString().trim()
+            if (proc.exitValue() == 0 && outFile.isFile && outFile.length() > 4096L) {
+                val last = out.lines().lastOrNull { it.isNotBlank() } ?: "unpatch ok"
+                Triple(true, last, null)
+            } else {
+                Triple(false, out, "镜像还原引擎返回错误码 ${proc.exitValue()}")
+            }
+        }.getOrElse { Triple(false, null, it.message ?: "unpatch 执行失败") }
     }
 
     override fun patchBoot(

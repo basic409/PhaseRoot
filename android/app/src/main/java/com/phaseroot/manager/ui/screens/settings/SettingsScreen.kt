@@ -97,6 +97,7 @@ fun SettingsScreen(
     viewModel: SettingsViewModel,
     isExpandedWidth: Boolean = false,
     modifier: Modifier = Modifier,
+    onOpenUninstall: () -> Unit = {},
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val colors = PhaseRootThemeTokens.colors
@@ -343,6 +344,43 @@ fun SettingsScreen(
                                     .pressScale(),
                             ) {
                                 Text("导出", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                    }
+                }
+            }
+
+            item(key = "uninstall_section") {
+                StaggeredEntrance(index = 5, animate = !entranceSettled) {
+                    SettingsGroup(title = "卸载与还原") {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "彻底卸载 PhaseRoot",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = colors.textPrimary,
+                                )
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = "在应用内自动停止模块与服务、修复 Keystore、还原原厂 boot 并清理残留，无需手动刷回原生镜像",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.textSecondary,
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = onOpenUninstall,
+                                shape = RoundedCornerShape(14.dp),
+                                border = BorderStroke(1.dp, colors.outlineSubtle),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                                modifier = Modifier
+                                    .height(36.dp)
+                                    .pressScale(),
+                            ) {
+                                Text("打开", style = MaterialTheme.typography.labelMedium)
                             }
                         }
                     }

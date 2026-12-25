@@ -4,6 +4,10 @@ package com.phaseroot.manager.ui.screens.home
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
@@ -46,8 +50,6 @@ import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Button
-import androidx.compose.material.icons.rounded.Visibility
-import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -113,6 +115,11 @@ fun DirectFlashSheet(
     onCancelRestoreStockBoot: () -> Unit,
     onSwitchToConnect: () -> Unit,
     onDismiss: () -> Unit,
+    onToggleUninstallCleanForeign: (Boolean) -> Unit = {},
+    onPickUninstallStockImage: (Uri) -> Unit = {},
+    onClearUninstallCustomStock: () -> Unit = {},
+    onStartCompleteUninstall: () -> Unit = {},
+    onRebootAfterUninstall: () -> Unit = {},
 ) {
     val colors = PhaseRootThemeTokens.colors
     val reducedMotion = LocalReducedMotion.current
@@ -123,10 +130,18 @@ fun DirectFlashSheet(
     var showDetails by remember { mutableStateOf(false) }
     var showPartitionDetails by remember { mutableStateOf(false) }
     var showRestoreConfirm by remember { mutableStateOf(false) }
+    var showUninstallPanel by remember(state.openUninstallPanelOnSheet) { mutableStateOf(state.openUninstallPanelOnSheet) }
+    var showUninstallConfirm by remember { mutableStateOf(false) }
     var copiedSha by remember { mutableStateOf(false) }
     var inlinePassphrase by remember { mutableStateOf("") }
     var inlinePassVisible by remember { mutableStateOf(false) }
     var inlinePassCopied by remember { mutableStateOf(false) }
+
+    val pickStockImageLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) onPickUninstallStockImage(uri)
+    }
 
     val slotLabel = slotInfo?.bootPartitionName ?: "boot"
     val blocked = slotInfo?.isFlashBlockedByCheck == true
@@ -1106,6 +1121,310 @@ fun DirectFlashSheet(
                 }
             }
 
+            // Complete Uninstall Drawer (stop modules/daemon, revert privacy, repair keystore, restore stock boot, wipe state)
+            AnimatedVisibility(
+                visible = showUninstallPanel && state.directRootAvailable,
+                enter = fadeIn(MotionSpecs.standardTween(160)) + expandVertically(MotionSpecs.drawerTween(180)),
+                exit = fadeOut(MotionSpecs.fastExitTween()) + shrinkVertically(MotionSpecs.drawerTween(MotionSpecs.EXIT_SHRINK_MS)),
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = colors.surface2,
+                    border = BorderStroke(
+                        1.dp,
+                        if (state.uninstallError != null) colors.statusDanger.copy(alpha = 0.45f)
+                        else if (state.uninstallDone) colors.statusActive.copy(alpha = 0.45f)
+                        else colors.outlineSubtle,
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Warning,
+                                contentDescription = null,
+                                tint = if (state.uninstallDone) colors.statusActive else colors.statusDanger,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = if (state.uninstallDone) "彻底卸载已完成" else "彻底卸载 PhaseRoot（从应用内还原原厂）",
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = colors.textPrimary,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                        Text(
+                            text = "自动停止模块与授权服务、回滚隐私隔离、修复 Keystore 数据库权限与标签、还原原厂 ${slotInfo?.bootPartitionName ?: "boot"} 并回读校验，再清除 /data/adb/phaseroot，无需手动刷回原厂 boot。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.textSecondary,
+                        )
+
+                        if (!state.uninstallDone) {
+                            // Foreign manager residue toggle
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable(enabled = !state.isUninstalling) {
+                                        onToggleUninstallCleanForeign(!state.uninstallCleanForeign)
+                                    }
+                                    .padding(vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(4.dp),
+                                    color = if (state.uninstallCleanForeign) colors.primary else colors.surface1,
+                                    border = BorderStroke(1.dp, colors.outlineSubtle),
+                                    modifier = Modifier.size(18.dp),
+                                ) {
+                                    if (state.uninstallCleanForeign) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Check,
+                                                contentDescription = null,
+                                                tint = colors.onPrimary,
+                                                modifier = Modifier.size(13.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                                Text(
+                                    text = "同时清理旧管理器残留（/data/adb/ksu、magisk、modules 等）",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.textPrimary,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+
+                            // Optional custom stock boot picker
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                OutlinedButton(
+                                    onClick = { pickStockImageLauncher.launch(arrayOf("*/*")) },
+                                    enabled = !state.isUninstalling,
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(1.dp, colors.outlineSubtle),
+                                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(36.dp),
+                                ) {
+                                    Text(
+                                        text = if (state.uninstallCustomStockName != null) "更换原厂镜像" else "手动选择原厂 boot.img（可选）",
+                                        style = MaterialTheme.typography.labelSmall,
+                                    )
+                                }
+                                state.uninstallCustomStockName?.let { name ->
+                                    Text(
+                                        text = name,
+                                        style = PhaseRootMonoStyle,
+                                        color = colors.statusActive,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Text(
+                                        text = "清除",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = colors.primary,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .clickable(enabled = !state.isUninstalling) { onClearUninstallCustomStock() }
+                                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                                    )
+                                } ?: Text(
+                                    text = if (slotInfo?.hasStockBackup == true) "默认使用已校验原厂备份" else "无备份时将自动剥离补丁",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colors.textSecondary,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+
+                            if (showUninstallConfirm) {
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = colors.statusDanger.copy(alpha = 0.10f),
+                                    border = BorderStroke(1.dp, colors.statusDanger.copy(alpha = 0.36f)),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Text(
+                                            text = "确认彻底卸载并还原原厂 ${slotInfo?.bootPartitionName ?: "boot"}？此操作会停止全部模块、清除 /data/adb/phaseroot 与本地密钥。",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = colors.textPrimary,
+                                        )
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            OutlinedButton(
+                                                onClick = { showUninstallConfirm = false },
+                                                modifier = Modifier.weight(1f).height(40.dp),
+                                                shape = RoundedCornerShape(10.dp),
+                                                border = BorderStroke(1.dp, colors.outlineSubtle),
+                                            ) {
+                                                Text("取消", color = colors.textPrimary)
+                                            }
+                                            Button(
+                                                onClick = {
+                                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                    showUninstallConfirm = false
+                                                    onStartCompleteUninstall()
+                                                },
+                                                modifier = Modifier.weight(1f).height(40.dp),
+                                                shape = RoundedCornerShape(10.dp),
+                                                colors = ButtonDefaults.buttonColors(
+                                                    containerColor = colors.statusDanger,
+                                                    contentColor = Color.White,
+                                                ),
+                                            ) {
+                                                Text("确认卸载")
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                Button(
+                                    onClick = { showUninstallConfirm = true },
+                                    enabled = !state.isUninstalling && !state.isDirectFlashing,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(44.dp),
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = colors.statusDanger.copy(alpha = 0.16f),
+                                        contentColor = colors.statusDanger,
+                                        disabledContainerColor = colors.surface1,
+                                        disabledContentColor = colors.statusMuted,
+                                    ),
+                                ) {
+                                    if (state.isUninstalling) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(16.dp),
+                                            strokeWidth = 2.dp,
+                                            color = colors.statusDanger,
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(state.uninstallStageTitle.ifBlank { "正在执行彻底卸载…" })
+                                    } else {
+                                        Text("一键还原原厂并彻底卸载")
+                                    }
+                                }
+                            }
+                        }
+
+                        if (state.isUninstalling || state.uninstallStep > 0 || state.uninstallError != null) {
+                            if (state.isUninstalling) {
+                                LinearProgressIndicator(
+                                    progress = {
+                                        (state.uninstallStep.toFloat() / state.uninstallTotalSteps.coerceAtLeast(1).toFloat())
+                                            .coerceIn(0f, 1f)
+                                    },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(5.dp)
+                                        .clip(CircleShape),
+                                    color = if (state.uninstallError != null) colors.statusDanger else colors.primary,
+                                    trackColor = colors.surface1,
+                                )
+                            }
+                            state.uninstallError?.let { err ->
+                                Text(
+                                    text = err,
+                                    style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                                    color = colors.statusDanger,
+                                )
+                            }
+                            if (state.uninstallDone && !state.isUninstalling) {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    state.uninstallVerifiedSha256?.takeIf { it.isNotBlank() }?.let { sha ->
+                                        Text(
+                                            text = "原厂分区：${state.uninstallRestoredPartition ?: slotInfo?.bootPartitionName ?: "boot"} · SHA-256 ${sha.take(16)}…",
+                                            style = PhaseRootMonoStyle,
+                                            color = colors.statusActive,
+                                        )
+                                    }
+                                    state.uninstallCleanupSummary?.takeIf { it.isNotBlank() }?.let { summary ->
+                                        Text(
+                                            text = summary,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = colors.textSecondary,
+                                        )
+                                    }
+                                    Button(
+                                        onClick = {
+                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            onRebootAfterUninstall()
+                                        },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(46.dp),
+                                        shape = RoundedCornerShape(12.dp),
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = colors.statusActive,
+                                            contentColor = colors.onPrimary,
+                                        ),
+                                    ) {
+                                        Icon(Icons.Rounded.PowerSettingsNew, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text("立即重启系统进入原厂内核")
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            runCatching {
+                                                val intent = Intent(Intent.ACTION_DELETE, Uri.parse("package:${context.packageName}"))
+                                                context.startActivity(intent)
+                                            }
+                                        },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(42.dp),
+                                        shape = RoundedCornerShape(12.dp),
+                                        border = BorderStroke(1.dp, colors.outlineSubtle),
+                                    ) {
+                                        Text("卸载管理器应用", color = colors.textPrimary)
+                                    }
+                                }
+                            }
+                        }
+
+                        if (state.uninstallLogs.isNotEmpty()) {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = colors.terminalBg,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                                ) {
+                                    state.uninstallLogs.forEach { line ->
+                                        Text(
+                                            text = line,
+                                            style = PhaseRootMonoStyle,
+                                            color = colors.terminalText,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             // Compact Utility Chip Footer
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1117,11 +1436,11 @@ fun DirectFlashSheet(
                             showRestoreConfirm = !showRestoreConfirm
                             if (!showRestoreConfirm) onCancelRestoreStockBoot()
                         },
-                        enabled = !state.isDirectFlashing,
+                        enabled = !state.isDirectFlashing && !state.isUninstalling,
                         shape = RoundedCornerShape(10.dp),
                         color = colors.surface2,
                         border = BorderStroke(1.dp, colors.outlineSubtle),
-                        modifier = Modifier.weight(1f).pressScale(enabled = !state.isDirectFlashing),
+                        modifier = Modifier.weight(1f).pressScale(enabled = !state.isDirectFlashing && !state.isUninstalling),
                     ) {
                         Row(
                             modifier = Modifier.padding(vertical = 10.dp),
@@ -1133,13 +1452,45 @@ fun DirectFlashSheet(
                         }
                     }
                 }
+                if (state.directRootAvailable) {
+                    Surface(
+                        onClick = { showUninstallPanel = !showUninstallPanel },
+                        enabled = !state.isDirectFlashing && !state.isUninstalling,
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (showUninstallPanel) colors.statusDanger.copy(alpha = 0.14f) else colors.surface2,
+                        border = BorderStroke(
+                            1.dp,
+                            if (showUninstallPanel) colors.statusDanger.copy(alpha = 0.40f) else colors.outlineSubtle,
+                        ),
+                        modifier = Modifier.weight(1f).pressScale(enabled = !state.isDirectFlashing && !state.isUninstalling),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(vertical = 10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                Icons.Rounded.Warning,
+                                contentDescription = null,
+                                tint = if (showUninstallPanel) colors.statusDanger else colors.textSecondary,
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Text(
+                                text = "彻底卸载",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (showUninstallPanel) colors.statusDanger else colors.textSecondary,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
                 Surface(
                     onClick = onSwitchToConnect,
-                    enabled = !state.isDirectFlashing,
+                    enabled = !state.isDirectFlashing && !state.isUninstalling,
                     shape = RoundedCornerShape(10.dp),
                     color = colors.surface2,
                     border = BorderStroke(1.dp, colors.outlineSubtle),
-                    modifier = Modifier.weight(1f).pressScale(enabled = !state.isDirectFlashing),
+                    modifier = Modifier.weight(1f).pressScale(enabled = !state.isDirectFlashing && !state.isUninstalling),
                 ) {
                     Row(
                         modifier = Modifier.padding(vertical = 10.dp),

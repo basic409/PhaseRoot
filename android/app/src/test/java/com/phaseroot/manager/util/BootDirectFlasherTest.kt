@@ -37,6 +37,11 @@ class BootDirectFlasherTest {
             out.writeBytes(ByteArray(8192) { 0x50 })
             Triple(true, "patched ok", null)
         }
+        var unpatchHandler: (File, File) -> Triple<Boolean, String?, String?> = { _, out ->
+            out.parentFile?.mkdirs()
+            out.writeBytes(ByteArray(8192) { 0x55 })
+            Triple(true, "unpatched ok", null)
+        }
 
         override fun runSuProbe(path: String, timeoutSeconds: Long): Boolean =
             suResults[path] ?: false
@@ -58,6 +63,9 @@ class BootDirectFlasherTest {
 
         override fun restoreKsuBoot(inputFile: File, outFile: File): Boolean =
             ksuRestoreHandler(inputFile, outFile)
+
+        override fun unpatchBoot(inputFile: File, outFile: File): Triple<Boolean, String?, String?> =
+            unpatchHandler(inputFile, outFile)
 
         override fun patchBoot(
             inputFile: File,
@@ -319,5 +327,139 @@ class BootDirectFlasherTest {
             installedStubFp = info.bundledStubFp,
         )
         assertEquals(KernelUpdateState.UP_TO_DATE, matching.updateState)
+    }
+
+    @Test
+    fun complete_uninstall_uses_stock_backup_and_cleans_local_state() {
+        val cache = tempDir("pr-uninst-backup")
+        var localCleaned = false
+        val stockSha = "a".repeat(64)
+        val exec = FakeExecutor().apply {
+            slotInfoHandler = {
+                Triple(
+                    0,
+                    """{"slot":"_a","slot_suffix":"_a","device":"/dev/block/boot_a","partition_bytes":104857600,"patched":true,"patched_state":"patched","inspect_error":"","entry_id":10,"kdf_profile":1,"stub_fp":"01234567","sha256":"","has_stock_backup":true,"backup_path":"/data/adb/phaseroot/boot_backups/stock_boot_a.img","backup_sha256":"$stockSha","has_init_boot":false,"init_boot_device":"","init_boot_bytes":0}""",
+                    "",
+                )
+            }
+            prctlHandler = { args ->
+                when (args.firstOrNull()) {
+                    "uninstall" -> Triple(
+                        0,
+                        """{"uninstalled":true,"partition":"boot","slot":"_a","device":"/dev/block/boot_a","bytes":8192,"sha256":"$stockSha","verified":true,"modules_stopped":1,"daemon_stopped":true,"privacy_reverted":2,"privacy_failed":0,"removed_artifacts":3,"state_removed":true,"foreign_removed":1,"keystore":{"checked":2,"repaired_owner":0,"repaired_mode":0,"repaired_label":0},"keystore_error":null}""",
+                        "",
+                    )
+                    else -> Triple(0, "{}", "")
+                }
+            }
+        }
+        val flasher = makeFlasher(exec, cache)
+        val events = runBlocking {
+            flasher.runCompleteUninstallCore(
+                channel = channel,
+                bundledStubFp = "01234567",
+                customStockFile = null,
+                cleanForeign = true,
+                onCleanLocalState = { localCleaned = true },
+            ).toList()
+        }
+        val done = events.last()
+        assertTrue(done.completed)
+        assertEquals(stockSha, done.verifiedSha256)
+        assertEquals("boot", done.restoredPartition)
+        assertTrue(localCleaned)
+        val uninstallCall = exec.prctlCalls.first { it.firstOrNull() == "uninstall" }
+        assertTrue(uninstallCall.contains("--clean-foreign"))
+        assertFalse(uninstallCall.contains("--stock-image"))
+        assertFalse(exec.prctlCalls.any { it.firstOrNull() == "dump" })
+    }
+
+    @Test
+    fun complete_uninstall_falls_back_to_unpatch_when_no_backup_exists() {
+        val cache = tempDir("pr-uninst-unpatch")
+        var unpatchCalled = false
+        var localCleaned = false
+        val exec = FakeExecutor().apply {
+            slotInfoHandler = {
+                Triple(
+                    0,
+                    """{"slot":"_a","slot_suffix":"_a","device":"/dev/block/boot_a","partition_bytes":104857600,"patched":true,"patched_state":"patched","inspect_error":"","entry_id":10,"kdf_profile":1,"stub_fp":"01234567","sha256":"","has_stock_backup":false,"backup_path":"","backup_sha256":"","has_init_boot":false,"init_boot_device":"","init_boot_bytes":0}""",
+                    "",
+                )
+            }
+            prctlHandler = { args ->
+                when (args.firstOrNull()) {
+                    "dump" -> {
+                        val outIdx = args.indexOf("--out")
+                        if (outIdx >= 0) writeFakeImage(File(args[outIdx + 1]), 8192)
+                        Triple(0, """{"bytes":8192}""", "")
+                    }
+                    "uninstall" -> Triple(
+                        0,
+                        """{"uninstalled":true,"partition":"boot","slot":"_a","device":"/dev/block/boot_a","bytes":8192,"sha256":"${"b".repeat(64)}","verified":true,"modules_stopped":0,"daemon_stopped":false,"privacy_reverted":0,"privacy_failed":0,"removed_artifacts":2,"state_removed":true,"foreign_removed":0,"keystore":{"checked":1,"repaired_owner":0,"repaired_mode":0,"repaired_label":0},"keystore_error":null}""",
+                        "",
+                    )
+                    else -> Triple(0, "{}", "")
+                }
+            }
+            unpatchHandler = { input, out ->
+                unpatchCalled = input.isFile
+                out.parentFile?.mkdirs()
+                out.writeBytes(ByteArray(8192) { 0x55 })
+                Triple(true, "unpatched ok", null)
+            }
+        }
+        val flasher = makeFlasher(exec, cache)
+        val events = runBlocking {
+            flasher.runCompleteUninstallCore(
+                channel = channel,
+                bundledStubFp = "01234567",
+                customStockFile = null,
+                cleanForeign = false,
+                onCleanLocalState = { localCleaned = true },
+            ).toList()
+        }
+        assertTrue(events.last().completed)
+        assertTrue(unpatchCalled)
+        assertTrue(localCleaned)
+        val uninstallCall = exec.prctlCalls.first { it.firstOrNull() == "uninstall" }
+        assertTrue(uninstallCall.contains("--stock-image"))
+        assertTrue(uninstallCall.contains("--expect-sha256"))
+        assertFalse(uninstallCall.contains("--clean-foreign"))
+    }
+
+    @Test
+    fun complete_uninstall_failure_preserves_local_state() {
+        val cache = tempDir("pr-uninst-fail")
+        var localCleaned = false
+        val exec = FakeExecutor().apply {
+            slotInfoHandler = {
+                Triple(
+                    0,
+                    """{"slot":"_a","slot_suffix":"_a","device":"/dev/block/boot_a","partition_bytes":104857600,"patched":true,"patched_state":"patched","inspect_error":"","entry_id":10,"kdf_profile":1,"stub_fp":"01234567","sha256":"","has_stock_backup":true,"backup_path":"/data/stock.img","backup_sha256":"${"a".repeat(64)}","has_init_boot":false,"init_boot_device":"","init_boot_bytes":0}""",
+                    "",
+                )
+            }
+            prctlHandler = { args ->
+                when (args.firstOrNull()) {
+                    "uninstall" -> Triple(1, "", "boot flash failed")
+                    else -> Triple(0, "{}", "")
+                }
+            }
+        }
+        val flasher = makeFlasher(exec, cache)
+        val events = runBlocking {
+            flasher.runCompleteUninstallCore(
+                channel = channel,
+                bundledStubFp = "01234567",
+                customStockFile = null,
+                cleanForeign = true,
+                onCleanLocalState = { localCleaned = true },
+            ).toList()
+        }
+        val last = events.last()
+        assertFalse(last.completed)
+        assertTrue(last.error?.contains("boot flash failed") == true)
+        assertFalse(localCleaned)
     }
 }

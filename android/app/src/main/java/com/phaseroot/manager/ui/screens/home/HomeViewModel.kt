@@ -7,6 +7,7 @@ import android.os.Build
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.phaseroot.manager.BootStageJobService
 import com.phaseroot.manager.data.bridge.KeyDerivation
 import com.phaseroot.manager.data.model.BridgeResult
 import com.phaseroot.manager.data.model.KernelStatus
@@ -136,6 +137,21 @@ data class HomeUiState(
     val confirmRebootPending: Boolean = false,
     val confirmRestorePending: Boolean = false,
     val restoringStockBoot: Boolean = false,
+    // Complete uninstall state
+    val openUninstallPanelOnSheet: Boolean = false,
+    val isUninstalling: Boolean = false,
+    val uninstallDone: Boolean = false,
+    val uninstallStep: Int = 0,
+    val uninstallTotalSteps: Int = 5,
+    val uninstallStageTitle: String = "",
+    val uninstallError: String? = null,
+    val uninstallVerifiedSha256: String? = null,
+    val uninstallRestoredPartition: String? = null,
+    val uninstallRestoreSource: String? = null,
+    val uninstallCleanupSummary: String? = null,
+    val uninstallLogs: List<String> = emptyList(),
+    val uninstallCleanForeign: Boolean = true,
+    val uninstallCustomStockName: String? = null,
     // Power & reboot sheet state
     val showPowerSheet: Boolean = false,
     val powerSheetPostFlash: Boolean = false,
@@ -164,6 +180,7 @@ class HomeViewModel(
     private var lastSilentDirectProbeMs = 0L
     @Volatile
     private var activeDirectChannel: DirectRootChannel? = null
+    private var uninstallCustomStockFile: File? = null
 
     private companion object {
         const val DAEMON_AUTO_START_COOLDOWN_MS = 5_000L
@@ -477,6 +494,7 @@ class HomeViewModel(
                 showDirectFlashSheet = true,
                 showSetupSheet = false,
                 showPowerSheet = false,
+                openUninstallPanelOnSheet = false,
                 directFlashDone = false,
                 directFlashError = null,
                 directFlashStep = 0,
@@ -809,6 +827,177 @@ class HomeViewModel(
 
     fun cancelRestoreStockBoot() {
         _uiState.update { it.copy(confirmRestorePending = false) }
+    }
+
+    /** Opens the DirectFlashSheet with the complete uninstall panel expanded. */
+    fun openUninstallSheet() {
+        _uiState.update {
+            it.copy(
+                showDirectFlashSheet = true,
+                showSetupSheet = false,
+                showPowerSheet = false,
+                openUninstallPanelOnSheet = true,
+                directFlashDone = false,
+                directFlashError = null,
+                directFlashStep = 0,
+                directFlashStageTitle = "",
+                directFlashVerifiedSha256 = null,
+                directFlashBackupPath = null,
+                directFlashLogs = emptyList(),
+                directFlashRollbackAttempted = false,
+                directFlashRollbackSucceeded = false,
+                directFlashRollbackSummary = null,
+                directFlashNeedsManualRecovery = false,
+                directFlashRecoveryCommands = emptyList(),
+                confirmRebootPending = false,
+                confirmRestorePending = false,
+                uninstallDone = false,
+                uninstallError = null,
+                uninstallStep = 0,
+                uninstallStageTitle = "",
+                uninstallVerifiedSha256 = null,
+                uninstallRestoredPartition = null,
+                uninstallRestoreSource = null,
+                uninstallCleanupSummary = null,
+                uninstallLogs = emptyList(),
+            )
+        }
+        if (activeDirectChannel == null || _uiState.value.bootSlotInfo == null) {
+            probeDirectFlashState(checkInitBoot = false, delayMs = 150L)
+        }
+    }
+
+    fun setUninstallCleanForeign(enabled: Boolean) {
+        _uiState.update { it.copy(uninstallCleanForeign = enabled) }
+    }
+
+    fun pickUninstallStockImage(uri: Uri) {
+        viewModelScope.launch {
+            val copied = withContext(Dispatchers.IO) {
+                runCatching {
+                    val name = uri.lastPathSegment?.substringAfterLast('/')?.ifBlank { "stock_boot.img" } ?: "stock_boot.img"
+                    val dir = File(appContext.cacheDir, "phaseroot-direct-flash").apply { mkdirs() }
+                    val dst = File(dir, "user_stock_boot.img")
+                    if (dst.exists()) dst.delete()
+                    appContext.contentResolver.openInputStream(uri)?.use { input ->
+                        dst.outputStream().use { out -> input.copyTo(out) }
+                    } ?: error("无法读取所选原厂镜像")
+                    if (dst.length() <= 4096L) error("所选镜像过小，不是有效的 Android boot 镜像")
+                    dst to name
+                }
+            }
+            copied.onSuccess { (file, name) ->
+                uninstallCustomStockFile = file
+                _uiState.update {
+                    it.copy(
+                        uninstallCustomStockName = name,
+                        uninstallError = null,
+                        snackbarMessage = "已选择原厂镜像：$name",
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(snackbarMessage = err.localizedMessage ?: "读取原厂镜像失败")
+                }
+            }
+        }
+    }
+
+    fun clearUninstallCustomStockImage() {
+        uninstallCustomStockFile = null
+        _uiState.update { it.copy(uninstallCustomStockName = null) }
+    }
+
+    /** Runs the complete uninstall pipeline: restore stock boot, repair keystore, wipe state, and clean local secrets. */
+    fun startCompleteUninstall() {
+        val state = _uiState.value
+        if (state.isUninstalling || state.isDirectFlashing) return
+        val channel = activeDirectChannel
+        if (channel == null) {
+            _uiState.update { it.copy(uninstallError = "未检测到可用的 Root 通道，无法还原原厂 boot", snackbarMessage = "未检测到可用的 Root 通道") }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isUninstalling = true,
+                    uninstallDone = false,
+                    uninstallStep = 0,
+                    uninstallTotalSteps = 5,
+                    uninstallStageTitle = "准备彻底卸载",
+                    uninstallError = null,
+                    uninstallVerifiedSha256 = null,
+                    uninstallRestoredPartition = null,
+                    uninstallRestoreSource = null,
+                    uninstallCleanupSummary = null,
+                    uninstallLogs = emptyList(),
+                    confirmRebootPending = false,
+                    confirmRestorePending = false,
+                )
+            }
+            try {
+                directFlasher.runCompleteUninstall(
+                    channel = channel,
+                    patchEngine = patchEngine,
+                    customStockFile = uninstallCustomStockFile,
+                    cleanForeign = state.uninstallCleanForeign,
+                    onCleanLocalState = {
+                        // Preserve activeDirectChannel in memory so the user can still reboot immediately using the running kernel.
+                        runCatching { BootStageJobService.cancelAll(appContext) }
+                        runCatching { repository.clearStoredPassphrase() }
+                        runCatching { repository.clearPrivateKey() }
+                        runCatching {
+                            val dirs = listOf("pass.tmp", "pass.config.tmp", "pass.seal.tmp", "pass.sealed")
+                            dirs.forEach { name -> File(appContext.noBackupFilesDir, name).takeIf { it.exists() }?.delete() }
+                        }
+                    },
+                ).collect { ev ->
+                    _uiState.update { cur ->
+                        cur.copy(
+                            uninstallStep = ev.stepIndex,
+                            uninstallTotalSteps = ev.totalSteps.coerceAtLeast(1),
+                            uninstallStageTitle = ev.stageTitle,
+                            uninstallError = ev.error,
+                            uninstallLogs = cur.uninstallLogs + "[${ev.stepIndex}/${ev.totalSteps}] ${ev.stageTitle}: ${ev.logLine}",
+                            uninstallVerifiedSha256 = ev.verifiedSha256 ?: cur.uninstallVerifiedSha256,
+                            uninstallRestoredPartition = ev.restoredPartition ?: cur.uninstallRestoredPartition,
+                            uninstallRestoreSource = ev.restoreSource ?: cur.uninstallRestoreSource,
+                            uninstallCleanupSummary = ev.cleanupSummary ?: cur.uninstallCleanupSummary,
+                            uninstallDone = ev.completed,
+                            snackbarMessage = ev.error ?: cur.snackbarMessage,
+                        )
+                    }
+                }
+                repository.invalidatePartitionHashCache()
+                if (_uiState.value.uninstallDone) {
+                    _uiState.update {
+                        it.copy(
+                            rawKeyInput = "",
+                            patchSecretsReady = false,
+                            patchKeyFileName = null,
+                            bootSlotInfo = _uiState.value.bootSlotInfo?.copy(
+                                isPatched = false,
+                                hasStockBackup = false,
+                                backupPath = "",
+                                backupSha256 = "",
+                                bootInspectState = com.phaseroot.manager.util.BootInspectState.UNPATCHED,
+                            ),
+                            snackbarMessage = "原厂 boot 已恢复并通过校验，请立即重启设备",
+                        )
+                    }
+                }
+            } catch (t: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        uninstallError = t.message ?: "彻底卸载失败",
+                        uninstallLogs = it.uninstallLogs + "失败: ${t.message ?: t.javaClass.simpleName}",
+                        snackbarMessage = t.message ?: "彻底卸载失败",
+                    )
+                }
+            } finally {
+                _uiState.update { it.copy(isUninstalling = false) }
+            }
+        }
     }
 
     fun dismissSetupSheet() {

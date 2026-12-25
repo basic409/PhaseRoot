@@ -400,6 +400,10 @@ private fun AnimatedTabContent(
                             PhaseRootTab.SETTINGS -> SettingsScreen(
                                 viewModel = settingsVm,
                                 isExpandedWidth = isExpandedWidth,
+                                onOpenUninstall = {
+                                    onSelectTab(PhaseRootTab.HOME)
+                                    homeVm.openUninstallSheet()
+                                },
                             )
                         }
                     }

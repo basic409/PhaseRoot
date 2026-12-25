@@ -672,6 +672,11 @@ fun HomeScreen(
             onCancelRestoreStockBoot = viewModel::cancelRestoreStockBoot,
             onSwitchToConnect = viewModel::switchDirectFlashToConnect,
             onDismiss = viewModel::dismissDirectFlashSheet,
+            onToggleUninstallCleanForeign = viewModel::setUninstallCleanForeign,
+            onPickUninstallStockImage = viewModel::pickUninstallStockImage,
+            onClearUninstallCustomStock = viewModel::clearUninstallCustomStockImage,
+            onStartCompleteUninstall = viewModel::startCompleteUninstall,
+            onRebootAfterUninstall = viewModel::openPowerSheetFromFlash,
         )
     }
 
