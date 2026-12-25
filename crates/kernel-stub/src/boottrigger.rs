@@ -403,55 +403,6 @@ pub(crate) unsafe fn note_su_emulation(cfg: &shared_abi::PatchConfig, saved_x18:
     };
 }
 
-/// Audit trail: records one privacy-confinement decision (class 1 = /proc/<pid>, class 2 = raw fb).
-#[cfg(target_arch = "aarch64")]
-pub(crate) unsafe fn note_sve_confine(
-    cfg: &shared_abi::PatchConfig,
-    saved_x18: u64,
-    uid: u32,
-    class: u32,
-) {
-    let Some(base) = handshake::stub_kernel_base(cfg) else {
-        return;
-    };
-    if !AUDIT {
-        return;
-    }
-    if class == 3 {
-        unsafe {
-            klog(
-                cfg,
-                base,
-                saved_x18,
-                b"access: observation tool denied uid=%d\0",
-                uid as i64,
-            )
-        };
-        return;
-    }
-    if class == 1 {
-        unsafe {
-            klog(
-                cfg,
-                base,
-                saved_x18,
-                b"access: proc denied uid=%d\0",
-                uid as i64,
-            )
-        };
-    } else {
-        unsafe {
-            klog(
-                cfg,
-                base,
-                saved_x18,
-                b"access: raw fb denied uid=%d\0",
-                uid as i64,
-            )
-        };
-    }
-}
-
 /// Returns whether the su-channel allowlist still holds no UIDs (this boot has not replayed).
 ///
 /// The empty table is the boot trigger's idempotence key: replay runs only while every slot is 0,

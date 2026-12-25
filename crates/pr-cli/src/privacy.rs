@@ -17,11 +17,13 @@ use std::process::Command;
 /// `MANAGE_EXTERNAL_STORAGE` and `LEGACY_STORAGE` are included because broad external-storage access is the
 /// one cross-application data channel SELinux does not close: a scoped app still cannot read another app
 /// private directory, but an app holding broad storage access can read another app external files.
-const DENIED_OPS: [&str; 4] = [
+const DENIED_OPS: [&str; 6] = [
     "PROJECT_MEDIA",
     "READ_CLIPBOARD",
     "MANAGE_EXTERNAL_STORAGE",
     "LEGACY_STORAGE",
+    "GET_USAGE_STATS",
+    "LOADER_USAGE_STATS",
 ];
 
 /// Secure settings whose component lists grant cross-application observation.
@@ -107,28 +109,35 @@ pub fn list_contains_package(list: &str, pkg: &str) -> bool {
 
 /// Pure: read the mode out of appops get output.
 ///
-/// Two shapes exist: an op that was never set prints only `Default mode: <mode>`, while an op that has
-/// an explicit mode prints `<OP>: <mode>`. Both are accepted, and the first mode word wins.
+/// Shapes accepted:
+/// - `Default mode: <mode>`
+/// - `<OP>: <mode>`
+/// - `Uid mode: <OP>: <mode>` (Android/OEM wrapper output)
+///
+/// The last matching mode on a line wins so wrapper prefixes do not hide the
+/// actual mode.
 pub fn parse_appops_mode(text: &str) -> Option<String> {
     const MODES: [&str; 6] = ["allow", "deny", "ignore", "default", "foreground", "ask"];
+    let mut found: Option<String> = None;
     for line in text.lines() {
         let line = line.trim();
-        let Some((_, rest)) = line.split_once(':') else {
-            continue;
-        };
-        let mode = rest
-            .split(';')
-            .next()
-            .unwrap_or(rest)
-            .split_whitespace()
-            .next()
-            .unwrap_or("")
-            .trim();
-        if MODES.contains(&mode) {
-            return Some(mode.to_string());
+        let mut cursor = line;
+        while let Some((_, rest)) = cursor.split_once(':') {
+            let candidate = rest
+                .split(';')
+                .next()
+                .unwrap_or(rest)
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim();
+            if MODES.contains(&candidate) {
+                found = Some(candidate.to_string());
+            }
+            cursor = rest;
         }
     }
-    None
+    found
 }
 
 /// Whether an observed mode means "not granted".
@@ -348,7 +357,9 @@ fn verify_and_extract_snapshot_lines(snap: &str) -> Result<Vec<&str>, String> {
     Ok(body_lines.to_vec())
 }
 
-/// Restores the snapshot taken by apply. A missing snapshot is an error, never a silent no-op.
+/// Restores the snapshot taken by apply. A missing snapshot is treated as an
+/// idempotent no-op (nothing was applied for this UID); corrupt/tampered
+/// snapshots remain hard errors.
 pub fn revert(uid: u32, state_dir: &str) -> Result<String, String> {
     revert_with(&RealPlatformTools, uid, state_dir)
 }
@@ -356,6 +367,9 @@ pub fn revert(uid: u32, state_dir: &str) -> Result<String, String> {
 pub fn revert_with(tools: &dyn PlatformTools, uid: u32, state_dir: &str) -> Result<String, String> {
     let _lock = lock_uid_privacy(state_dir, uid)?;
     let path = backup_path(state_dir, uid);
+    if !std::path::Path::new(&path).exists() {
+        return Ok(render_with_retention(uid, &[], &path, &[], false));
+    }
     let snap = {
         #[cfg(unix)]
         {
@@ -763,7 +777,23 @@ mod tests {
             parse_appops_mode("Default mode: deny").as_deref(),
             Some("deny")
         );
+        assert_eq!(
+            parse_appops_mode("Uid mode: LEGACY_STORAGE: ignore").as_deref(),
+            Some("ignore")
+        );
         assert_eq!(parse_appops_mode("garbage"), None);
+    }
+
+    #[test]
+    fn revert_without_snapshot_is_idempotent() {
+        let dir = std::env::temp_dir().join(format!("pr-priv-nosnap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tools = MockTools::new();
+        let rep = revert_with(&tools, 10320, &dir.to_string_lossy()).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&rep).unwrap();
+        assert_eq!(parsed["snapshot_retained"], false);
+        assert_eq!(parsed["unconfirmed"], 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     struct MockTools {

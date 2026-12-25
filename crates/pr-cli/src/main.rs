@@ -20,7 +20,7 @@ use std::process::ExitCode;
 
 mod apk_sig;
 mod authorization;
-mod boot_flash;
+pub(crate) mod boot_flash;
 mod bridge;
 #[allow(dead_code)]
 mod client;
@@ -114,7 +114,7 @@ fn usage_text() -> String {
          daemon   start|stop|status\n\
          policy   list|allow|deny|revoke|check|flush\n\
          mod      list|install|remove|run|stop|status|logs|boot-stage|selftest|inspect|foreign-list|runtime-version|sync-avc\n\
-         boot     install-hooks|status|slot-info|dump|flash|restore|find-ksu-backup|reboot
+         boot     install-hooks|status|slot-info|dump|flash|restore|find-ksu-backup|repair-keystore|prepare-stock|reboot
          migrate  scan|clean --yes|keep [--root DIR]
 device   profile [--root DIR] [--state DIR]\n\
          sve      install|status|verify|tables|feed|clean|reconcile\n\
@@ -838,7 +838,7 @@ where
     out
 }
 
-/// prctl sve install: installs the emulation entry (content + mode + label + shim).
+/// prctl sve install: installs the emulation entry (content + mode + label). Legacy shim wrappers are retired.
 ///
 /// Deliberately not wrapped in elevation: the emulation entry grants nothing, and the install only needs the
 /// privileges of whoever runs it (root in practice, because it relabels the file).
@@ -1348,10 +1348,7 @@ fn cmd_sve(args: &[String]) -> CmdResult {
             let dir = state_dir(args);
             let entry_ready = Path::new(sve::DEFAULT_SVE).is_file();
             let view_ready = Path::new(sve::DEFAULT_ROOT_TREE).is_dir();
-            if !entry_ready
-                || !view_ready
-                || !Path::new(sve::DEFAULT_SHIM_DIR).join("dumpsys").is_file()
-            {
+            if !entry_ready || !view_ready {
                 let src = take_opt(args, "--bin")
                     .or_else(|| take_opt(args, "--src"))
                     .unwrap_or_else(|| dir.join("bin").join("pr-sve").display().to_string());
@@ -1587,7 +1584,7 @@ fn cmd_sve(args: &[String]) -> CmdResult {
             Ok(())
         }),
         _ => Err(
-            "expected: sve list|enable|disable | sve install [--bin PATH] [--entry-path PATH] [--shim-dir DIR] [--no-shim] [--root-tree DIR] [--view-src DIR] [--state DIR] | sve status [--state DIR] [--entry-path PATH] [--root-tree DIR] | sve verify [--state DIR] [--entry-path PATH] [--root-tree DIR] [--declare-unprobed UID,UID] | sve tables | sve feed|clean|reconcile --uid N"
+            "expected: sve list|enable|disable | sve install [--bin PATH] [--entry-path PATH] [--root-tree DIR] [--view-src DIR] [--state DIR] (deprecated no-op: --shim-dir/--no-shim) | sve status [--state DIR] [--entry-path PATH] [--root-tree DIR] | sve verify [--state DIR] [--entry-path PATH] [--root-tree DIR] [--declare-unprobed UID,UID] | sve tables | sve feed|clean|reconcile --uid N"
                 .into(),
         ),
     }
@@ -2554,6 +2551,9 @@ fn cmd_service(args: &[String]) -> CmdResult {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
     {
         return Err(format!("invalid service name: {name}"));
+    }
+    if name == "keystore2" || name == "keystore" {
+        let _ = boot_flash::repair_keystore_dir();
     }
     let old_procs = find_service_procs(name);
     let old_pids: Vec<i32> = old_procs.iter().map(|p| p.pid).collect();
@@ -3807,6 +3807,8 @@ fn boot_inner(args: &[String]) -> CmdResult {
         "flash" => boot_flash::cmd_flash(args),
         "restore" => boot_flash::cmd_restore(args),
         "find-ksu-backup" => boot_flash::cmd_find_ksu_backup(args),
+        "repair-keystore" => boot_flash::cmd_repair_keystore(args),
+        "prepare-stock" => boot_flash::cmd_prepare_stock(args),
         "reboot" => boot_flash::cmd_reboot(args),
         other => Err(format!("unknown boot subcommand: {other}")),
     }
@@ -4463,6 +4465,7 @@ fn render_boot_sh(exe: &Path, dir: &Path) -> String {
             // everyone (even root), and the kernel cannot repair it from inside.
             "run_log \"$E\" entry repair --entry /data/local/tmp/.pr_su\n",
             "run_log \"$E\" entry repair --entry /data/local/tmp/.pr_sve\n",
+            "run_log \"$E\" boot repair-keystore\n",
             "S=\"\"\n",
             "for c in \"$D/bin/secrets\" \"$D/secrets\"; do\n",
             "  [ -f \"$c\" ] && S=\"$c\" && break\n",
@@ -5111,6 +5114,10 @@ mod tests {
             script.contains("entry repair --entry /data/local/tmp/.pr_su")
                 && script.contains("entry repair --entry /data/local/tmp/.pr_sve"),
             "must self-heal both the real and emulation entry execute bits"
+        );
+        assert!(
+            script.contains("boot repair-keystore"),
+            "must repair keystore sqlite ownership and MCS labels before starting modules"
         );
         assert!(
             script.contains("while [ \"$i\" -lt 3 ]"),

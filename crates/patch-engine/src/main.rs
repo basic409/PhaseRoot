@@ -1292,11 +1292,6 @@ fn cmd_patch(args: &[String]) -> CmdResult {
             hook_offs.stub_vfs_ioctl,
             hook_offs.orig_vfs_ioctl,
         ),
-        (
-            "ksys_mmap_pgoff",
-            hook_offs.stub_mmap_pgoff,
-            hook_offs.orig_mmap_pgoff,
-        ),
     ] {
         if stub_off == 0 || orig_off == 0 {
             eprintln!(

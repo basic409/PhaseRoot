@@ -755,6 +755,18 @@ fn flash_verified(
                 .map_err(|e| format!("write device: {e}"))?;
             remaining -= n as u64;
         }
+        // Zero-fill [actual_len, part_size) so a shorter image never leaves stale AVB footers,
+        // stale vbmeta blocks, or previous kernel bytes behind on the partition.
+        if actual_len < part_size {
+            buf.fill(0);
+            let mut tail_left = part_size - actual_len;
+            while tail_left > 0 {
+                let want = tail_left.min(buf.len() as u64) as usize;
+                dev.write_all(&buf[..want])
+                    .map_err(|e| format!("zero-fill partition tail: {e}"))?;
+                tail_left -= want as u64;
+            }
+        }
         dev.sync_all().map_err(|e| format!("sync device: {e}"))?;
         #[cfg(unix)]
         {
@@ -927,6 +939,12 @@ pub fn cmd_restore(args: &[String]) -> Result<(), String> {
         backup_arg.as_deref(),
         expect_sha_arg.as_deref(),
     )?;
+    // Repair any root-owned / foreign-MCS keystore SQLite files before restoring stock boot:
+    // stock keystore2 (uid 1017, u:r:keystore:s0) has neither CAP_DAC_OVERRIDE nor trusted AVC.
+    let _ = repair_keystore_dir();
+    if matches!(kind, PartitionKind::Boot) {
+        remove_plain_file_best_effort(Path::new("/metadata/vendor-helper/vold.rc"));
+    }
     let (slot, resolved, bytes, sha, backup_path) = flash_verified(
         kind,
         &src,
@@ -1078,6 +1096,294 @@ pub fn cmd_find_ksu_backup(args: &[String]) -> Result<(), String> {
             println!("{{\"found\":false,\"reason\":\"validation_or_sha1_mismatch\"}}");
         }
     }
+    Ok(())
+}
+
+fn remove_plain_file_best_effort(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() || meta.file_type().is_symlink() => {
+            fs::remove_file(path).is_ok()
+        }
+        _ => false,
+    }
+}
+
+/// Summary of keystore SQLite ownership/mode/SELinux label repairs.
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+pub struct KeystoreRepairReport {
+    pub checked: usize,
+    pub repaired_owner: usize,
+    pub repaired_mode: usize,
+    pub repaired_label: usize,
+}
+
+impl KeystoreRepairReport {
+    pub fn to_json(&self) -> String {
+        format!(
+            "{{\"checked\":{},\"repaired_owner\":{},\"repaired_mode\":{},\"repaired_label\":{}}}",
+            self.checked, self.repaired_owner, self.repaired_mode, self.repaired_label
+        )
+    }
+}
+
+/// Default SELinux context of keystore2's database directory and files.
+const DEFAULT_KEYSTORE_LABEL: &[u8] = b"u:object_r:keystore_data_file:s0";
+
+/// Strips MCS categories (`:c...` suffix after `:s0`) and trailing NULs from a SELinux context,
+/// falling back to `u:object_r:keystore_data_file:s0` when the input is empty or lacks `:s0`.
+///
+/// The returned byte vector is NUL-terminated for kernel `security.selinux` xattr consumers.
+fn strip_selinux_mcs(label: &[u8]) -> Vec<u8> {
+    let trimmed = &label[..label.iter().position(|&b| b == 0).unwrap_or(label.len())];
+    let base = if let Some(pos) = trimmed.windows(3).position(|w| w == b":s0") {
+        &trimmed[..pos + 3]
+    } else {
+        DEFAULT_KEYSTORE_LABEL
+    };
+    let mut out = base.to_vec();
+    out.push(0);
+    out
+}
+
+/// Normalizes a raw `security.selinux` xattr for comparison (trims trailing NULs, appends one NUL)
+/// without stripping MCS categories so contaminated categories are still detected.
+fn normalize_raw_selinux_xattr(raw: &[u8]) -> Vec<u8> {
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    let mut out = raw[..end].to_vec();
+    out.push(0);
+    out
+}
+
+#[cfg(unix)]
+fn read_selinux_label_fd(fd: libc::c_int) -> Option<Vec<u8>> {
+    let name = b"security.selinux\0";
+    let mut buf = [0u8; 256];
+    let n = unsafe {
+        libc::fgetxattr(
+            fd,
+            name.as_ptr() as *const libc::c_char,
+            buf.as_mut_ptr() as *mut libc::c_void,
+            buf.len(),
+        )
+    };
+    if n <= 0 {
+        return None;
+    }
+    Some(normalize_raw_selinux_xattr(&buf[..n as usize]))
+}
+
+#[cfg(unix)]
+fn read_selinux_label_path(path: &Path) -> Option<Vec<u8>> {
+    use std::os::unix::ffi::OsStrExt;
+    let cpath = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let name = b"security.selinux\0";
+    let mut buf = [0u8; 256];
+    let n = unsafe {
+        libc::getxattr(
+            cpath.as_ptr(),
+            name.as_ptr() as *const libc::c_char,
+            buf.as_mut_ptr() as *mut libc::c_void,
+            buf.len(),
+        )
+    };
+    if n <= 0 {
+        return None;
+    }
+    Some(strip_selinux_mcs(&buf[..n as usize]))
+}
+
+/// Repairs `/data/misc/keystore/{persistent,perboot}.sqlite*` so stock `keystore2` can open them.
+///
+/// Only touches files when the directory itself is owned by a non-root keystore uid (1017 on
+/// Android), preserving ownership when keystore is not present or the directory belongs to root.
+pub fn repair_keystore_dir() -> Result<KeystoreRepairReport, String> {
+    repair_keystore_dir_at(Path::new("/data/misc/keystore"), None)
+}
+
+pub fn repair_keystore_dir_at(
+    dir: &Path,
+    override_owner: Option<(u32, u32)>,
+) -> Result<KeystoreRepairReport, String> {
+    let meta = match fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(KeystoreRepairReport::default())
+        }
+        Err(e) => return Err(format!("stat {}: {e}", dir.display())),
+    };
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return Err(format!("{} is not a regular directory", dir.display()));
+    }
+    #[cfg(unix)]
+    let (exp_uid, exp_gid) = {
+        use std::os::unix::fs::MetadataExt;
+        override_owner.unwrap_or((meta.uid(), meta.gid()))
+    };
+    #[cfg(not(unix))]
+    let exp_uid = override_owner.map_or(1017, |o| o.0);
+    if exp_uid == 0 {
+        return Ok(KeystoreRepairReport::default());
+    }
+
+    #[cfg(unix)]
+    let expected_label = {
+        let mut lbl = read_selinux_label_path(dir).unwrap_or_else(|| {
+            let mut v = DEFAULT_KEYSTORE_LABEL.to_vec();
+            v.push(0);
+            v
+        });
+        if lbl.last() != Some(&0) {
+            lbl.push(0);
+        }
+        lbl
+    };
+
+    let mut report = KeystoreRepairReport::default();
+    let entries = fs::read_dir(dir).map_err(|e| format!("readdir {}: {e}", dir.display()))?;
+    for entry in entries {
+        let Ok(entry) = entry else { continue };
+        let name = entry.file_name();
+        let name_bytes = name.to_string_lossy();
+        if !name_bytes.starts_with("persistent.sqlite") && !name_bytes.starts_with("perboot.sqlite")
+        {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(lmeta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !lmeta.is_file() || lmeta.file_type().is_symlink() {
+            continue;
+        }
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        }
+        let Ok(file) = opts.open(&path) else {
+            continue;
+        };
+        let Ok(fmeta) = file.metadata() else {
+            continue;
+        };
+        if !fmeta.is_file() {
+            continue;
+        }
+        report.checked += 1;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let fd = std::os::unix::io::AsRawFd::as_raw_fd(&file);
+            if (fmeta.uid() != exp_uid || fmeta.gid() != exp_gid)
+                && unsafe { libc::fchown(fd, exp_uid, exp_gid) } == 0
+            {
+                report.repaired_owner += 1;
+            }
+            if fmeta.mode() & 0o600 != 0o600
+                && unsafe { libc::fchmod(fd, (fmeta.mode() & 0o777) | 0o600) } == 0
+            {
+                report.repaired_mode += 1;
+            }
+            if let Some(cur_lbl) = read_selinux_label_fd(fd) {
+                if cur_lbl != expected_label {
+                    let name_c = b"security.selinux\0";
+                    if unsafe {
+                        libc::fsetxattr(
+                            fd,
+                            name_c.as_ptr() as *const libc::c_char,
+                            expected_label.as_ptr() as *const libc::c_void,
+                            expected_label.len(),
+                            0,
+                        )
+                    } == 0
+                    {
+                        report.repaired_label += 1;
+                    }
+                }
+            }
+        }
+    }
+    Ok(report)
+}
+
+/// `prctl boot repair-keystore`: repairs keystore DB ownership, permissions, and SELinux context.
+pub fn cmd_repair_keystore(_args: &[String]) -> Result<(), String> {
+    let rep = repair_keystore_dir()?;
+    println!("{}", rep.to_json());
+    Ok(())
+}
+
+/// `prctl boot prepare-stock [--state DIR]`: cleans PhaseRoot staged hooks/props/privacy and
+/// restores keystore DB metadata before flashing or booting stock `boot.img`.
+pub fn cmd_prepare_stock(args: &[String]) -> Result<(), String> {
+    let (rep, repair_err) = match repair_keystore_dir() {
+        Ok(r) => (r, None),
+        Err(e) => (KeystoreRepairReport::default(), Some(e)),
+    };
+    let state = crate::state_dir(args);
+    let state_str = state.to_string_lossy().into_owned();
+
+    let files_to_remove = [
+        PathBuf::from("/metadata/vendor-helper/vold.rc"),
+        PathBuf::from("/data/misc/keystore/.teesim-ctl"),
+        PathBuf::from("/data/local/tmp/.pr_su"),
+        PathBuf::from("/data/local/tmp/.pr_su.fingerprint"),
+        PathBuf::from("/data/local/tmp/.pr_sve"),
+        PathBuf::from("/data/adb/phaseroot/phaseroot.rc"),
+        state.join("boot-props.conf"),
+        state.join("init.rc"),
+    ];
+    let mut removed_files = 0usize;
+    for p in &files_to_remove {
+        if remove_plain_file_best_effort(p) {
+            removed_files += 1;
+        }
+    }
+    let dir_to_remove = "/data/misc/keystore/.teesim";
+    if let Ok(m) = fs::symlink_metadata(dir_to_remove) {
+        if m.is_dir() && !m.file_type().is_symlink() && fs::remove_dir_all(dir_to_remove).is_ok() {
+            removed_files += 1;
+        }
+    }
+    if let Ok(m) = fs::symlink_metadata("/data/local/tmp/.pr_sve_view") {
+        if m.is_dir()
+            && !m.file_type().is_symlink()
+            && fs::remove_dir_all("/data/local/tmp/.pr_sve_view").is_ok()
+        {
+            removed_files += 1;
+        }
+    }
+
+    let mut privacy_reverted = 0usize;
+    let mut privacy_failed = 0usize;
+    if let Ok(entries) = fs::read_dir(state.join("privacy")) {
+        let mut uids: Vec<u32> = entries
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter_map(|n| crate::privacy::parse_state_uid(&n))
+            .collect();
+        uids.sort_unstable();
+        uids.dedup();
+        for uid in uids {
+            match crate::privacy::revert(uid, &state_str) {
+                Ok(_) => privacy_reverted += 1,
+                Err(_) => privacy_failed += 1,
+            }
+        }
+    }
+
+    println!(
+        "{{\"keystore\":{},\"keystore_error\":{},\"removed_artifacts\":{},\"privacy_reverted\":{},\"privacy_failed\":{}}}",
+        rep.to_json(),
+        repair_err
+            .as_ref()
+            .map_or_else(|| "null".to_string(), |e| format!("\"{}\"", json_escape(e))),
+        removed_files,
+        privacy_reverted,
+        privacy_failed
+    );
     Ok(())
 }
 
@@ -1303,6 +1609,76 @@ mod tests {
         assert_eq!(res.0, img.len() as u64);
         assert_eq!(fs::read(&out).unwrap(), img);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strip_selinux_mcs_drops_categories_and_handles_fallback() {
+        assert_eq!(
+            strip_selinux_mcs(b"u:object_r:keystore_data_file:s0:c123,c456\0"),
+            b"u:object_r:keystore_data_file:s0\0"
+        );
+        assert_eq!(strip_selinux_mcs(b"u:r:keystore:s0"), b"u:r:keystore:s0\0");
+        assert_eq!(
+            strip_selinux_mcs(b""),
+            b"u:object_r:keystore_data_file:s0\0"
+        );
+        assert_eq!(
+            strip_selinux_mcs(b"garbage-no-level"),
+            b"u:object_r:keystore_data_file:s0\0"
+        );
+        let mcs = b"u:object_r:keystore_data_file:s0:c1,c2\0";
+        assert_ne!(normalize_raw_selinux_xattr(mcs), strip_selinux_mcs(mcs));
+        assert_eq!(
+            normalize_raw_selinux_xattr(mcs),
+            b"u:object_r:keystore_data_file:s0:c1,c2\0"
+        );
+    }
+
+    #[test]
+    fn repair_keystore_dir_at_handles_missing_root_owned_and_selective_entries() {
+        let base = std::env::temp_dir().join(format!(
+            "pr-ks-repair-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let missing = base.join("missing");
+        let rep_missing = repair_keystore_dir_at(&missing, None).unwrap();
+        assert_eq!(rep_missing, KeystoreRepairReport::default());
+
+        let ks_dir = base.join("keystore");
+        fs::create_dir_all(&ks_dir).unwrap();
+        fs::write(ks_dir.join("persistent.sqlite"), b"db").unwrap();
+        fs::write(ks_dir.join("persistent.sqlite-wal"), b"wal").unwrap();
+        fs::write(ks_dir.join("other.sqlite"), b"other").unwrap();
+
+        // Root-owned directory (default on host): must skip without touching anything.
+        let rep_root = repair_keystore_dir_at(&ks_dir, Some((0, 0))).unwrap();
+        assert_eq!(rep_root, KeystoreRepairReport::default());
+
+        // Override to keystore owner: must visit only persistent/perboot SQLite regular files.
+        let rep_ks = repair_keystore_dir_at(&ks_dir, Some((1017, 1017))).unwrap();
+        assert_eq!(rep_ks.checked, 2);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            fs::set_permissions(
+                ks_dir.join("persistent.sqlite"),
+                fs::Permissions::from_mode(0o600),
+            )
+            .unwrap();
+            let st = fs::metadata(ks_dir.join("persistent.sqlite")).unwrap();
+            let target_uid = st.uid();
+            let target_gid = st.gid();
+            let rep2 = repair_keystore_dir_at(&ks_dir, Some((target_uid, target_gid))).unwrap();
+            assert!(rep2.checked >= 2);
+            assert_eq!(rep2.repaired_mode, 0);
+        }
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

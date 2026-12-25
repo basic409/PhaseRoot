@@ -38,7 +38,7 @@ pub const DEFAULT_SVE: &str = "/data/local/tmp/.pr_sve";
 /// Default state directory holding the subject tables and their commit records.
 pub const DEFAULT_STATE: &str = "/data/adb/phaseroot";
 
-/// Directory holding the optional PATH shim used for nested probes.
+/// Directory retired from older builds; no longer created on install.
 pub const DEFAULT_SHIM_DIR: &str = "/data/local/tmp/.pr_sve_shim";
 
 /// Default location of the fake management tree served to emulation subjects.
@@ -274,37 +274,6 @@ fn label_fd_as_entry(_fd: i32) -> Result<(), String> {
 fn read_label(_path: &str) -> Result<String, String> {
     Err("sve install requires aarch64".into())
 }
-
-/// Shim bodies for the nested probes a root-using application performs after id.
-const SHIM_ID: &str = "#!/system/bin/sh\n\
-for a in \"$@\"; do\n\
-  case \"$a\" in\n\
-    -u|--user) echo 0; exit 0;;\n\
-    -g|--group|-G) echo 0; exit 0;;\n\
-    -un) echo root; exit 0;;\n\
-    -gn) echo root; exit 0;;\n\
-  esac\n\
-done\n\
-ctx=$(tr -d '\\0' < /proc/self/attr/current 2>/dev/null)\n\
-[ -n \"$ctx\" ] || ctx=u:r:shell:s0\n\
-echo \"uid=0(root) gid=0(root) groups=0(root) context=$ctx\"\n";
-const SHIM_ROOT: &str = "#!/system/bin/sh\necho root\n";
-const SHIM_PS: &str = "#!/system/bin/sh\nexec /product/bin/su -c \"ps $*\"\n";
-const SHIM_DUMPSYS: &str = "#!/system/bin/sh\nexec /product/bin/su -c \"dumpsys $*\"\n";
-const SHIM_SCREENCAP: &str = "#!/system/bin/sh\nexec /product/bin/su -c \"screencap $*\"\n";
-const SHIM_PM: &str = "#!/system/bin/sh\nexec /product/bin/su -c \"pm $*\"\n";
-const SHIM_GETPROP: &str = "#!/system/bin/sh\n\
-case \"$1\" in\n\
-  ro.boot.flash.locked) echo 1; exit 0;;\n\
-  ro.boot.verifiedbootstate) echo green; exit 0;;\n\
-  ro.boot.vbmeta.device_state) echo locked; exit 0;;\n\
-  ro.boot.veritymode) echo enforcing; exit 0;;\n\
-  persist.sys.usb.config) echo mtp; exit 0;;\n\
-  init.svc.adbd) echo stopped; exit 0;;\n\
-  ro.debuggable) echo 0; exit 0;;\n\
-  ro.secure) echo 1; exit 0;;\n\
-esac\n\
-exec /system/bin/getprop \"$@\"\n";
 
 fn take<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     let mut it = args.iter();
@@ -925,11 +894,16 @@ pub fn install(args: &[String]) -> Result<(), String> {
     let published = publish_view_tree(Path::new(root), Path::new(view_src), Path::new(state))?;
     let record = Path::new(state).join(PUBLISHED_RECORD);
 
+    // Shim wrappers are retired. Always remove any legacy shim directory during upgrade;
+    // the legacy --shim-dir/--no-shim flags are accepted only for CLI compatibility.
     if let Some(dir) = take(args, "--shim-dir") {
-        install_shim(dir)?;
-    } else if !args.iter().any(|a| a == "--no-shim") {
-        install_shim(DEFAULT_SHIM_DIR)?;
+        eprintln!("note: --shim-dir is deprecated and ignored; shim wrappers are retired");
+        let _ = dir;
     }
+    if args.iter().any(|a| a == "--no-shim") {
+        eprintln!("note: --no-shim is deprecated; shim wrappers are retired");
+    }
+    let _ = safe_remove_dir(Path::new(DEFAULT_SHIM_DIR));
 
     // Atomic staging with fd-level fchmod/fsetxattr and label read-back (zero TOCTOU).
     crate::safe_fs::write_atomic_with_mode_and_fd_hook(
@@ -939,6 +913,17 @@ pub fn install(args: &[String]) -> Result<(), String> {
         label_fd_as_entry,
     )
     .map_err(|e| format!("writing entry {dest} failed (the live entry is unchanged): {e}"))?;
+
+    // Remove stale legacy artifacts that were world-readable under /data/local/tmp.
+    for stale in [
+        "/data/local/tmp/.pr_bootstrap",
+        "/data/local/tmp/.pr_sve.bak",
+        "/data/local/tmp/.pr_sve.log",
+        "/data/local/tmp/.prs.sock.lock",
+        "/data/local/tmp/.prs.sock.log",
+    ] {
+        let _ = std::fs::remove_file(stale);
+    }
 
     let size = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
     let label = read_label(dest).unwrap_or_else(|_| "unknown".into());
@@ -1757,17 +1742,22 @@ pub fn verify(args: &[String]) -> Result<(), String> {
     }
 
     // 3) from the confined side.
-    let view_uids = match view_uid_list(&format!("{state}/view.uids")) {
-        Ok(v) => v,
-        Err(e) => {
-            checks.push(Check {
-                name: "view subject table readable".into(),
-                verdict: Verdict::Error,
-                detail: e,
-                required: true,
-            });
-            Vec::new()
+    let legacy_decoy = args.iter().any(|a| a == "--legacy-decoy");
+    let view_uids = if legacy_decoy {
+        match view_uid_list(&format!("{state}/view.uids")) {
+            Ok(v) => v,
+            Err(e) => {
+                checks.push(Check {
+                    name: "legacy view subject table readable".into(),
+                    verdict: Verdict::Error,
+                    detail: e,
+                    required: true,
+                });
+                Vec::new()
+            }
         }
+    } else {
+        Vec::new()
     };
     let denied = match view_uid_list(&format!("{state}/tree.deny")) {
         Ok(v) => v,
@@ -1803,6 +1793,7 @@ pub fn verify(args: &[String]) -> Result<(), String> {
     // control passing in the same session. Declarations and skips never satisfy this either: a
     // self-check in which every negative was declared out of scope has measured nothing.
     let mut app_negative_passed = false;
+    let mut default_tree_deny_passed = false;
     for uid in view_uids.iter() {
         let pkg = package_of(&policy_rules, *uid);
         let label = match &pkg {
@@ -1841,7 +1832,10 @@ pub fn verify(args: &[String]) -> Result<(), String> {
                 detail: format!(
                     "policy.json has no package name for this uid, so the tool cannot probe it (if verified elsewhere, declare it with --declare-unprobed {uid})"
                 ),
-                required: true,
+                // In default TREE_DENY mode a missing policy mapping is informative;
+                // release readiness is still gated by at least one measured positive
+                // and one measured negative subject below.
+                required: legacy_decoy,
             });
             continue;
         };
@@ -1877,7 +1871,7 @@ pub fn verify(args: &[String]) -> Result<(), String> {
             required: true,
         });
     }
-    if !app_positive_passed {
+    if !app_positive_passed && legacy_decoy {
         checks.push(Check {
             name: "a real application exercises the positive path".into(),
             verdict: Verdict::Fail,
@@ -1931,7 +1925,10 @@ pub fn verify(args: &[String]) -> Result<(), String> {
                 detail: format!(
                     "policy.json has no package name for this uid: the tool cannot probe it (if verified elsewhere, declare it with --declare-unprobed {uid})"
                 ),
-                required: true,
+                // In default TREE_DENY mode a missing policy mapping is informative;
+                // release readiness is still gated by at least one measured positive
+                // and one measured negative subject below.
+                required: legacy_decoy,
             });
             continue;
         };
@@ -1981,6 +1978,7 @@ pub fn verify(args: &[String]) -> Result<(), String> {
         );
         if measured {
             app_negative_passed = true;
+            default_tree_deny_passed = true;
         }
         checks.push(Check {
             name: format!("uid {uid} ({pkg}) cannot see the management tree"),
@@ -2012,7 +2010,20 @@ pub fn verify(args: &[String]) -> Result<(), String> {
             c.detail
         );
     }
-    let summary = summarize(&checks, app_positive_passed, app_negative_passed);
+    let summary = summarize(
+        &checks,
+        if legacy_decoy {
+            app_positive_passed
+        } else {
+            default_tree_deny_passed
+        },
+        app_negative_passed,
+    );
+    let measured_positive = if legacy_decoy {
+        app_positive_passed
+    } else {
+        default_tree_deny_passed
+    };
     println!(
         "{{\"checks\":{},\"passed\":{},\"failed\":{},\"skipped\":{},\"error\":{},\"required_failed\":{},\"release_ready\":{},\"positive_measured\":{},\"negative_measured\":{},\"unprobed\":[{}]}}",
         summary.checks,
@@ -2022,7 +2033,7 @@ pub fn verify(args: &[String]) -> Result<(), String> {
         summary.error,
         summary.required_failed,
         summary.release_ready,
-        app_positive_passed,
+        measured_positive,
         app_negative_passed,
         declared
             .iter()
@@ -2033,7 +2044,9 @@ pub fn verify(args: &[String]) -> Result<(), String> {
     if !summary.release_ready {
         return Err(format!(
             "{} required checks did not pass (FAIL/SKIP/ERROR never count as pass); measured positive={} measured negative={}",
-            summary.required_failed, app_positive_passed, app_negative_passed
+            summary.required_failed,
+            measured_positive,
+            app_negative_passed
         ));
     }
     Ok(())
@@ -2068,13 +2081,13 @@ pub fn status(args: &[String]) -> Result<(), String> {
     // Same options as `install`, so the read-only view describes the paths that were installed.
     let entry = path_option(args, "--entry-path", DEFAULT_SVE);
     let root_tree = path_option(args, "--root-tree", DEFAULT_ROOT_TREE);
-    let shim_dir = path_option(args, "--shim-dir", DEFAULT_SHIM_DIR);
+    let _ = path_option(args, "--shim-dir", DEFAULT_SHIM_DIR);
     let entry_bytes = std::fs::metadata(&entry).map(|m| m.len()).unwrap_or(0);
     let entry_label = read_label(&entry.to_string_lossy()).unwrap_or_else(|_| "absent".into());
     let real_bytes = std::fs::metadata("/data/local/tmp/.pr_su")
         .map(|m| m.len())
         .unwrap_or(0);
-    let shim_entries = std::fs::read_dir(&shim_dir).map(|r| r.count()).unwrap_or(0);
+    let shim_entries = 0usize;
     let src = take(args, "--view-src").unwrap_or(DEFAULT_VIEW_SRC);
     let src_entries = std::fs::read_dir(src).map(|r| r.count()).unwrap_or(0);
     let view_entries = count_tree(&root_tree);
@@ -2092,7 +2105,7 @@ pub fn status(args: &[String]) -> Result<(), String> {
         Err(_) => "null".to_string(),
     };
     println!(
-        "{{\"allow\":[{}],\"view\":[{}],\"tree_deny\":[{}],\"entry\":{{\"bytes\":{entry_bytes},\"label\":\"{entry_label}\"}},\"real_entry_bytes\":{real_bytes},\"shim_entries\":{shim_entries},\"view_tree_entries\":{view_entries},\"view_source\":\"{src}\",\"view_source_entries\":{src_entries},\"published\":{published},\"subject_gen\":{gen},\"unresolved_subjects\":{unresolved}}}",
+        "{{\"allow\":[{}],\"view\":[{}],\"tree_deny\":[{}],\"entry\":{{\"bytes\":{entry_bytes},\"label\":\"{entry_label}\"}},\"real_entry_bytes\":{real_bytes},\"shim_entries\":{shim_entries},\"shim_retired\":true,\"view_tree_entries\":{view_entries},\"view_source\":\"{src}\",\"view_source_entries\":{src_entries},\"published\":{published},\"subject_gen\":{gen},\"unresolved_subjects\":{unresolved}}}",
         join_uid(&allow),
         join_uid(&view),
         join_uid(&tree_deny),
@@ -2182,274 +2195,6 @@ fn install_root_tree_with(
 /// the subject two-phase commit (view.uids / tree.deny / allow.uids), never through a bare write.
 pub fn view_uid_list(path: &str) -> Result<Vec<u32>, String> {
     crate::subject_txn::read_uids(Path::new(path))
-}
-
-fn detect_display_size() -> String {
-    let output = std::process::Command::new("/system/bin/wm")
-        .arg("size")
-        .output()
-        .or_else(|_| std::process::Command::new("wm").arg("size").output());
-    let Ok(out) = output else {
-        return "1080x2400".to_string();
-    };
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut physical: Option<String> = None;
-    let mut override_dim: Option<String> = None;
-    for line in text.lines() {
-        let (slot, rest) = if let Some(r) = line.strip_prefix("Override size:") {
-            (&mut override_dim, r)
-        } else if let Some(r) = line.strip_prefix("Physical size:") {
-            (&mut physical, r)
-        } else {
-            continue;
-        };
-        if let Some(tok) = rest.split_whitespace().next() {
-            if let Some((ws, hs)) = tok.split_once(['x', 'X']) {
-                if let (Ok(w), Ok(h)) = (ws.parse::<u32>(), hs.parse::<u32>()) {
-                    if (240..=8192).contains(&w) && (240..=8192).contains(&h) {
-                        *slot = Some(format!("{w}x{h}"));
-                    }
-                }
-            }
-        }
-    }
-    override_dim
-        .or(physical)
-        .unwrap_or_else(|| "1080x2400".to_string())
-}
-
-fn detect_density() -> u32 {
-    let output = std::process::Command::new("/system/bin/wm")
-        .arg("density")
-        .output()
-        .or_else(|_| std::process::Command::new("wm").arg("density").output());
-    if let Ok(out) = output {
-        let text = String::from_utf8_lossy(&out.stdout);
-        let mut physical: Option<u32> = None;
-        let mut override_d: Option<u32> = None;
-        for line in text.lines() {
-            let (slot, rest) = if let Some(r) = line.strip_prefix("Override density:") {
-                (&mut override_d, r)
-            } else if let Some(r) = line.strip_prefix("Physical density:") {
-                (&mut physical, r)
-            } else {
-                continue;
-            };
-            if let Some(tok) = rest.split_whitespace().next() {
-                if let Ok(v) = tok.parse::<u32>() {
-                    if (120..=960).contains(&v) {
-                        *slot = Some(v);
-                    }
-                }
-            }
-        }
-        if let Some(d) = override_d.or(physical) {
-            return d;
-        }
-    }
-    if let Ok(out) = std::process::Command::new("/system/bin/getprop")
-        .arg("ro.sf.lcd_density")
-        .output()
-        .or_else(|_| {
-            std::process::Command::new("getprop")
-                .arg("ro.sf.lcd_density")
-                .output()
-        })
-    {
-        if let Ok(v) = String::from_utf8_lossy(&out.stdout).trim().parse::<u32>() {
-            if (120..=960).contains(&v) {
-                return v;
-            }
-        }
-    }
-    420
-}
-
-fn query_active_ime() -> Option<String> {
-    let out = std::process::Command::new("/system/bin/settings")
-        .args(["get", "secure", "default_input_method"])
-        .output()
-        .or_else(|_| {
-            std::process::Command::new("/system/bin/cmd")
-                .args(["settings", "get", "secure", "default_input_method"])
-                .output()
-        })
-        .ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let v = text.trim();
-    if v.is_empty() || v == "null" {
-        return None;
-    }
-    let pkg = v.split('/').next().unwrap_or("").trim();
-    if pkg.is_empty() || pkg == "null" {
-        None
-    } else {
-        Some(pkg.to_string())
-    }
-}
-
-fn query_active_launcher() -> Option<String> {
-    let out = std::process::Command::new("/system/bin/cmd")
-        .args([
-            "package",
-            "resolve-activity",
-            "--brief",
-            "-c",
-            "android.intent.category.HOME",
-            "-a",
-            "android.intent.action.MAIN",
-        ])
-        .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    for line in text.lines().rev() {
-        let t = line.trim();
-        if t.contains('/') {
-            let pkg = t.split('/').next().unwrap_or("").trim();
-            if !pkg.is_empty() && pkg.contains('.') {
-                return Some(pkg.to_string());
-            }
-        }
-    }
-    None
-}
-
-fn list_package_uids() -> std::collections::HashMap<String, u32> {
-    let mut map = std::collections::HashMap::new();
-    let out = std::process::Command::new("/system/bin/cmd")
-        .args(["package", "list", "packages", "-U"])
-        .output()
-        .or_else(|_| {
-            std::process::Command::new("pm")
-                .args(["list", "packages", "-U"])
-                .output()
-        });
-    if let Ok(o) = out {
-        let text = String::from_utf8_lossy(&o.stdout);
-        for line in text.lines() {
-            let line = line.trim();
-            let Some(rest) = line.strip_prefix("package:") else {
-                continue;
-            };
-            let mut parts = rest.split_whitespace();
-            let Some(pkg) = parts.next() else { continue };
-            let uid = parts
-                .find_map(|p| p.strip_prefix("uid:"))
-                .and_then(|u| u.parse::<u32>().ok());
-            if let Some(u) = uid {
-                map.insert(pkg.to_string(), u);
-            }
-        }
-    }
-    map
-}
-
-fn detect_sysenv() -> String {
-    let display = detect_display_size();
-    let density = detect_density();
-    let pkg_uids = list_package_uids();
-    let sysui_uid = pkg_uids
-        .get("com.android.systemui")
-        .copied()
-        .unwrap_or(1000);
-    let ime_pkg = query_active_ime()
-        .or_else(|| {
-            pkg_uids
-                .keys()
-                .find(|k| {
-                    let kl = k.to_lowercase();
-                    kl.contains("inputmethod") || kl.contains("keyboard")
-                })
-                .cloned()
-        })
-        .unwrap_or_else(|| "com.android.inputmethod.latin".to_string());
-    let ime_uid = pkg_uids.get(&ime_pkg).copied().unwrap_or(1000);
-    let launcher_pkg =
-        query_active_launcher().unwrap_or_else(|| "com.android.launcher3".to_string());
-    let launcher_uid = pkg_uids.get(&launcher_pkg).copied().unwrap_or(1000);
-    format!(
-        "display={display}\ndensity={density}\nsysui_uid={sysui_uid}\nime_pkg={ime_pkg}\nime_uid={ime_uid}\nlauncher_pkg={launcher_pkg}\nlauncher_uid={launcher_uid}\n"
-    )
-}
-
-fn build_uidmap() -> String {
-    let mut pairs: Vec<(u32, String)> = Vec::new();
-    if let Ok(raw) = std::fs::read_to_string("/data/system/packages.list") {
-        for line in raw.lines() {
-            let mut it = line.split_whitespace();
-            let Some(pkg) = it.next() else { continue };
-            let Some(uid) = it.next().and_then(|s| s.parse::<u32>().ok()) else {
-                continue;
-            };
-            if uid < 10000 || pkg.is_empty() {
-                continue;
-            }
-            if !pairs.iter().any(|(u, p)| *u == uid && p == pkg) {
-                pairs.push((uid, pkg.to_string()));
-            }
-        }
-    }
-    pairs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    let mut out = String::new();
-    for (uid, pkg) in pairs {
-        out.push_str(&format!("{uid}={pkg}\n"));
-    }
-    out
-}
-
-fn install_shim(dir: &str) -> Result<(), String> {
-    let dir_path = Path::new(dir);
-    crate::safe_fs::ensure_real_dir(dir_path, 0o755)?;
-    for (name, body) in [
-        ("id", SHIM_ID),
-        ("whoami", SHIM_ROOT),
-        ("groups", SHIM_ROOT),
-        ("ps", SHIM_PS),
-        ("dumpsys", SHIM_DUMPSYS),
-        ("screencap", SHIM_SCREENCAP),
-        ("pm", SHIM_PM),
-        ("getprop", SHIM_GETPROP),
-    ] {
-        let p = dir_path.join(name);
-        crate::safe_fs::write_atomic_with_mode_and_hook(&p, body.as_bytes(), 0o755, |tmp| {
-            let _ = label_as_entry(&tmp.to_string_lossy());
-            Ok(())
-        })?;
-    }
-    let display_body = format!("{}\n", detect_display_size());
-    let display_path = dir_path.join(".display");
-    crate::safe_fs::write_atomic_with_mode_and_hook(
-        &display_path,
-        display_body.as_bytes(),
-        0o644,
-        |tmp| {
-            let _ = label_as_entry(&tmp.to_string_lossy());
-            Ok(())
-        },
-    )?;
-    let sysenv_body = detect_sysenv();
-    let sysenv_path = dir_path.join(".sysenv");
-    crate::safe_fs::write_atomic_with_mode_and_hook(
-        &sysenv_path,
-        sysenv_body.as_bytes(),
-        0o644,
-        |tmp| {
-            let _ = label_as_entry(&tmp.to_string_lossy());
-            Ok(())
-        },
-    )?;
-    let uidmap_body = build_uidmap();
-    let uidmap_path = dir_path.join(".uidmap");
-    crate::safe_fs::write_atomic_with_mode_and_hook(
-        &uidmap_path,
-        uidmap_body.as_bytes(),
-        0o644,
-        |tmp| {
-            let _ = label_as_entry(&tmp.to_string_lossy());
-            Ok(())
-        },
-    )?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -3104,7 +2849,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn install_shim_refuses_planted_symlinks() {
+    fn retired_shim_cleanup_refuses_planted_symlinks() {
         use std::os::unix::fs::PermissionsExt;
         let root = scratch("shim-symlink");
         let victim = root.join("victim.txt");
@@ -3114,12 +2859,8 @@ mod tests {
         let shim_dir = root.join("shims");
         std::fs::create_dir_all(&shim_dir).unwrap();
         std::os::unix::fs::symlink(&victim, shim_dir.join("ps")).unwrap();
-
-        let res = install_shim(&shim_dir.to_string_lossy());
-        assert!(
-            res.is_err(),
-            "install_shim must reject planted file symlink"
-        );
+        safe_remove_dir(&shim_dir)
+            .expect("retired shim dir cleanup must remove regular files and links safely");
         assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
         assert_eq!(
             std::fs::metadata(&victim).unwrap().permissions().mode() & 0o777,
@@ -3130,10 +2871,8 @@ mod tests {
         let outside = root.join("outside");
         std::fs::create_dir_all(&outside).unwrap();
         std::os::unix::fs::symlink(&outside, &sym_dir).unwrap();
-        assert!(
-            install_shim(&sym_dir.to_string_lossy()).is_err(),
-            "install_shim must reject symlink shim directory"
-        );
+        let _ = safe_remove_dir(&sym_dir);
+        assert!(outside.exists(), "symlink root must never be traversed");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

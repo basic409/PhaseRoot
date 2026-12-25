@@ -824,56 +824,6 @@ __orig_vfs_ioctl:
     .inst  0x14000000                  // b .
     .size  __orig_vfs_ioctl, . - __orig_vfs_ioctl
 
-    // `ksys_mmap_pgoff` entry hook (KGSL global memstore shadow isolation):
-    // Filters mmap offset 0xeffff000 (pgoff 0xeffff) for non-MAP_ANONYMOUS mappings.
-    // Rust denies unprivileged non-allowlisted callers with `-EPERM` matching stock
-    // `kgsl_mmap` when memstore shadow is unavailable.
-    .globl __stub_mmap_pgoff
-    .type  __stub_mmap_pgoff,%function
-    .p2align 4
-__stub_mmap_pgoff:
-    .inst  0xd503245f                  // bti c
-    tbnz   w3, #5, __orig_mmap_pgoff    // MAP_ANONYMOUS (0x20) -> fast pass-through
-    and    x9, x5, #0xfffffffffffff     // mask pgoff like kgsl_mmap
-    sub    x9, x9, #0xef, lsl #12       // 0xef000
-    cmp    x9, #0xfff                   // pgoff == 0xeffff (offset 0xeffff000)?
-    b.ne   __orig_mmap_pgoff
-    mrs    x16, daif
-    msr    daifset, #2
-    stp    x29, x30, [sp, #-16]!
-    mov    x29, sp
-    stp    x16, x18, [sp, #-16]!
-    stp    x0, x1, [sp, #-16]!
-    stp    x2, x3, [sp, #-16]!
-    stp    x4, x5, [sp, #-16]!
-    bl     rust_mmap_kgsl_shadow
-    cbz    x0, .Lmmap_orig
-    mov    x0, x1
-    add    sp, sp, #48
-    ldp    x16, x18, [sp], #16
-    ldp    x29, x30, [sp], #16
-    msr    daif, x16
-    ret
-.Lmmap_orig:
-    ldp    x4, x5, [sp], #16
-    ldp    x2, x3, [sp], #16
-    ldp    x0, x1, [sp], #16
-    ldp    x16, x18, [sp], #16
-    ldp    x29, x30, [sp], #16
-    msr    daif, x16
-    b      __orig_mmap_pgoff
-    .size  __stub_mmap_pgoff, . - __stub_mmap_pgoff
-
-    .globl __orig_mmap_pgoff
-    .type  __orig_mmap_pgoff,%function
-    .p2align 4
-__orig_mmap_pgoff:
-    .inst  0xd503245f                  // bti c
-    .inst  0xd503201f                  // nop
-    .inst  0xd503201f                  // nop
-    .inst  0x14000000                  // b .
-    .size  __orig_mmap_pgoff, . - __orig_mmap_pgoff
-
     // Entry hook dispatch for `__arm64_sys_init_module` / `__arm64_sys_finit_module`.
     // Plan produces `adr x10,#8; b stub`, so disassemble/emulate: stub does `bti c; adr x1, __orig_*;`
     // and Rust gets `x0=regs, x1=orig_va, x2=saved_x18`.

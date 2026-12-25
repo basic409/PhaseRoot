@@ -1272,91 +1272,24 @@ unsafe fn copy_user_bytes(
     rc == 0
 }
 
-/// Copies `src` to user memory via `__arch_copy_to_user` (PAN-safe, sleep-safe).
-#[cfg(target_arch = "aarch64")]
-#[inline(never)]
-unsafe fn copy_to_user_bytes(
-    cfg: &PatchConfig,
-    kernel_base: u64,
-    saved_x18: u64,
-    user_ptr: u64,
-    src: &[u8],
-) -> bool {
-    if user_ptr == 0 || (user_ptr & (1u64 << 55)) != 0 {
-        return false;
-    }
-    let Some(copy_fn) = cfg.symbol_va(SymSlot::ArchCopyToUser.index(), kernel_base) else {
-        return false;
-    };
-    extern "C" {
-        fn call_kernel(target: u64, saved_x18: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> i64;
-    }
-    let rc = unsafe {
-        call_kernel(
-            copy_fn,
-            saved_x18,
-            user_ptr,
-            src.as_ptr() as u64,
-            src.len() as u64,
-            0,
-        )
-    };
-    rc == 0
+/// Pure KGSL ownership-enforcement decision: only active SVE subjects (non-root, not
+/// allowlisted, and explicitly configured via tree-deny or emulation) participate.
+/// Ordinary apps, non-app UIDs, allowlisted apps, and unresolved states fail open to the
+/// stock KGSL driver path.
+#[inline]
+fn kgsl_subject_enforces(uid: u32, is_allowed: bool, tree_denied: bool, emulated: bool) -> bool {
+    uid >= 10000 && !is_allowed && (tree_denied || emulated)
 }
 
-/// Whether `uid` is an active SVE subject (non-root, not allowlisted, and explicitly configured
-/// for SVE via the tree-deny or emulation table). KGSL isolation and property/ioctl enforcement
-/// must apply only to these subjects, never to ordinary apps.
 #[cfg(target_arch = "aarch64")]
 #[inline]
 fn is_sve_subject(state: &protocol::State, uid: u32) -> bool {
-    uid >= 10000
-        && !state.is_uid_allowed(uid)
-        && (state.is_tree_denied(uid) || state.is_emulated_uid(uid))
-}
-
-/// `ksys_mmap_pgoff` guard for KGSL global memstore shadow offset (`0xeffff000`).
-///
-/// # Safety
-///
-/// Called only by `__stub_mmap_pgoff` at EL1.
-#[cfg(target_arch = "aarch64")]
-#[no_mangle]
-pub unsafe extern "C" fn rust_mmap_kgsl_shadow() -> HookOutcome {
-    let Some(cfg) = (unsafe { crate::config_snapshot() }) else {
-        return HookOutcome {
-            handled: 0,
-            value: 0,
-        };
-    };
-    let Some(uid) = current_uid(&cfg) else {
-        return HookOutcome {
-            handled: 0,
-            value: 0,
-        };
-    };
-    if uid < 10000 {
-        return HookOutcome {
-            handled: 0,
-            value: 0,
-        };
-    }
-    let Some((state, _kernel_base)) = (unsafe { crate::locate_live_state(&cfg) }) else {
-        return HookOutcome {
-            handled: 0,
-            value: 0,
-        };
-    };
-    if !is_sve_subject(state, uid) {
-        return HookOutcome {
-            handled: 0,
-            value: 0,
-        };
-    }
-    HookOutcome {
-        handled: 1,
-        value: -1,
-    }
+    kgsl_subject_enforces(
+        uid,
+        state.is_uid_allowed(uid),
+        state.is_tree_denied(uid),
+        state.is_emulated_uid(uid),
+    )
 }
 
 /// Reads the current task's `uid` (`cred->uid`).
@@ -1570,8 +1503,8 @@ pub unsafe extern "C" fn rust_binder_transaction(tr: u64, reply: u64, _saved_x18
 enum SuAccess {
     PassThrough,
     Deny,
-    /// Deny open with `-EACCES` (used for global GPU telemetry nodes for unauthorized subjects).
-    DenyEacces,
+    /// Refuse with `-EACCES` (e.g. write open of keystore SQLite files by a `trusted_avc` root task).
+    DenyAccess,
     Redirect(u64),
     /// Serve the emulation entry: the caller is unauthorized, so it sees a working su entry
     /// instead of a denial, while every privileged path stays closed to it.
@@ -1584,9 +1517,9 @@ enum SuAccess {
 #[cfg(target_arch = "aarch64")]
 unsafe fn check_su_access(
     filename_ptr: u64,
+    writable: bool,
     cfg_out: &mut Option<PatchConfig>,
     saved_x18: u64,
-    is_exec_open: bool,
 ) -> SuAccess {
     if !is_valid_kernel_ptr(filename_ptr) {
         return SuAccess::PassThrough;
@@ -1667,38 +1600,45 @@ unsafe fn check_su_access(
         return SuAccess::EmulateTree(kernel_base, path);
     }
     if !is_target && !is_backing {
-        // SVE-only gates: KGSL global GPU telemetry (DenyEacces on open) and observation CLIs
-        // (redirect execve to the SVE emulation entry). Ordinary unauthorized apps are untouched.
-        let is_kgsl =
-            !normalized.truncated && crate::pathrules::is_kgsl_global_telemetry_path(norm_text);
-        let is_confined = is_exec_open
-            && !normalized.truncated
-            && crate::pathrules::is_confined_tool_path(norm_text);
-        if is_kgsl || is_confined {
+        // Hide internal PhaseRoot artifacts under /data/local/tmp from unprivileged callers,
+        // and hide the SVE shim/view directories from everyone except decoy view subjects.
+        let is_hidden_tmp =
+            !normalized.truncated && crate::pathrules::is_hidden_tmp_artifact(norm_text);
+        let is_decoy_dir =
+            !normalized.truncated && crate::pathrules::is_decoy_runtime_dir(norm_text);
+        if is_hidden_tmp || is_decoy_dir {
             if let Some(cfg) = unsafe { crate::config_snapshot() } {
                 if let Some(uid) = current_uid(&cfg) {
-                    if uid >= 10000 {
-                        if let Some((state, kernel_base)) =
-                            unsafe { crate::locate_live_state(&cfg) }
-                        {
-                            if is_sve_subject(state, uid) {
-                                if is_kgsl {
-                                    return SuAccess::DenyEacces;
-                                }
-                                unsafe {
-                                    crate::boottrigger::note_sve_confine(&cfg, saved_x18, uid, 3)
-                                };
-                                *cfg_out = Some(cfg);
-                                return SuAccess::Emulate(kernel_base);
+                    if uid != 0 {
+                        if is_hidden_tmp {
+                            return SuAccess::Deny;
+                        }
+                        if let Some((state, _)) = unsafe { crate::locate_live_state(&cfg) } {
+                            if !state.is_emulated_uid(uid) {
+                                return SuAccess::Deny;
                             }
+                        } else {
+                            return SuAccess::Deny;
                         }
                     }
                 }
             }
         }
-        // Platform observation tools pass through untouched for non-SVE apps so they get
-        // authentic stock Android behavior (stat/ELF/real ENOENT/EACCES), while /product/bin/su
-        // and /data/adb remain hidden (`-ENOENT`).
+        if writable
+            && !normalized.truncated
+            && crate::pathrules::is_protected_keystore_db_path(norm_text)
+        {
+            if let Some(cfg) = unsafe { crate::config_snapshot() } {
+                if current_uid(&cfg) == Some(0)
+                    && current_securebits(&cfg).is_some_and(protocol::securebits_trusted_avc)
+                {
+                    return SuAccess::DenyAccess;
+                }
+            }
+        }
+        // Platform tools and KGSL sysfs nodes always pass through to the stock driver and
+        // framework so every caller sees authentic Android permissions and output. Only the su
+        // targets, /data/adb management tree, and backing binaries are policy-controlled here.
         return SuAccess::PassThrough;
     }
     let Some(cfg) = (unsafe { crate::config_snapshot() }) else {
@@ -2156,7 +2096,7 @@ pub unsafe extern "C" fn rust_filename_lookup(
         return outcome;
     }
     let mut cfg_slot = None;
-    let decision = unsafe { check_su_access(filename, &mut cfg_slot, saved_x18, false) };
+    let decision = unsafe { check_su_access(filename, false, &mut cfg_slot, saved_x18) };
     let (kernel_base, backing) = match &decision {
         SuAccess::PassThrough => {
             return HookOutcome {
@@ -2170,12 +2110,10 @@ pub unsafe extern "C" fn rust_filename_lookup(
                 value: -2,
             }
         }
-        // `filename_lookup` (stat/access): pass through so stock lookup semantics are preserved;
-        // actual `open` is refused with -EACCES in `rust_do_filp_open`.
-        SuAccess::DenyEacces => {
+        SuAccess::DenyAccess => {
             return HookOutcome {
-                handled: 0,
-                value: 0,
+                handled: 1,
+                value: -13,
             }
         }
         SuAccess::Redirect(base) => (*base, BACKING_SU_CSTR),
@@ -2233,9 +2171,12 @@ pub unsafe extern "C" fn rust_do_filp_open(
     {
         return outcome;
     }
+    // Disallow write/truncate/create/append/tmpfile through the virtual alias or protected DB.
+    const WRITABLE_OPEN_MASK: u32 = 0x3 | 0x40 | 0x200 | 0x400 | 0x400000;
+    let writable =
+        is_valid_kernel_ptr(op) && (unsafe { read_u32_at(op, 0) } & WRITABLE_OPEN_MASK) != 0;
     let mut cfg_slot = None;
-    let is_exec_open = is_valid_kernel_ptr(op) && (unsafe { read_u32_at(op, 0) } & 0x20) != 0; // __FMODE_EXEC
-    let decision = unsafe { check_su_access(pathname, &mut cfg_slot, saved_x18, is_exec_open) };
+    let decision = unsafe { check_su_access(pathname, writable, &mut cfg_slot, saved_x18) };
     let (kernel_base, backing) = match &decision {
         SuAccess::PassThrough => {
             return HookOutcome {
@@ -2249,11 +2190,11 @@ pub unsafe extern "C" fn rust_do_filp_open(
                 value: -2,
             }
         }
-        SuAccess::DenyEacces => {
+        SuAccess::DenyAccess => {
             return HookOutcome {
                 handled: 1,
-                value: -13, // -EACCES
-            };
+                value: -13,
+            }
         }
         SuAccess::Redirect(base) => (*base, BACKING_SU_CSTR),
         SuAccess::Emulate(base) => (*base, SVE_SU_CSTR),
@@ -2265,9 +2206,7 @@ pub unsafe extern "C" fn rust_do_filp_open(
             value: -2,
         };
     };
-    // Disallow write/truncate/create through the virtual alias; allow only read-only and exec opens.
-    const WRITABLE_OPEN_MASK: u32 = 0x3 | 0x40 | 0x200; // WRONLY/RDWR | O_CREAT | O_TRUNC
-    if is_valid_kernel_ptr(op) && (unsafe { read_u32_at(op, 0) } & WRITABLE_OPEN_MASK) != 0 {
+    if writable {
         return HookOutcome {
             handled: 1,
             value: -13, // -EACCES
@@ -2430,7 +2369,7 @@ pub unsafe extern "C" fn rust_vfs_ioctl(
     let is_track_only = matches!(nr, 0x13 | 0x14 | 0x58 | 0x5d);
     let is_enforce = matches!(
         nr,
-        0x02 | 0x33 | 0x38..=0x3b | 0x3d | 0x4a | 0x4b | 0x57 | 0x59..=0x5c
+        0x33 | 0x38..=0x3b | 0x3d | 0x4a | 0x4b | 0x57 | 0x59..=0x5c
     );
     if !is_track_only && !is_enforce {
         return HookOutcome {
@@ -2441,7 +2380,6 @@ pub unsafe extern "C" fn rust_vfs_ioctl(
     // Validate KGSL ioctl _IOC_DIR/_IOC_SIZE so non-KGSL drivers sharing magic 0x09 (e.g. md)
     // bypass immediately instead of triggering enforcement or struct misparsing.
     let kgsl_shape_ok = match nr {
-        0x02 => ioc_dir == 3 && ioc_size >= 24,
         0x13 | 0x58 => ioc_dir == 3 && ioc_size >= 8,
         0x14 | 0x5d => ioc_dir != 0 && ioc_size >= 4,
         0x33 | 0x5a | 0x5c => ioc_dir != 0 && ioc_size >= 12,
@@ -2503,40 +2441,6 @@ pub unsafe extern "C" fn rust_vfs_ioctl(
     }
 
     match nr {
-        // DEVICE_GETPROPERTY (0x02): hide KGSL_PROP_DEVICE_SHADOW (type == 2) so unprivileged apps
-        // cannot locate the global 32 KiB memstore page shared across all GPU processes.
-        0x02 => {
-            let mut prop = [0u8; 24];
-            if !unsafe { copy_user_bytes(&cfg, kernel_base, saved_x18, arg, &mut prop) } {
-                return HookOutcome {
-                    handled: 0,
-                    value: 0,
-                };
-            }
-            let ptype = unsafe { le32(&prop, 0) };
-            if ptype != 2 {
-                return HookOutcome {
-                    handled: 0,
-                    value: 0,
-                };
-            }
-            if enforce {
-                let val_ptr = unsafe { le64(&prop, 8) };
-                let sz = unsafe { le64(&prop, 16) };
-                if val_ptr != 0 && sz >= 24 {
-                    let zeros = [0u8; 24];
-                    unsafe { copy_to_user_bytes(&cfg, kernel_base, saved_x18, val_ptr, &zeros) };
-                }
-                return HookOutcome {
-                    handled: 1,
-                    value: 0,
-                };
-            }
-            HookOutcome {
-                handled: 0,
-                value: 0,
-            }
-        }
         // DRAWCTXT_CREATE (0x13) / TIMELINE_CREATE (0x58):
         // call orig, then record ownership from arg+4 (drawctxt) or arg+8 (timeline).
         0x13 | 0x58 => {
@@ -2941,7 +2845,17 @@ pub unsafe fn fops_matches_live(cfg: &PatchConfig, st: &State) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_avc_allow_pair;
+    use super::{kgsl_subject_enforces, parse_avc_allow_pair};
+
+    #[test]
+    fn kgsl_subject_enforces_only_active_sve_apps() {
+        assert!(kgsl_subject_enforces(10321, false, true, false));
+        assert!(kgsl_subject_enforces(1010321, false, false, true));
+        assert!(!kgsl_subject_enforces(10321, true, true, true));
+        assert!(!kgsl_subject_enforces(10321, false, false, false));
+        assert!(!kgsl_subject_enforces(1000, false, true, true));
+        assert!(!kgsl_subject_enforces(0, false, true, true));
+    }
 
     #[test]
     fn parse_avc_allow_pair_accepts_arrow_and_whitespace() {

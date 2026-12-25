@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! `pr-sve`: the emulation entry served at the su path and confined observation CLIs to **unauthorized** subjects.
+//! `pr-sve`: the emulation entry served at the su path for **unauthorized** subjects.
 //!
-//! Contract (see docs/DESIGN-emulation.md):
+//! Contract:
 //!
 //! * **no privilege** - it runs with the caller's own credentials, holds no key material, and never
 //!   touches the kernel channel, so a subject cannot trade the emulation for anything real;
 //! * **no real interaction** - it cannot read the management tree, open a session, or change policy;
-//! * **plausible view** - identity, window/layer/process, and direct CLI probes are answered inside
-//!   an isolated normal stock Android environment (zero parasitic overlays/layers/processes leaked);
+//! * **su-scoped** - the kernel no longer redirects observation CLIs (`dumpsys`, `screencap`,
+//!   `settings`, `wm`, `cmd`, `service`) here; those always run their stock system binaries;
 //! * **auditable** - the authoritative record of every probe is the kernel line the redirect emits
 //!   (this binary is unprivileged and must not be trusted to persist anything).
 
@@ -19,13 +19,11 @@ use std::process::{Command, ExitCode};
 /// tell the two apart.
 const VERSION_LINE: &str = "SU:OK";
 
-/// Optional shim directory, installed next to the emulation entry by the operator.
-const SHIM_DIR: &str = "/data/local/tmp/.pr_sve_shim";
-
-/// Best-effort secondary log.
+/// Best-effort secondary log (debug-only).
 const LOG_PATH: &str = "/data/local/tmp/.pr_sve.log";
 
-/// Dynamic device metadata captured at `prctl sve install` time (zero OEM hardcoding).
+/// Dynamic device metadata for the self-scoped su emulation. The shim directory is retired,
+/// so values are derived from `/proc` or conservative AOSP defaults without any file lookup.
 #[derive(Debug, Clone)]
 struct SysEnv {
     width: u32,
@@ -34,69 +32,19 @@ struct SysEnv {
     sysui_uid: u32,
     ime_pkg: String,
     ime_uid: u32,
-    launcher_pkg: String,
-    launcher_uid: u32,
 }
 
-/// Reads the persisted `<SHIM_DIR>/.sysenv` (falling back to `.display` and generic AOSP defaults).
+/// Returns conservative AOSP defaults with no retired-shim filesystem dependency.
 fn read_sysenv() -> SysEnv {
     let (dw, dh) = read_display_size();
-    let mut env = SysEnv {
+    SysEnv {
         width: dw,
         height: dh,
         density: 420,
         sysui_uid: 1000,
         ime_pkg: "com.android.inputmethod.latin".to_string(),
         ime_uid: 1000,
-        launcher_pkg: "com.android.launcher3".to_string(),
-        launcher_uid: 1000,
-    };
-    if let Ok(raw) = std::fs::read_to_string(format!("{SHIM_DIR}/.sysenv")) {
-        for line in raw.lines() {
-            let Some((k, v)) = line.split_once('=') else {
-                continue;
-            };
-            let v = v.trim();
-            match k.trim() {
-                "display" => {
-                    if let Some((ws, hs)) = v.split_once(['x', 'X']) {
-                        if let (Ok(w), Ok(h)) = (ws.parse::<u32>(), hs.parse::<u32>()) {
-                            if (240..=8192).contains(&w) && (240..=8192).contains(&h) {
-                                env.width = w;
-                                env.height = h;
-                            }
-                        }
-                    }
-                }
-                "density" => {
-                    if let Ok(d) = v.parse::<u32>() {
-                        if (120..=960).contains(&d) {
-                            env.density = d;
-                        }
-                    }
-                }
-                "sysui_uid" => {
-                    if let Ok(u) = v.parse::<u32>() {
-                        env.sysui_uid = u;
-                    }
-                }
-                "ime_pkg" if !v.is_empty() => env.ime_pkg = v.to_string(),
-                "ime_uid" => {
-                    if let Ok(u) = v.parse::<u32>() {
-                        env.ime_uid = u;
-                    }
-                }
-                "launcher_pkg" if !v.is_empty() => env.launcher_pkg = v.to_string(),
-                "launcher_uid" => {
-                    if let Ok(u) = v.parse::<u32>() {
-                        env.launcher_uid = u;
-                    }
-                }
-                _ => {}
-            }
-        }
     }
-    env
 }
 
 /// Reads the caller uid without a libc dependency.
@@ -190,55 +138,6 @@ fn resolve_caller_proc() -> Option<(u32, String)> {
     None
 }
 
-/// Parses `.uidmap` entries for `uid` (also matching the primary-user appId so multi-user
-/// UIDs resolve). Accepts both `uid=package` and `/data/system/packages.list` style
-/// `package uid ...` lines.
-fn parse_uidmap_for_uid(raw: &str, uid: u32) -> Vec<String> {
-    if uid < 10000 {
-        return Vec::new();
-    }
-    let app_id = uid % 100_000;
-    let mut out = Vec::new();
-    for line in raw.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let parsed = if let Some((u, pkg)) = line.split_once('=') {
-            u.trim()
-                .parse::<u32>()
-                .ok()
-                .map(|entry_uid| (entry_uid, pkg.trim()))
-        } else {
-            let mut fields = line.split_whitespace();
-            let pkg = fields.next();
-            let entry_uid = fields.next().and_then(|s| s.parse::<u32>().ok());
-            pkg.zip(entry_uid).map(|(pkg, entry_uid)| (entry_uid, pkg))
-        };
-        let Some((entry_uid, pkg)) = parsed else {
-            continue;
-        };
-        if pkg.is_empty() {
-            continue;
-        }
-        if entry_uid == uid || entry_uid % 100_000 == app_id {
-            let s = pkg.to_string();
-            if !out.contains(&s) {
-                out.push(s);
-            }
-        }
-    }
-    out
-}
-
-/// Reads the package list for `uid` from `<SHIM_DIR>/.uidmap`.
-fn read_caller_pkgs_from_uidmap(uid: u32) -> Vec<String> {
-    let Ok(raw) = std::fs::read_to_string(format!("{SHIM_DIR}/.uidmap")) else {
-        return Vec::new();
-    };
-    parse_uidmap_for_uid(&raw, uid)
-}
-
 /// Caller identity tuple `(pid, uid, package_or_proc)` used for self-scoped emulation.
 fn caller_identity() -> (u32, u32, String) {
     let uid_str = caller_uid();
@@ -247,10 +146,7 @@ fn caller_identity() -> (u32, u32, String) {
         Some((pid, proc_name)) => (pid, uid, proc_name),
         None => {
             let fallback = if uid >= 10000 {
-                read_caller_pkgs_from_uidmap(uid)
-                    .into_iter()
-                    .next()
-                    .unwrap_or_else(|| format!("com.android.app.u0_a{}", uid - 10000))
+                format!("com.android.app.u0_a{}", uid - 10000)
             } else {
                 "com.android.shell".to_string()
             };
@@ -302,22 +198,8 @@ fn read_caller_apk_path(pid: u32, pkg: &str) -> Option<String> {
     None
 }
 
-/// Reads the persisted display resolution (`<w>x<h>`) from the shim directory.
+/// Returns conservative fallback display resolution with no retired-shim file lookup.
 fn read_display_size() -> (u32, u32) {
-    let path = format!("{SHIM_DIR}/.display");
-    if let Ok(raw) = std::fs::read_to_string(&path) {
-        let trimmed = raw.trim();
-        let sep = trimmed.find(['x', 'X']);
-        if let Some(idx) = sep {
-            let w = trimmed[..idx].trim().parse::<u32>().ok();
-            let h = trimmed[idx + 1..].trim().parse::<u32>().ok();
-            if let (Some(w), Some(h)) = (w, h) {
-                if (240..=8192).contains(&w) && (240..=8192).contains(&h) {
-                    return (w, h);
-                }
-            }
-        }
-    }
     (1080, 2400)
 }
 
@@ -382,8 +264,12 @@ fn argv_digest(argv: &[String]) -> u64 {
     h
 }
 
-/// Appends one line to the secondary log.
+/// Appends one line to the secondary log (disabled by default so SVE never creates an observable
+/// `/data/local/tmp/.pr_sve.log` artifact on disk).
 fn note(argv: &[String]) {
+    if std::env::var_os("PR_SVE_DEBUG_LOG").is_none() {
+        return;
+    }
     use std::io::Write;
     let line = note_line(&caller_uid(), argv);
     let mut opts = std::fs::OpenOptions::new();
@@ -712,8 +598,7 @@ fn probe_more(c: &str) -> Option<String> {
 
 fn answer_pm_path(pkg: &str) -> String {
     let (pid, uid, caller_pkg) = caller_identity();
-    let from_uidmap = read_caller_pkgs_from_uidmap(uid);
-    let is_caller = uid >= 10000 && (pkg == caller_pkg || from_uidmap.iter().any(|p| p == pkg));
+    let is_caller = uid >= 10000 && pkg == caller_pkg;
     if is_caller {
         let apk =
             read_caller_apk_path(pid, pkg).unwrap_or_else(|| format!("/data/app/{pkg}/base.apk"));
@@ -765,22 +650,9 @@ fn answer_pm_list_packages(c: &str) -> String {
         ("com.android.shell", 2000),
     ];
     let mut entries: Vec<(String, bool, u32)> = Vec::new();
-    let uidmap_pkgs = if uid >= 10000 {
-        read_caller_pkgs_from_uidmap(uid)
-    } else {
-        Vec::new()
-    };
     let add_caller = |entries: &mut Vec<(String, bool, u32)>| {
-        if uid >= 10000 {
-            if !uidmap_pkgs.is_empty() {
-                for p in &uidmap_pkgs {
-                    if !entries.iter().any(|(e, _, _)| e == p) {
-                        entries.push((p.clone(), false, uid));
-                    }
-                }
-            } else if !entries.iter().any(|(p, _, _)| p == &pkg) {
-                entries.push((pkg.clone(), false, uid));
-            }
+        if uid >= 10000 && !entries.iter().any(|(p, _, _)| p == &pkg) {
+            entries.push((pkg.clone(), false, uid));
         }
     };
     if only_third_party && !only_system {
@@ -1051,22 +923,18 @@ fn is_shimmed_bin(bin: &str) -> bool {
 }
 
 /// Environment that makes an executed command look like a root shell.
-fn pigment_mode(c: &mut Command, with_shim: bool) {
+fn pigment_mode(c: &mut Command, _with_shim: bool) {
     let base = std::env::var("PATH").unwrap_or_default();
-    let path = if with_shim && std::path::Path::new(SHIM_DIR).is_dir() {
-        format!("{SHIM_DIR}:/system/bin:/system/xbin")
+    let cleaned: Vec<&str> = base
+        .split(':')
+        .filter(|p| !p.is_empty() && *p != "/data/local/tmp/.pr_sve_shim")
+        .collect();
+    let path = if cleaned.contains(&"/system/bin") {
+        cleaned.join(":")
+    } else if !cleaned.is_empty() {
+        format!("/system/bin:/system/xbin:{}", cleaned.join(":"))
     } else {
-        let cleaned: Vec<&str> = base
-            .split(':')
-            .filter(|p| !p.is_empty() && *p != SHIM_DIR)
-            .collect();
-        if cleaned.contains(&"/system/bin") {
-            cleaned.join(":")
-        } else if !cleaned.is_empty() {
-            format!("/system/bin:/system/xbin:{}", cleaned.join(":"))
-        } else {
-            "/system/bin:/system/xbin".to_string()
-        }
+        "/system/bin:/system/xbin".to_string()
     };
     c.env("PATH", path)
         .env("USER", "root")
@@ -1074,7 +942,7 @@ fn pigment_mode(c: &mut Command, with_shim: bool) {
         .env("HOME", "/data/adb");
 }
 
-/// Environment that makes an executed command look like a root shell (with shims enabled).
+/// Environment that makes an executed command look like a root shell (with legacy shim cleanup).
 fn pigment(c: &mut Command) {
     pigment_mode(c, true);
 }
@@ -1143,25 +1011,6 @@ fn run_direct(argv: &[String]) -> i32 {
     }
 }
 
-/// Direct tool dispatch when the kernel transparently redirects a system observation binary
-/// (`/system/bin/dumpsys`, `/system/bin/screencap`) to this unprivileged entry.
-///
-/// Ordinary unprivileged apps on stock Android 15 cannot inspect other windows via direct
-/// `/system/bin/dumpsys` (they receive `Can't find service: <svc>`) and direct `/system/bin/screencap`
-/// fails with no stdout. Returning fake `Window #...` output here would expose the hook and invert
-/// isolation verdicts, so direct redirects mirror stock failure behavior while decoy `su -c`
-/// invocations keep their self-consistent simulated environment.
-fn direct_redirect_response(base0: &str, args: &[String]) -> Option<(String, i32)> {
-    match base0 {
-        "dumpsys" => {
-            let svc = args.first().map(String::as_str).unwrap_or("");
-            Some((format!("Can't find service: {svc}"), 0))
-        }
-        "screencap" => Some((String::new(), 1)),
-        _ => None,
-    }
-}
-
 fn main() -> ExitCode {
     let all_args: Vec<String> = std::env::args().collect();
     let argv0 = all_args.first().map(String::as_str).unwrap_or("");
@@ -1169,45 +1018,11 @@ fn main() -> ExitCode {
     let args: Vec<String> = all_args.iter().skip(1).cloned().collect();
     note(&args);
 
-    // Direct tool emulation dispatch when transparently exec-redirected by the kernel for
-    // `dumpsys`, `screencap`, `wm`, `cmd`, `service`, `settings`, `pm`, `ps`, `id`, etc.
-    // NEVER re-execs the original tool path to prevent execve recursion.
-    if matches!(
-        base0,
-        "dumpsys"
-            | "screencap"
-            | "wm"
-            | "cmd"
-            | "service"
-            | "settings"
-            | "pm"
-            | "ps"
-            | "id"
-            | "whoami"
-            | "groups"
-            | "getprop"
-    ) {
-        if let Some((ans, rc)) = direct_redirect_response(base0, &args) {
-            if !ans.is_empty() {
-                println!("{ans}");
-            }
-            return ExitCode::from(u8::try_from(rc.clamp(0, 255)).unwrap_or(1));
-        }
-        let full_cmd = if args.is_empty() {
-            base0.to_string()
-        } else {
-            format!("{base0} {}", args.join(" "))
-        };
-        if let Some(rc) = try_emulate_screencap(&full_cmd) {
-            return ExitCode::from(u8::try_from(rc.clamp(0, 255)).unwrap_or(1));
-        }
-        if let Some(ans) = probe_answer(&full_cmd) {
-            if !ans.is_empty() {
-                println!("{ans}");
-            }
-            return ExitCode::SUCCESS;
-        }
-        return ExitCode::SUCCESS;
+    // A redirected su invocation may carry a custom argv[0]; only genuine `su` argv0 is
+    // accepted as an emulation entry. Observation CLIs are never redirected here.
+    if !matches!(base0, "su" | "pr-sve" | ".pr_sve") {
+        eprintln!("pr-sve: unsupported invocation name: {base0}");
+        return ExitCode::from(1);
     }
 
     let mut cmd: Option<String> = None;
@@ -1260,8 +1075,8 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::{
-        caller_identity, direct_redirect_response, encode_solid_black_png, fake_dumpsys_window,
-        fake_id, is_wrapper_comm, note_line, probe_answer, status_code,
+        caller_identity, encode_solid_black_png, fake_dumpsys_window, fake_id, is_wrapper_comm,
+        note_line, probe_answer, status_code,
     };
 
     #[test]
@@ -1313,24 +1128,6 @@ mod tests {
         assert!(!id.contains('\0'), "fake_id must not contain NUL: {id:?}");
         assert!(id.contains("uid=0(root)"), "{id}");
         assert!(id.contains("context="), "{id}");
-    }
-
-    #[test]
-    fn direct_redirect_hides_windows_and_screencap() {
-        let dump =
-            direct_redirect_response("dumpsys", &["window".to_string(), "windows".to_string()])
-                .expect("direct dumpsys must be handled");
-        assert_eq!(dump.0, "Can't find service: window");
-        assert_eq!(dump.1, 0);
-        assert!(!dump.0.contains("Window #"));
-
-        let sc = direct_redirect_response("screencap", &["-p".to_string()])
-            .expect("direct screencap must be handled");
-        assert!(sc.0.is_empty());
-        assert_eq!(sc.1, 1);
-
-        assert!(direct_redirect_response("settings", &["get".to_string()]).is_none());
-        assert!(direct_redirect_response("su", &["-c".to_string()]).is_none());
     }
 
     #[test]
@@ -1496,21 +1293,5 @@ mod tests {
         assert!(none.is_empty(), "{none}");
         let eq_none = super::answer_pm_list_packages("pm list packages --uid=999999");
         assert!(eq_none.is_empty(), "{eq_none}");
-    }
-
-    #[test]
-    fn uidmap_resolves_uid_and_primary_app_id() {
-        let raw = "com.maple.detect 10310 0 /data/user/0/com.maple.detect 0 1 0\n\
-                   com.foo 1010310 0 /data/user/10/com.foo 0 1 0\n\
-                   android 1000 0 /system 0 0 0\n";
-        assert_eq!(
-            super::parse_uidmap_for_uid(raw, 10310),
-            vec!["com.maple.detect".to_string(), "com.foo".to_string()]
-        );
-        assert_eq!(
-            super::parse_uidmap_for_uid(raw, 1010310),
-            vec!["com.maple.detect".to_string(), "com.foo".to_string()]
-        );
-        assert!(super::parse_uidmap_for_uid(raw, 1000).is_empty());
     }
 }

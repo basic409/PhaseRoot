@@ -141,7 +141,7 @@ nonce/response 的构造、TTL、槽位与会话绑定校验详见 [KEY_ARCHITEC
 | 视图表 | 16 槽 | `emulated_uids` |
 | 树拒绝表 | 16 槽 | `tree_denied_uids` |
 | 门控标志 | u64 集合 | `allow_applied` / `view_applied` / `tree_applied` / `tree_unavailable` |
-| KGSL 隔离表 | 512 槽 | `KGSL_OWNER_SLOTS`（按 uid 归属的上下文/时间轴记录） |
+| KGSL 归属表 | 512 槽 | `KGSL_OWNER_SLOTS`（仅跨进程 context/timeline ownership 过滤；sysfs/能力查询透传） |
 
 `allow_applied` 的意义：**空表不等于未重放**。撤销最后一条授权后表同样为空，只有尚未建立过表的那次启动才允许读取派生表，已建立的空表即最终决定。
 

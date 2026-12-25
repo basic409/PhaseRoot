@@ -72,7 +72,7 @@ SVE 入口仅作为兼容性外壳，不是提权通道：若调用方按真实�
 2. 使用自检同款 `tree_matches_record` 校验 staging 内容与摘要；
 3. 记录切换前快照，再原子切换线上目录（`view.published` 先落 staging 后 rename，避免树与记录不一致）；
 4. 切换失败须证明已还原上一代；
-5. `prctl sve install` 强制**先发布视图，再切换入口与 shim 目录**，杜绝入口存在而背后视图缺失的空窗。
+5. `prctl sve install` 强制**先发布视图，再切换入口**，杜绝入口存在而背后视图缺失的空窗。旧版 `.pr_sve_shim` 在安装/升级时安全清理，不再创建。
 
 ---
 
@@ -105,7 +105,10 @@ SVE 入口仅作为兼容性外壳，不是提权通道：若调用方按真实�
 
 除 `/proc` 外，内核层还包含：
 
-- KGSL 上下文与时间轴归属表（512 槽）：按 uid 隐藏不受信应用的 GPU 访问与 `gpubusy` 信息；
+- **系统工具始终原生执行**：`dumpsys`、`screencap`、`settings`、`wm`、`cmd`、`service` 不再按 `__FMODE_EXEC` 重定向到 `.pr_sve`，因此不存在只读 ELF 与 execve 的语义分裂，OEM/Android 版本差异由原厂二进制处理；
+- **TREE_DENY 只驱动 `/data/adb` 管理树隔离**：SVE 主体表只决定管理树可见性、`prctl privacy` 的 AppOps/设置事务与 KGSL ownership 过滤；
+- **KGSL 上下文与时间轴归属表（512 槽）**：仅对活跃 SVE 主体执行跨进程 context/timeline ownership 过滤；sysfs 与 `DEVICE_SHADOW`/mmap 能力查询完全透传原驱动，不再制造 `stat/open` 分裂或全零伪响应；
+- **shim 已退役**：默认不再创建 `/data/local/tmp/.pr_sve_shim`，旧版目录在升级时安全删除；`--shim-dir` / `--no-shim` 仅为兼容参数（deprecated no-op）；
 - 进程名 / init 服务命名收敛，且不监听任何网络端口；
 - release 内核组件默认静默，不输出诊断或审计内核日志（`diag-klog` / `audit-klog` 仅为显式调试特性）。
 
@@ -141,7 +144,7 @@ prctl sve clean  --uid 10319 --secrets <SECRETS> --state <STATE>
 prctl sve reconcile --uid 10319 --secrets <SECRETS> --state <STATE>
 prctl sve tables --state <STATE>
 
-# 发布合成视图并安装 SVE 入口（先视图、后入口与 shim）
+# 发布合成视图并安装 SVE 入口（先视图、后入口；旧 shim 目录自动清理）
 prctl sve install --bin /data/local/tmp/new-pr-sve \
                   --entry-path /data/local/tmp/.pr_sve \
                   --root-tree /data/local/tmp/.pr_sve_view \

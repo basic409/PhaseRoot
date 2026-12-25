@@ -346,27 +346,6 @@ fn matches_nul_list(s: &[u8], list: &[u8]) -> bool {
         .is_some_and(|tail| !tail.is_empty() && s == tail)
 }
 
-#[cfg(any(target_arch = "aarch64", test))]
-#[inline(never)]
-fn strip_nul_prefix<'a>(s: &'a [u8], list: &[u8]) -> Option<&'a [u8]> {
-    let mut start = 0usize;
-    let mut i = 0usize;
-    while let Some(&b) = list.get(i) {
-        if b == 0 {
-            if let Some(pat) = list.get(start..i) {
-                if let Some(rest) = s.strip_prefix(pat) {
-                    return Some(rest);
-                }
-            }
-            start = i + 1;
-        }
-        i += 1;
-    }
-    list.get(start..)
-        .filter(|tail| !tail.is_empty())
-        .and_then(|pat| s.strip_prefix(pat))
-}
-
 /// Whether a normalized path targets any standard `su` entry path (including `/proc/<pid>/root` aliases).
 ///
 /// Uses a flat NUL-separated byte table so `.rodata` holds no relocatable pointers.
@@ -385,21 +364,25 @@ pub(crate) fn is_real_backing_path(norm: &[u8]) -> bool {
     strip_proc_root(norm) == b"/data/local/tmp/.pr_su"
 }
 
+/// Whether a normalized path points to a keystore SQLite database or its journal siblings.
+///
+/// Write opens from `trusted_avc` root tasks (e.g. PhaseTEE's direct WAL fallback when its
+/// domain is not `u:r:keystore:s0`) run with `avc_denied` bypassed and would otherwise create
+/// or rewrite `persistent.sqlite-wal` / `-shm` / `-journal` as `root:root` with foreign MCS
+/// categories, causing stock `keystore2` (uid 1017, no `CAP_DAC_OVERRIDE`) to fail on next boot.
+#[cfg(any(target_arch = "aarch64", test))]
+pub(crate) fn is_protected_keystore_db_path(norm: &[u8]) -> bool {
+    let p = strip_proc_root(norm);
+    let Some(rest) = p.strip_prefix(b"/data/misc/keystore/") else {
+        return false;
+    };
+    rest.starts_with(b"persistent.sqlite") || rest.starts_with(b"perboot.sqlite")
+}
+
 /// Whether a normalized path points to the SVE emulation entry binary.
 #[cfg(any(target_arch = "aarch64", test))]
 pub(crate) fn is_sve_backing_path(norm: &[u8]) -> bool {
     strip_proc_root(norm) == b"/data/local/tmp/.pr_sve"
-}
-
-/// Whether a normalized path names an observation CLI confined for SVE subjects.
-#[cfg(any(target_arch = "aarch64", test))]
-#[inline(never)]
-pub(crate) fn is_confined_tool_path(norm: &[u8]) -> bool {
-    strip_nul_prefix(
-        strip_proc_root(norm),
-        b"/system/bin/\0/system_ext/bin/\0/odm/bin/\0/vendor/bin/",
-    )
-    .is_some_and(|base| matches_nul_list(base, b"dumpsys\0screencap\0cmd\0service\0wm\0settings"))
 }
 
 /// Whether a normalized path targets a raw framebuffer device node.
@@ -411,9 +394,26 @@ pub(crate) fn is_raw_fb_path(norm: &[u8]) -> bool {
 }
 
 #[cfg(any(target_arch = "aarch64", test))]
-/// Whether a normalized path points to the global KGSL GPU busy telemetry node.
-pub(crate) fn is_kgsl_global_telemetry_path(norm: &[u8]) -> bool {
-    strip_proc_root(norm).ends_with(b"/kgsl-3d0/gpubusy")
+#[inline(never)]
+/// Whether a normalized path targets an internal PhaseRoot staging/log artifact under /data/local/tmp.
+pub(crate) fn is_hidden_tmp_artifact(norm: &[u8]) -> bool {
+    matches_nul_list(
+        strip_proc_root(norm),
+        b"/data/local/tmp/.pr_su.fingerprint\0/data/local/tmp/.pr_sve.bak\0/data/local/tmp/.pr_sve.log\0/data/local/tmp/.pr_bootstrap\0/data/local/tmp/.prs.sock.lock\0/data/local/tmp/.prs.sock.log",
+    )
+}
+
+#[cfg(any(target_arch = "aarch64", test))]
+#[inline(never)]
+/// Whether a normalized path targets the SVE shim or view directory (needed only by decoy view subjects).
+pub(crate) fn is_decoy_runtime_dir(norm: &[u8]) -> bool {
+    let p = strip_proc_root(norm);
+    p == b"/data/local/tmp/.pr_sve_shim"
+        || p.strip_prefix(b"/data/local/tmp/.pr_sve_shim")
+            .is_some_and(|r| r.first() == Some(&b'/'))
+        || p == b"/data/local/tmp/.pr_sve_view"
+        || p.strip_prefix(b"/data/local/tmp/.pr_sve_view")
+            .is_some_and(|r| r.first() == Some(&b'/'))
 }
 
 #[cfg(any(target_arch = "aarch64", test))]
@@ -442,6 +442,30 @@ pub(crate) fn proc_state_is_someone_elses(text: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn keystore_db_paths_match_sqlite_and_journal_siblings_only() {
+        use super::is_protected_keystore_db_path as protected;
+        assert!(protected(b"/data/misc/keystore/persistent.sqlite"));
+        assert!(protected(b"/data/misc/keystore/persistent.sqlite-wal"));
+        assert!(protected(b"/data/misc/keystore/persistent.sqlite-shm"));
+        assert!(protected(b"/data/misc/keystore/persistent.sqlite-journal"));
+        assert!(protected(b"/data/misc/keystore/perboot.sqlite"));
+        assert!(protected(
+            b"/data/misc/keystore/perboot.sqlite-wal\0ignored"
+        ));
+        assert!(protected(
+            b"/proc/self/root/data/misc/keystore/persistent.sqlite-wal"
+        ));
+        assert!(protected(
+            b"/proc/1/root/data/misc/keystore/perboot.sqlite-shm"
+        ));
+        assert!(!protected(b"/data/misc/keystore/.teesim-ctl"));
+        assert!(!protected(b"/data/misc/keystore/.teesim"));
+        assert!(!protected(b"/data/misc/keystore/"));
+        assert!(!protected(b"/data/misc/keystore2/persistent.sqlite"));
+        assert!(!protected(b"/data/misc/keystore/persistent.db"));
+    }
+
     #[test]
     fn proc_state_rule_denies_the_directory_and_other_pids_but_not_self() {
         use super::proc_state_is_someone_elses as deny;
@@ -623,10 +647,7 @@ mod tests {
 
     #[test]
     fn normalized_su_backing_and_confined_paths_resist_aliases() {
-        use super::{
-            is_confined_tool_path, is_raw_fb_path, is_real_backing_path, is_su_target_path,
-            is_sve_backing_path,
-        };
+        use super::{is_raw_fb_path, is_real_backing_path, is_su_target_path, is_sve_backing_path};
         for alias in [
             "/system/bin//su",
             "/system/bin/./su",
@@ -647,36 +668,37 @@ mod tests {
         )));
         assert!(is_sve_backing_path(&norm_of("/data/local/tmp/./.pr_sve")));
 
-        assert!(is_confined_tool_path(&norm_of("/system/bin//dumpsys")));
-        assert!(is_confined_tool_path(&norm_of("/system/bin//screencap")));
-        assert!(is_confined_tool_path(&norm_of("/vendor/bin/settings")));
-        assert!(is_confined_tool_path(&norm_of("/system/bin/settings")));
-        assert!(!is_confined_tool_path(&norm_of(
-            "/system/bin/app_process64"
-        )));
-        assert!(is_confined_tool_path(&norm_of(
-            "/proc/self/root/system_ext/bin/./cmd"
-        )));
-        assert!(!is_confined_tool_path(&norm_of("/system/bin/dumpsysx")));
-
         assert!(is_raw_fb_path(&norm_of("/dev/graphics//fb0")));
         assert!(is_raw_fb_path(&norm_of("/proc/self/root/dev/fb0")));
         assert!(!is_raw_fb_path(&norm_of("/dev/null")));
 
-        assert!(super::is_kgsl_global_telemetry_path(&norm_of(
-            "/sys/class/kgsl/kgsl-3d0/gpubusy"
+        for hidden in [
+            "/data/local/tmp/.pr_su.fingerprint",
+            "/data/local/tmp/.pr_sve.bak",
+            "/data/local/tmp/.pr_sve.log",
+            "/data/local/tmp/.pr_bootstrap",
+            "/data/local/tmp/.prs.sock.lock",
+            "/data/local/tmp/.prs.sock.log",
+        ] {
+            assert!(
+                super::is_hidden_tmp_artifact(&norm_of(hidden)),
+                "must hide {hidden}"
+            );
+        }
+        assert!(!super::is_hidden_tmp_artifact(&norm_of(
+            "/data/local/tmp/other"
         )));
-        assert!(super::is_kgsl_global_telemetry_path(&norm_of(
-            "/sys/devices/platform/soc/3d00000.qcom,kgsl-3d0/kgsl/kgsl-3d0/gpubusy"
+        assert!(super::is_decoy_runtime_dir(&norm_of(
+            "/data/local/tmp/.pr_sve_shim"
         )));
-        assert!(super::is_kgsl_global_telemetry_path(&norm_of(
-            "/proc/self/root/sys/class/kgsl/kgsl-3d0/gpubusy"
+        assert!(super::is_decoy_runtime_dir(&norm_of(
+            "/data/local/tmp/.pr_sve_shim/.sysenv"
         )));
-        assert!(!super::is_kgsl_global_telemetry_path(&norm_of(
-            "/dev/kgsl-3d0"
+        assert!(super::is_decoy_runtime_dir(&norm_of(
+            "/data/local/tmp/.pr_sve_view/phaseroot"
         )));
-        assert!(!super::is_kgsl_global_telemetry_path(&norm_of(
-            "/sys/class/kgsl/kgsl-3d0/gpuclk"
+        assert!(!super::is_decoy_runtime_dir(&norm_of(
+            "/data/local/tmp/.pr_sve_shim2"
         )));
     }
 }

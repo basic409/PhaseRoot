@@ -504,9 +504,6 @@ impl<'a> BootImage<'a> {
         } else {
             (self.trailing, &[][..])
         };
-        let live_len = trail_mid.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
-        let trail_live = &trail_mid[..live_len];
-
         let prefix_len = self.header.header_size
             + pad
             + kernel.len()
@@ -514,6 +511,90 @@ impl<'a> BootImage<'a> {
             + ramdisk.len()
             + ramdisk_pad
             + self.boot_signature.len();
+
+        fn be_u64(b: &[u8]) -> u64 {
+            let mut a = [0u8; 8];
+            a.copy_from_slice(&b[..8]);
+            u64::from_be_bytes(a)
+        }
+
+        // When a valid AVB0 vbmeta block sits at AVBf.vbmeta_offset, preserve its placement:
+        // collapse only leading slack before vbmeta when payload growth demands it, keep vbmeta
+        // 4 KiB-aligned, and rewrite AVBf.vbmeta_offset (plus original_image_size when it equals
+        // vbmeta_offset) so libavb and avbtool never read zeros or stale offsets.
+        if avb_footer.len() == 64 {
+            let orig_img_sz = be_u64(&avb_footer[12..20]) as usize;
+            let vbm_off_u64 = be_u64(&avb_footer[20..28]);
+            let vbm_sz_u64 = be_u64(&avb_footer[28..36]);
+            let footer_start = original.len().saturating_sub(64);
+            if let Ok(vbm_off) = usize::try_from(vbm_off_u64) {
+                if let Ok(vbm_sz) = usize::try_from(vbm_sz_u64) {
+                    let valid = vbm_off >= self.payload_end()
+                        && vbm_off >= self.header.header_size + pad
+                        && vbm_sz >= 64
+                        && original.get(vbm_off..vbm_off + 4) == Some(b"AVB0")
+                        && vbm_off.checked_add(vbm_sz).is_some_and(|vbm_end| {
+                            vbm_end <= footer_start
+                                && trail_mid
+                                    .get(vbm_end - self.payload_end()..)
+                                    .is_some_and(|tail| tail.iter().all(|&b| b == 0))
+                        });
+                    if valid {
+                        let pre_live_len = trail_mid[..vbm_off - self.payload_end()]
+                            .iter()
+                            .rposition(|&b| b != 0)
+                            .map_or(0, |i| i + 1);
+                        let pre_live = &trail_mid[..pre_live_len];
+                        let after_pre = prefix_len
+                            .checked_add(pre_live_len)
+                            .ok_or(BootError::SizeOverflow("avb pre-vbmeta prefix"))?;
+                        let new_vbm_off = if after_pre <= vbm_off {
+                            vbm_off
+                        } else {
+                            align_up(after_pre, PAGE)
+                        };
+                        let new_vbm_end = new_vbm_off
+                            .checked_add(vbm_sz)
+                            .ok_or(BootError::SizeOverflow("avb vbmeta end"))?;
+                        let need = new_vbm_end
+                            .checked_add(avb_footer.len())
+                            .ok_or(BootError::SizeOverflow("avb footer end"))?;
+                        if need > target_len {
+                            return Err(BootError::Truncated {
+                                need,
+                                have: target_len,
+                            });
+                        }
+                        let mut out = Vec::with_capacity(target_len);
+                        out.extend_from_slice(&original[..self.header.header_size]);
+                        out[8..12].copy_from_slice(&(kernel.len() as u32).to_le_bytes());
+                        out[12..16].copy_from_slice(&(ramdisk.len() as u32).to_le_bytes());
+                        out.resize(out.len() + pad, 0);
+                        out.extend_from_slice(kernel);
+                        out.resize(out.len() + kernel_pad, 0);
+                        out.extend_from_slice(ramdisk);
+                        out.resize(out.len() + ramdisk_pad, 0);
+                        out.extend_from_slice(self.boot_signature);
+                        out.extend_from_slice(pre_live);
+                        out.resize(new_vbm_off, 0);
+                        out.extend_from_slice(&original[vbm_off..vbm_off + vbm_sz]);
+                        out.resize(target_len - avb_footer.len(), 0);
+                        let mut footer_copy = [0u8; 64];
+                        footer_copy.copy_from_slice(avb_footer);
+                        footer_copy[20..28].copy_from_slice(&(new_vbm_off as u64).to_be_bytes());
+                        if orig_img_sz == vbm_off {
+                            footer_copy[12..20]
+                                .copy_from_slice(&(new_vbm_off as u64).to_be_bytes());
+                        }
+                        out.extend_from_slice(&footer_copy);
+                        return Ok(out);
+                    }
+                }
+            }
+        }
+
+        let live_len = trail_mid.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+        let trail_live = &trail_mid[..live_len];
         let need = prefix_len + trail_live.len() + avb_footer.len();
         if need > target_len {
             return Err(BootError::Truncated {
@@ -842,5 +923,74 @@ mod tests {
             .expect("shrink should succeed");
         assert_eq!(restored.len(), raw.len());
         assert_eq!(&restored[restored.len() - 64..restored.len() - 60], b"AVBf");
+    }
+
+    fn synth_with_avb(vbm_off: usize, vbm_sz: usize, part_len: usize) -> Vec<u8> {
+        let mut raw = synth_padded(4, &arm64_image(0x2000), &[]);
+        assert!(vbm_off + vbm_sz + 64 <= part_len);
+        raw.resize(part_len, 0);
+        let vb = &mut raw[vbm_off..vbm_off + vbm_sz];
+        vb[0..4].copy_from_slice(b"AVB0");
+        vb[4] = 1;
+        for b in vb.iter_mut().skip(5) {
+            *b = 0x5A;
+        }
+        let ft = part_len - 64;
+        raw[ft..ft + 4].copy_from_slice(b"AVBf");
+        raw[ft + 4..ft + 8].copy_from_slice(&1u32.to_be_bytes());
+        raw[ft + 12..ft + 20].copy_from_slice(&(vbm_off as u64).to_be_bytes());
+        raw[ft + 20..ft + 28].copy_from_slice(&(vbm_off as u64).to_be_bytes());
+        raw[ft + 28..ft + 36].copy_from_slice(&(vbm_sz as u64).to_be_bytes());
+        raw
+    }
+
+    #[test]
+    fn rebuild_to_size_keeps_avb0_at_vbmeta_offset_and_footer_unchanged() {
+        let vbm_off = 0x8000;
+        let vbm_sz = 0x680;
+        let raw = synth_with_avb(vbm_off, vbm_sz, 0x10000);
+        let img = BootImage::parse(&raw).unwrap();
+
+        let grown = img
+            .rebuild_to_size(&raw, &arm64_image(0x3000), &[], raw.len())
+            .expect("grow within slack should succeed");
+        assert_eq!(grown.len(), raw.len());
+        assert_eq!(
+            &grown[vbm_off..vbm_off + vbm_sz],
+            &raw[vbm_off..vbm_off + vbm_sz]
+        );
+        assert_eq!(&grown[raw.len() - 64..], &raw[raw.len() - 64..]);
+        assert!(grown[img.payload_end() + 0x100..vbm_off]
+            .iter()
+            .all(|&b| b == 0));
+    }
+
+    #[test]
+    fn rebuild_to_size_realigns_avb0_and_updates_avbf_when_prefix_crosses_vbmeta_offset() {
+        let vbm_off = 0x8000;
+        let vbm_sz = 0x680;
+        let raw = synth_with_avb(vbm_off, vbm_sz, 0x40000);
+        let img = BootImage::parse(&raw).unwrap();
+
+        let big_kernel = arm64_image(0x8100);
+        let out = img
+            .rebuild_to_size(&raw, &big_kernel, &[], raw.len())
+            .expect("relocatable vbmeta should fit in partition slack");
+        assert_eq!(out.len(), raw.len());
+        let reparsed = BootImage::parse(&out).unwrap();
+        let ft = raw.len() - 64;
+        assert_eq!(&out[ft..ft + 4], b"AVBf");
+        let new_vbm_off = u64::from_be_bytes(out[ft + 20..ft + 28].try_into().unwrap()) as usize;
+        let new_orig_sz = u64::from_be_bytes(out[ft + 12..ft + 20].try_into().unwrap()) as usize;
+        let new_vbm_sz = u64::from_be_bytes(out[ft + 28..ft + 36].try_into().unwrap()) as usize;
+        assert!(new_vbm_off >= reparsed.payload_end());
+        assert_eq!(new_vbm_off % 4096, 0);
+        assert_eq!(new_orig_sz, new_vbm_off);
+        assert_eq!(new_vbm_sz, vbm_sz);
+        assert_ne!(new_vbm_off, vbm_off);
+        assert_eq!(
+            &out[new_vbm_off..new_vbm_off + vbm_sz],
+            &raw[vbm_off..vbm_off + vbm_sz]
+        );
     }
 }

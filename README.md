@@ -111,7 +111,7 @@ flowchart TB
 
 ### Subject View Emulation (SVE)
 
-允许 `su` 不代表可见管理树。三张主体表按 UID 完全解耦：未授权进程查找 `su` 时，内核透明重定向至无密钥、无内核通道的 `pr-sve`；管理树与 `/proc` 的访问控制基于归一化路径执行目录粒度拒绝，确保 `readdir` 与 `lookup` 行为一致。详见 **[SVE 设计说明](docs/SVE.md)**。
+允许 `su` 不代表可见管理树。三张主体表按 UID 完全解耦：未授权进程查找 `su` 时，内核透明重定向至无密钥、无内核通道的 `pr-sve`；系统工具（`dumpsys`/`screencap`/`settings`/`wm`/`cmd`/`service`）始终原生执行，不参与 exec 重定向；管理树与 `/proc` 的访问控制基于归一化路径执行目录粒度拒绝，确保 `readdir` 与 `lookup` 行为一致。旧版 `.pr_sve_shim` 已退役并在升级时清理。详见 **[SVE 设计说明](docs/SVE.md)**。
 
 ### 用户态模块接口（ABI v2）
 

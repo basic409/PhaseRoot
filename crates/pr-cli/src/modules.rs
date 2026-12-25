@@ -174,6 +174,10 @@ pub struct ModuleMeta {
     pub inject_target: Option<String>,
     /// Stateless cross-domain AVC allowlist pairs (`src->dst`) declared by this module.
     pub avc_allow: Vec<(String, String)>,
+    /// Declared external observable surfaces this module intentionally touches.
+    /// Empty means private module directory/process only. Unknown surfaces are rejected
+    /// so a module cannot silently alter PASS_THROUGH behavior.
+    pub observable_surfaces: Vec<String>,
     /// Whether `webroot/index.html` is present for Manager WebUI rendering.
     pub has_webroot: bool,
     layout_requirement: Option<&'static str>,
@@ -207,6 +211,18 @@ pub const CAPABILITIES: &[(&str, &str)] = &[
     ("tee-attest", "declared"),
     ("binder-proxy", "declared"),
 ];
+
+/// Allowed values for `observable_surfaces` in module.prop.
+/// Modules that touch any PASS_THROUGH surface (system tools, KGSL capability,
+/// package visibility, global properties, public PATH/socket/paths) are rejected
+/// at manifest parse time; they must be redesigned at the resource-owner layer.
+pub const ALLOWED_OBSERVABLE_SURFACES: &[&str] =
+    &["module-private", "tee-attestation", "binder-service"];
+
+/// Returns whether a module-declared observable surface is allowed.
+pub fn observable_surface_allowed(surface: &str) -> bool {
+    ALLOWED_OBSERVABLE_SURFACES.contains(&surface)
+}
 
 /// Resolves all capabilities against installed+enabled AND runtime-verified provider modules.
 pub fn resolve_capabilities_live(
@@ -550,7 +566,7 @@ impl ModuleMeta {
             .as_ref()
             .map_or_else(|| "null".to_string(), |u| format!("\"{}\"", json_escape(u)));
         format!(
-            "{{\"id\":\"{}\",\"name\":\"{}\",\"version\":\"{}\",\"version_code\":{},\"update_json\":{},\"author\":\"{}\",\"description\":\"{}\",\"caps\":{},\"caps_hex\":\"0x{:x}\",\"entry\":\"{}\",\"enabled\":{},\"mode\":\"{}\",\"autostart\":{},\"secontext\":{},\"trusted_avc\":{},\"avc_allow\":[{}],\"running\":{},\"pid\":{},\"has_webroot\":{},\"type\":\"{}\",\"requires\":[{}],\"abi\":{},\"inject_state\":\"{}\",\"inject\":{},\"inject_loader\":{},\"inject_target\":{},\"needs_verification\":{},\"layout_requirement\":{},\"unavailable\":{},\"unsupported_requirement\":{}}}",
+            "{{\"id\":\"{}\",\"name\":\"{}\",\"version\":\"{}\",\"version_code\":{},\"update_json\":{},\"author\":\"{}\",\"description\":\"{}\",\"caps\":{},\"caps_hex\":\"0x{:x}\",\"entry\":\"{}\",\"enabled\":{},\"mode\":\"{}\",\"autostart\":{},\"secontext\":{},\"trusted_avc\":{},\"avc_allow\":[{}],\"observable_surfaces\":[{}],\"running\":{},\"pid\":{},\"has_webroot\":{},\"type\":\"{}\",\"requires\":[{}],\"abi\":{},\"inject_state\":\"{}\",\"inject\":{},\"inject_loader\":{},\"inject_target\":{},\"needs_verification\":{},\"layout_requirement\":{},\"unavailable\":{},\"unsupported_requirement\":{}}}",
             json_escape(&self.id),
             json_escape(&self.name),
             json_escape(&self.version),
@@ -567,6 +583,11 @@ impl ModuleMeta {
             sec_json,
             self.trusted_avc,
             avc_allow,
+            self.observable_surfaces
+                .iter()
+                .map(|s| format!("\"{}\"", json_escape(s)))
+                .collect::<Vec<_>>()
+                .join(","),
             rt.running,
             pid_json,
             self.has_webroot,
@@ -688,6 +709,7 @@ pub fn parse_module_prop(raw: &str, dir_name: &str, enabled: bool) -> Result<Mod
     let mut inject_loader: Option<String> = None;
     let mut inject_target: Option<String> = None;
     let mut avc_allow: Vec<(String, String)> = Vec::new();
+    let mut observable_surfaces: Vec<String> = Vec::new();
     // Track field presence separately from non-empty values: empty fields still participate in cross-type and pairing checks.
     let mut saw_stage = false;
     let mut saw_entry = false;
@@ -801,6 +823,18 @@ pub fn parse_module_prop(raw: &str, dir_name: &str, enabled: bool) -> Result<Mod
                     let pair = (src.to_string(), dst.to_string());
                     if !avc_allow.contains(&pair) {
                         avc_allow.push(pair);
+                    }
+                }
+            }
+            "observable_surfaces" => {
+                for surface in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    if !observable_surface_allowed(surface) {
+                        return Err(format!(
+                            "observable surface '{surface}' is forbidden; PASS_THROUGH surfaces (system tools, KGSL capability, package visibility, global props, public PATH/sockets/paths) must stay unchanged"
+                        ));
+                    }
+                    if !observable_surfaces.iter().any(|s| s == surface) {
+                        observable_surfaces.push(surface.to_owned());
                     }
                 }
             }
@@ -957,6 +991,7 @@ pub fn parse_module_prop(raw: &str, dir_name: &str, enabled: bool) -> Result<Mod
         inject_loader,
         inject_target,
         avc_allow,
+        observable_surfaces,
         has_webroot,
         layout_requirement: None,
     })
@@ -1788,7 +1823,11 @@ fn maybe_normalize_app_domain(meta: &ModuleMeta) {
     }
     if let Ok(cur) = fs::read_to_string("/proc/self/attr/current") {
         if cur.trim_end_matches('\0').starts_with("u:r:untrusted_app") {
-            let _ = fs::write("/proc/self/attr/current", b"u:r:shell:s0\0");
+            if let Err(e) = fs::write("/proc/self/attr/current", b"u:r:shell:s0\0") {
+                eprintln!(
+                    "warn: normalize module SELinux domain to u:r:shell:s0 failed: {e} (module keeps non-keystore domain)"
+                );
+            }
         }
     }
 }
@@ -2327,9 +2366,35 @@ pub fn stop_module(base_dir: &Path, id: &str) -> Result<bool, String> {
             after.running, after.unknown
         ));
     }
+    if module_meta_touches_keystore(base_dir, id) {
+        let _ = crate::boot_flash::repair_keystore_dir();
+    }
     let _ = fs::remove_file(run_dir.join("pid"));
     let _ = fs::remove_file(run_dir.join("starttime"));
     Ok(true)
+}
+
+fn module_meta_touches_keystore(base_dir: &Path, id: &str) -> bool {
+    let Ok(dir) = module_path(base_dir, id) else {
+        return false;
+    };
+    let Ok(raw) = fs::read_to_string(dir.join("module.prop")) else {
+        return false;
+    };
+    match parse_module_prop(&raw, id, true) {
+        Ok(meta) => {
+            meta.trusted_avc
+                || meta
+                    .avc_allow
+                    .iter()
+                    .any(|(s, t)| s.contains("keystore") || t.contains("keystore"))
+                || meta
+                    .secontext
+                    .as_deref()
+                    .is_some_and(|c| c.contains("keystore"))
+        }
+        Err(_) => false,
+    }
 }
 
 pub fn read_module_logs(base_dir: &Path, id: &str, max_bytes: usize) -> (String, String) {
@@ -2756,10 +2821,15 @@ pub fn set_module_enabled(base_dir: &Path, id: &str, enabled: bool) -> Result<()
 }
 
 pub fn remove_module(secrets: Option<&Secrets>, base_dir: &Path, id: &str) -> Result<(), String> {
-    remove_module_with(base_dir, id, |dir, script, meta| {
+    let touches_keystore = module_meta_touches_keystore(base_dir, id);
+    let res = remove_module_with(base_dir, id, |dir, script, meta| {
         let secrets = secrets.ok_or("uninstall hook requires PhaseRoot credentials")?;
         run_uninstall_hook(secrets, dir, script, meta)
-    })
+    });
+    if res.is_ok() && touches_keystore {
+        let _ = crate::boot_flash::repair_keystore_dir();
+    }
+    res
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -4203,6 +4273,40 @@ mod compatibility_tests {
             .contains("\"avc_allow\":[\"u:r:keystore:s0->u:object_r:adb_data_file:s0\""));
         assert!(parse_module_prop("id=bad\navc_allow=u:r:keystore:s0", "bad", true).is_err());
         assert!(parse_module_prop("id=bad\navc_allow=bad->u:r:keystore:s0", "bad", true).is_err());
+    }
+
+    #[test]
+    fn observable_surfaces_are_restricted_to_private_and_tee_channels() {
+        let ok = parse_module_prop(
+            "id=demo\nobservable_surfaces=module-private,tee-attestation",
+            "demo",
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            ok.observable_surfaces,
+            ["module-private", "tee-attestation"]
+        );
+        assert!(ok
+            .to_json()
+            .contains("\"observable_surfaces\":[\"module-private\",\"tee-attestation\"]"));
+        for forbidden in [
+            "system-tools",
+            "kgsl-capability",
+            "package-visibility",
+            "global-props",
+            "public-path",
+            "public-socket",
+            "PATH",
+        ] {
+            let err = parse_module_prop(
+                &format!("id=demo\nobservable_surfaces={forbidden}"),
+                "demo",
+                true,
+            )
+            .expect_err("PASS_THROUGH surface must be rejected");
+            assert!(err.contains("observable surface"), "{err}");
+        }
     }
 
     #[test]
