@@ -1122,7 +1122,10 @@ mod imp {
             // shell script that needs these and silently fails without them (measured: the phase
             // probed 180 times while the same command from adb succeeded). Set the three that matter
             // and leave the rest alone.
-            .env("PATH", "/system/bin:/system/xbin:/system_ext/bin:/vendor/bin:/odm/bin")
+            .env(
+                "PATH",
+                "/system/bin:/system/xbin:/system_ext/bin:/vendor/bin:/odm/bin",
+            )
             .env("ANDROID_ROOT", "/system")
             .env("ANDROID_DATA", "/data")
             .stdin(std::process::Stdio::null())
