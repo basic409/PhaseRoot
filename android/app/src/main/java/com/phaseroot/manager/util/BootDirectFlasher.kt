@@ -1009,6 +1009,114 @@ class BootDirectFlasher internal constructor(
     }
 
     /**
+     * Automatically restores stock `boot<slot>` without user-supplied image files:
+     * prefers verified stock backup, otherwise dumps live `boot<slot>` and runs `patch-engine unpatch`.
+     */
+    fun restoreStockAuto(
+        channel: DirectRootChannel,
+        patchEngine: BootPatchEngine,
+    ): Flow<UninstallStageEvent> = flow {
+        val total = 3
+        val bundledStubFp = bundledStubFpOverride ?: patchEngine.bundledStubFingerprint()
+        val info = querySlotInfoCore(channel, bundledStubFp, checkInitBoot = false).getOrElse { err ->
+            emit(
+                UninstallStageEvent(
+                    stepIndex = 1, totalSteps = total, stageTitle = "读取分区失败",
+                    logLine = err.message ?: "无法查询活动槽位",
+                    error = err.message ?: "读取分区失败",
+                )
+            )
+            return@flow
+        }
+        emit(
+            UninstallStageEvent(
+                stepIndex = 1, totalSteps = total, stageTitle = "确认活动槽位",
+                logLine = "活动分区 ${info.bootPartitionName}",
+            )
+        )
+
+        val workDir = cacheDir("phaseroot-direct-flash")
+        var unpatchedFile: File? = null
+        var unpatchedSha: String? = null
+        val sourceDesc: String
+        if (info.hasStockBackup && info.backupSha256.isNotBlank()) {
+            sourceDesc = "使用已校验原厂备份"
+        } else {
+            val dumped = File(workDir, "current_${info.bootPartitionName}.img")
+            if (dumped.exists()) dumped.delete()
+            val (drc, dout, derr) = runBootPrctl(
+                channel, "dump", "--partition", "boot", "--out", dumped.absolutePath,
+                "--chown-uid", uidProvider().toString(),
+            )
+            if (drc != 0 || !dumped.isFile || dumped.length() <= 4096L) {
+                val msg = derr.ifBlank { dout }.ifBlank { "boot dump 失败 (rc=$drc)" }
+                emit(
+                    UninstallStageEvent(
+                        stepIndex = 2, totalSteps = total, stageTitle = "读取当前 boot 失败",
+                        logLine = msg,
+                        error = msg,
+                    )
+                )
+                return@flow
+            }
+            val unpatched = File(workDir, "stock_${info.bootPartitionName}.img")
+            if (unpatched.exists()) unpatched.delete()
+            val (uOk, uLog, uErr) = executor.unpatchBoot(dumped, unpatched)
+            if (!uOk || !unpatched.isFile || unpatched.length() <= 4096L) {
+                val msg = uErr ?: uLog ?: "patch-engine unpatch 失败"
+                emit(
+                    UninstallStageEvent(
+                        stepIndex = 2, totalSteps = total, stageTitle = "自动还原镜像失败",
+                        logLine = msg,
+                        error = msg,
+                    )
+                )
+                return@flow
+            }
+            unpatchedFile = unpatched
+            unpatchedSha = sha256File(unpatched)
+            sourceDesc = "已从当前 ${info.bootPartitionName} 自动剥离补丁"
+        }
+        emit(
+            UninstallStageEvent(
+                stepIndex = 2, totalSteps = total, stageTitle = "已准备原厂镜像",
+                logLine = sourceDesc,
+                restoreSource = sourceDesc,
+            )
+        )
+
+        val restoreArgs = mutableListOf("restore", "--partition", "boot")
+        if (unpatchedFile != null && !unpatchedSha.isNullOrBlank()) {
+            restoreArgs += listOf("--backup", unpatchedFile.absolutePath, "--expect-sha256", unpatchedSha)
+        }
+        val (rrc, rout, rerr) = runBootPrctl(channel, *restoreArgs.toTypedArray(), timeoutSeconds = 120L)
+        if (rrc != 0) {
+            val msg = rerr.ifBlank { rout }.trim().ifBlank { "prctl boot restore 失败 (rc=$rrc)" }
+            emit(
+                UninstallStageEvent(
+                    stepIndex = 3, totalSteps = total, stageTitle = "还原失败",
+                    logLine = msg,
+                    error = msg,
+                )
+            )
+            return@flow
+        }
+        val j = parseLastJsonObject(rout)
+        val sha = (j?.get("sha256") as? String).orEmpty().ifBlank { unpatchedSha.orEmpty() }
+        val part = (j?.get("partition") as? String).orEmpty().ifBlank { info.bootPartitionName }
+        emit(
+            UninstallStageEvent(
+                stepIndex = 3, totalSteps = total, stageTitle = "原厂 boot 还原完成",
+                logLine = "$part · SHA-256 ${sha.take(16)}…",
+                completed = true,
+                verifiedSha256 = sha,
+                restoredPartition = part,
+                restoreSource = sourceDesc,
+            )
+        )
+    }.flowOn(Dispatchers.IO)
+
+    /**
      * Complete in-app uninstall pipeline:
      * 1. Query active boot slot and stock backup / partition info.
      * 2. Prepare a verified stock `boot.img` (custom stock file -> verified stock backup -> auto-unpatch via `libpatch_engine.so unpatch`).

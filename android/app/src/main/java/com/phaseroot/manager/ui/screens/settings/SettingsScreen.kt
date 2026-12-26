@@ -317,21 +317,18 @@ fun SettingsScreen(
                                 }
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = "SVE 设置",
+                                        text = "SVE 配置",
                                         style = MaterialTheme.typography.titleSmall,
                                         color = colors.textPrimary,
                                     )
                                     Spacer(modifier = Modifier.height(2.dp))
+                                    val tableLabel = if (state.sveStatus.decoySu) "TABLE_VIEW" else "TABLE_TREE"
                                     val statusText = when {
-                                        state.isSveBusy -> "正在同步 SVE..."
-                                        state.sveStatus.enabled && state.sveStatus.decoySu && state.sveStatus.runtimeUids.size != state.sveStatus.uids.size ->
-                                            "已启用 · Decoy SU · 内核 ${state.sveStatus.runtimeUids.size}/${state.sveStatus.uids.size}"
-                                        state.sveStatus.enabled && state.sveStatus.decoySu ->
-                                            "已启用 · Decoy SU · 生效 ${state.sveStatus.runtimeUids.size} 个应用"
+                                        state.isSveBusy -> "正在同步 SVE 状态..."
                                         state.sveStatus.enabled && state.sveStatus.runtimeUids.size != state.sveStatus.uids.size ->
-                                            "已启用 · 内核 ${state.sveStatus.runtimeUids.size}/${state.sveStatus.uids.size}"
-                                        state.sveStatus.enabled -> "已启用 · 生效 ${state.sveStatus.runtimeUids.size} 个应用"
-                                        else -> "未启用 · 点此配置 SVE 选项"
+                                            "已启用 · $tableLabel · 内核 ${state.sveStatus.runtimeUids.size}/${state.sveStatus.uids.size}"
+                                        state.sveStatus.enabled -> "已启用 · $tableLabel · 生效 UID ${state.sveStatus.runtimeUids.size}"
+                                        else -> "未启用 · 配置内核与框架层隔离项"
                                     }
                                     val statusColor by animateColorAsState(
                                         targetValue = if (state.sveStatus.enabled) MaterialTheme.colorScheme.primary else colors.textSecondary,
@@ -354,7 +351,7 @@ fun SettingsScreen(
                                 }
                                 Icon(
                                     imageVector = Icons.Rounded.ChevronRight,
-                                    contentDescription = "进入 SVE 设置",
+                                    contentDescription = "进入 SVE 配置",
                                     tint = colors.textSecondary,
                                     modifier = Modifier.size(20.dp),
                                 )
@@ -453,13 +450,13 @@ fun SettingsScreen(
                                 )
                                 Spacer(modifier = Modifier.height(2.dp))
                                 Text(
-                                    text = "在应用内自动停止模块与服务、修复 Keystore、还原原厂 boot 并清理残留，无需手动刷回原生镜像",
+                                    text = "自动还原原厂 boot 或彻底卸载 PhaseRoot",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = colors.textSecondary,
                                 )
                             }
                             OutlinedButton(
-                                onClick = onOpenUninstall,
+                                onClick = { viewModel.openRestoreSheet() },
                                 shape = RoundedCornerShape(14.dp),
                                 border = BorderStroke(1.dp, colors.outlineSubtle),
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
@@ -754,6 +751,17 @@ fun SettingsScreen(
             }
         }
         }
+    }
+
+    if (state.showRestoreSheet) {
+        RestoreUninstallSheet(
+            state = state,
+            onKeyChange = viewModel::updateRestoreKeyInput,
+            onRestore = viewModel::runAutoRestoreStock,
+            onUninstall = viewModel::runAutoCompleteUninstall,
+            onReboot = viewModel::rebootAfterRestore,
+            onDismiss = viewModel::dismissRestoreSheet,
+        )
     }
 
 }

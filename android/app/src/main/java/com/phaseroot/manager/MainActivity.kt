@@ -171,6 +171,8 @@ private fun PhaseRootRootShell(container: AppContainer) {
                 SettingsViewModel::class.java -> SettingsViewModel(
                     container.repository,
                     appUpdateManager = container.appUpdateManager,
+                    bootPatchEngine = container.bootPatchEngine,
+                    appContext = container.appContext,
                 ) as T
                 else -> error("Unknown ViewModel class: ${modelClass.name}")
             }

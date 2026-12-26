@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
 package com.phaseroot.manager.ui.screens.settings
 
+import android.content.Context
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.phaseroot.manager.BootStageJobService
+import com.phaseroot.manager.data.bridge.KeyDerivation
 import com.phaseroot.manager.data.model.AppPreferences
 import com.phaseroot.manager.data.model.BootPropStatus
 import com.phaseroot.manager.data.model.BridgeResult
@@ -13,8 +16,13 @@ import com.phaseroot.manager.data.repo.PhaseRootRepository
 import com.phaseroot.manager.util.AppUpdateDownloadState
 import com.phaseroot.manager.util.AppUpdateInfo
 import com.phaseroot.manager.util.AppUpdateManager
+import com.phaseroot.manager.util.BootDirectFlasher
+import com.phaseroot.manager.util.BootPatchEngine
+import com.phaseroot.manager.util.DirectRootChannel
 import com.phaseroot.manager.util.GitHubUpdateChecker
+import com.phaseroot.manager.util.RebootMode
 import com.phaseroot.manager.util.UpdateCheckResult
+import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.coroutineScope
@@ -38,12 +46,29 @@ data class SettingsUiState(
     val showUpdateSheet: Boolean = false,
     val updateCheckStatusText: String? = null,
     val snackbarMessage: String? = null,
+    val showRestoreSheet: Boolean = false,
+    val restoreKeyInput: String = "",
+    val hasStoredKey: Boolean = false,
+    val isRestoreBusy: Boolean = false,
+    val restoreAction: String = "",
+    val restoreStep: Int = 0,
+    val restoreTotalSteps: Int = 3,
+    val restoreStage: String = "",
+    val restoreError: String? = null,
+    val restoreDone: Boolean = false,
+    val restoreVerifiedSha: String? = null,
+    val restorePartition: String? = null,
 )
 
 class SettingsViewModel(
     private val repository: PhaseRootRepository,
     private val appUpdateManager: AppUpdateManager? = null,
+    private val bootPatchEngine: BootPatchEngine? = null,
+    private val appContext: Context? = null,
 ) : ViewModel() {
+
+    private val directFlasher: BootDirectFlasher? = appContext?.let { BootDirectFlasher(it) }
+    private var lastRestoreChannel: DirectRootChannel? = null
 
     private val _uiState = MutableStateFlow(
         SettingsUiState(
@@ -359,5 +384,187 @@ class SettingsViewModel(
 
     fun clearSnackbar() {
         _uiState.update { it.copy(snackbarMessage = null) }
+    }
+
+    fun openRestoreSheet() {
+        _uiState.update {
+            it.copy(
+                showRestoreSheet = true,
+                hasStoredKey = repository.getRawPrivateKey().isNotBlank(),
+                isRestoreBusy = false,
+                restoreAction = "",
+                restoreStep = 0,
+                restoreTotalSteps = 3,
+                restoreStage = "",
+                restoreError = null,
+                restoreDone = false,
+                restoreVerifiedSha = null,
+                restorePartition = null,
+            )
+        }
+    }
+
+    fun dismissRestoreSheet() {
+        if (_uiState.value.isRestoreBusy) return
+        _uiState.update { it.copy(showRestoreSheet = false) }
+    }
+
+    fun updateRestoreKeyInput(value: String) {
+        _uiState.update { it.copy(restoreKeyInput = value, restoreError = null) }
+    }
+
+    private fun resolveRestoreChannel(flasher: BootDirectFlasher): DirectRootChannel? {
+        val raw = KeyDerivation.normalizePrivateKey(_uiState.value.restoreKeyInput)
+            .ifBlank { KeyDerivation.normalizePrivateKey(repository.getRawPrivateKey()) }
+        val keyHex = if (raw.isNotEmpty()) {
+            runCatching {
+                KeyDerivation.deriveKeyBytes(raw).joinToString("") { "%02x".format(it) }
+            }.getOrNull()
+        } else {
+            null
+        }
+        return flasher.detectChannel(keyHex)
+    }
+
+    fun runAutoRestoreStock() {
+        val cur = _uiState.value
+        if (cur.isRestoreBusy) return
+        val flasher = directFlasher
+        val engine = bootPatchEngine
+        if (flasher == null || engine == null) {
+            _uiState.update { it.copy(restoreError = "当前环境不支持内部还原") }
+            return
+        }
+        _uiState.update {
+            it.copy(
+                isRestoreBusy = true,
+                restoreAction = "restore",
+                restoreStep = 0,
+                restoreTotalSteps = 3,
+                restoreStage = "正在定位通道...",
+                restoreError = null,
+                restoreDone = false,
+                restoreVerifiedSha = null,
+                restorePartition = null,
+            )
+        }
+        viewModelScope.launch {
+            val channel = withContext(Dispatchers.IO) { resolveRestoreChannel(flasher) }
+            if (channel == null) {
+                _uiState.update {
+                    it.copy(isRestoreBusy = false, restoreError = "未检测到可用通道，请检查密钥")
+                }
+                return@launch
+            }
+            lastRestoreChannel = channel
+            try {
+                flasher.restoreStockAuto(channel, engine).collect { ev ->
+                    _uiState.update {
+                        it.copy(
+                            restoreStep = ev.stepIndex,
+                            restoreTotalSteps = ev.totalSteps.coerceAtLeast(1),
+                            restoreStage = ev.stageTitle,
+                            restoreError = ev.error,
+                            restoreDone = ev.completed,
+                            restoreVerifiedSha = ev.verifiedSha256 ?: it.restoreVerifiedSha,
+                            restorePartition = ev.restoredPartition ?: it.restorePartition,
+                        )
+                    }
+                }
+                if (_uiState.value.restoreDone) {
+                    repository.invalidatePartitionHashCache()
+                }
+            } catch (t: Throwable) {
+                _uiState.update { it.copy(restoreError = t.message ?: "还原失败") }
+            } finally {
+                _uiState.update { it.copy(isRestoreBusy = false) }
+            }
+        }
+    }
+
+    fun runAutoCompleteUninstall() {
+        val cur = _uiState.value
+        if (cur.isRestoreBusy) return
+        val flasher = directFlasher
+        val engine = bootPatchEngine
+        val ctx = appContext
+        if (flasher == null || engine == null || ctx == null) {
+            _uiState.update { it.copy(restoreError = "当前环境不支持内部卸载") }
+            return
+        }
+        _uiState.update {
+            it.copy(
+                isRestoreBusy = true,
+                restoreAction = "uninstall",
+                restoreStep = 0,
+                restoreTotalSteps = 5,
+                restoreStage = "正在定位通道...",
+                restoreError = null,
+                restoreDone = false,
+                restoreVerifiedSha = null,
+                restorePartition = null,
+            )
+        }
+        viewModelScope.launch {
+            val channel = withContext(Dispatchers.IO) { resolveRestoreChannel(flasher) }
+            if (channel == null) {
+                _uiState.update {
+                    it.copy(isRestoreBusy = false, restoreError = "未检测到可用通道，请检查密钥")
+                }
+                return@launch
+            }
+            lastRestoreChannel = channel
+            try {
+                flasher.runCompleteUninstall(
+                    channel = channel,
+                    patchEngine = engine,
+                    customStockFile = null,
+                    cleanForeign = false,
+                    onCleanLocalState = {
+                        runCatching { BootStageJobService.cancelAll(ctx) }
+                        runCatching { repository.clearStoredPassphrase() }
+                        runCatching { repository.clearPrivateKey() }
+                        runCatching {
+                            listOf("pass.tmp", "pass.config.tmp", "pass.seal.tmp", "pass.sealed")
+                                .forEach { name ->
+                                    File(ctx.noBackupFilesDir, name).takeIf { f -> f.exists() }?.delete()
+                                }
+                        }
+                    },
+                ).collect { ev ->
+                    _uiState.update {
+                        it.copy(
+                            restoreStep = ev.stepIndex,
+                            restoreTotalSteps = ev.totalSteps.coerceAtLeast(1),
+                            restoreStage = ev.stageTitle,
+                            restoreError = ev.error,
+                            restoreDone = ev.completed,
+                            restoreVerifiedSha = ev.verifiedSha256 ?: it.restoreVerifiedSha,
+                            restorePartition = ev.restoredPartition ?: it.restorePartition,
+                        )
+                    }
+                }
+                if (_uiState.value.restoreDone) {
+                    repository.invalidatePartitionHashCache()
+                }
+            } catch (t: Throwable) {
+                _uiState.update { it.copy(restoreError = t.message ?: "卸载失败") }
+            } finally {
+                _uiState.update { it.copy(isRestoreBusy = false) }
+            }
+        }
+    }
+
+    fun rebootAfterRestore() {
+        val flasher = directFlasher ?: return
+        val channel = lastRestoreChannel ?: return
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                flasher.rebootDevice(channel, RebootMode.NORMAL)
+            }
+            res.onFailure { err ->
+                _uiState.update { it.copy(snackbarMessage = err.message ?: "重启失败") }
+            }
+        }
     }
 }
