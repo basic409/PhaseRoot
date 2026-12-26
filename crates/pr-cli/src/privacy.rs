@@ -174,10 +174,17 @@ fn write_setting(key: &str, value: &str) -> Result<(), String> {
     run_tool("settings", &["put", "secure", key, value]).map(|_| ())
 }
 
+fn delete_setting(key: &str) -> Result<(), String> {
+    run_tool("settings", &["delete", "secure", key]).map(|_| ())
+}
+
 pub trait PlatformTools {
     fn packages_for_uid(&self, uid: u32) -> Result<Vec<String>, String>;
     fn read_setting(&self, key: &str) -> Result<String, String>;
     fn write_setting(&self, key: &str, value: &str) -> Result<(), String>;
+    fn delete_setting(&self, key: &str) -> Result<(), String> {
+        self.write_setting(key, "")
+    }
     fn appops_mode(&self, pkg: &str, op: &str) -> Result<String, String>;
     fn set_appops(&self, pkg: &str, op: &str, mode: &str) -> Result<(), String>;
 }
@@ -195,6 +202,10 @@ impl PlatformTools for RealPlatformTools {
 
     fn write_setting(&self, key: &str, value: &str) -> Result<(), String> {
         write_setting(key, value)
+    }
+
+    fn delete_setting(&self, key: &str) -> Result<(), String> {
+        delete_setting(key)
     }
 
     fn appops_mode(&self, pkg: &str, op: &str) -> Result<String, String> {
@@ -276,6 +287,20 @@ pub fn apply_with(tools: &dyn PlatformTools, uid: u32, state_dir: &str) -> Resul
     let mut items = Vec::new();
     for pkg in &packages {
         for op in DENIED_OPS {
+            // Leave ops that are already at native `default` / `deny` / `ignore` untouched so
+            // SVE-on does not stamp an explicit 6-op package deny override detectable via
+            // `cmd appops get` / `AppOpsManager.unsafeCheckOpNoThrow`.
+            let current = tools.appops_mode(pkg, op);
+            if let Ok(ref mode) = current {
+                if matches!(mode.as_str(), "default" | "deny" | "ignore") {
+                    items.push(Item {
+                        name: format!("appops {pkg} {op}"),
+                        ok: true,
+                        detail: format!("already native {mode} (no override written)"),
+                    });
+                    continue;
+                }
+            }
             let applied = tools.set_appops(pkg, op, "deny");
             let observed = tools.appops_mode(pkg, op);
             let ok = applied.is_ok() && observed.as_deref().is_ok_and(is_denied);
@@ -304,7 +329,12 @@ pub fn apply_with(tools: &dyn PlatformTools, uid: u32, state_dir: &str) -> Resul
             });
             continue;
         }
-        let wrote = tools.write_setting(key, &next);
+        // Removing the last observer must delete the setting (restoring native `null`), not write "".
+        let wrote = if next.is_empty() {
+            tools.delete_setting(key)
+        } else {
+            tools.write_setting(key, &next)
+        };
         match tools.read_setting(key) {
             Ok(observed) => {
                 let still = packages
@@ -448,6 +478,19 @@ pub fn revert_with(tools: &dyn PlatformTools, uid: u32, state_dir: &str) -> Resu
             "allow" | "deny" | "ignore" | "default" | "foreground" | "ask"
         );
         if !valid_pkg || !DENIED_OPS.contains(&op) || !valid_mode {
+            continue;
+        }
+        // If apply_with skipped a native `default` op without writing an override, do not write
+        // an explicit `default` or `allow` back during revert.
+        if mode == "default" {
+            if !packages.iter().any(|p| p == pkg) {
+                packages.push(pkg.to_string());
+            }
+            items.push(Item {
+                name: format!("appops {pkg} {op}"),
+                ok: true,
+                detail: "left at native default".to_string(),
+            });
             continue;
         }
         let wrote = tools.set_appops(pkg, op, mode);
@@ -802,6 +845,8 @@ mod tests {
         fail_set_op_once: std::cell::Cell<bool>,
         ops: std::cell::RefCell<std::collections::BTreeMap<(&'static str, &'static str), String>>,
         settings: std::cell::RefCell<std::collections::BTreeMap<&'static str, String>>,
+        deleted_settings: std::cell::RefCell<Vec<String>>,
+        set_op_calls: std::cell::RefCell<Vec<(&'static str, &'static str, String)>>,
     }
 
     impl MockTools {
@@ -822,6 +867,8 @@ mod tests {
                 fail_set_op_once: std::cell::Cell::new(false),
                 ops: std::cell::RefCell::new(ops),
                 settings: std::cell::RefCell::new(settings),
+                deleted_settings: std::cell::RefCell::new(Vec::new()),
+                set_op_calls: std::cell::RefCell::new(Vec::new()),
             }
         }
     }
@@ -856,6 +903,19 @@ mod tests {
             Ok(())
         }
 
+        fn delete_setting(&self, key: &str) -> Result<(), String> {
+            self.deleted_settings.borrow_mut().push(key.to_string());
+            if let Some(slot) = self
+                .settings
+                .borrow_mut()
+                .iter_mut()
+                .find(|(k, _)| **k == key)
+            {
+                *slot.1 = String::new();
+            }
+            Ok(())
+        }
+
         fn appops_mode(&self, pkg: &str, op: &str) -> Result<String, String> {
             if self.fail_get_op {
                 return Err("appops service unavailable".into());
@@ -870,6 +930,11 @@ mod tests {
         }
 
         fn set_appops(&self, pkg: &str, op: &str, mode: &str) -> Result<(), String> {
+            self.set_op_calls.borrow_mut().push((
+                Box::leak(pkg.to_string().into_boxed_str()),
+                Box::leak(op.to_string().into_boxed_str()),
+                mode.to_string(),
+            ));
             if self.fail_set_op_once.replace(false) {
                 return Err("transient set_appops failure".into());
             }
@@ -883,6 +948,41 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    #[test]
+    fn apply_skips_native_default_appops_and_deletes_empty_setting() {
+        let dir = std::env::temp_dir().join(format!("pr-priv-zero-fp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tools = MockTools::new();
+        tools
+            .ops
+            .borrow_mut()
+            .insert(("com.test.app", "PROJECT_MEDIA"), "default".to_string());
+        tools
+            .ops
+            .borrow_mut()
+            .insert(("com.test.app", "READ_CLIPBOARD"), "default".to_string());
+        apply_with(&tools, 10319, &dir.to_string_lossy()).unwrap();
+        let calls = tools.set_op_calls.borrow();
+        assert!(
+            !calls
+                .iter()
+                .any(|(_, op, _)| *op == "PROJECT_MEDIA" || *op == "READ_CLIPBOARD"),
+            "native default ops must not receive an explicit deny override: {calls:?}"
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|(_, op, m)| *op == "MANAGE_EXTERNAL_STORAGE" && m == "deny"),
+            "explicitly allowed ops must still be denied"
+        );
+        let deleted = tools.deleted_settings.borrow();
+        assert!(
+            deleted.iter().any(|k| k == "enabled_accessibility_services"),
+            "removing the last accessibility component must call settings delete, not put empty string"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

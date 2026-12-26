@@ -597,7 +597,55 @@ __stub_do_filp_open:
     tbz    x9, #63, __orig_do_filp_open
     ldrb   w11, [x9]
     cmp    w11, #0x2f                  // '/'
+    b.eq   .Lfo_abs
+    cbz    w11, __orig_do_filp_open
+    // Relative-path pre-filter for keystore write guard:
+    // admit 'persistent*'/'perboot*' ('pe'), 'user_*' ('us'), 'keystore/...' ('ke'),
+    // 'misc/keystore/...' ('mi'), and './', '../', '.masterkey' ('.' followed by '/', '.', 'm').
+    cmp    w11, #0x70                  // 'p'
+    b.ne   .Lfo_rel_u
+    ldrb   w11, [x9, #1]
+    cbz    w11, __orig_do_filp_open
+    cmp    w11, #0x65                  // 'e'
+    b.eq   1f
+    b      __orig_do_filp_open
+.Lfo_rel_u:
+    cmp    w11, #0x75                  // 'u'
+    b.ne   .Lfo_rel_k
+    ldrb   w11, [x9, #1]
+    cbz    w11, __orig_do_filp_open
+    cmp    w11, #0x73                  // 's'
+    b.eq   1f
+    b      __orig_do_filp_open
+.Lfo_rel_k:
+    cmp    w11, #0x6b                  // 'k'
+    b.ne   .Lfo_rel_m
+    ldrb   w11, [x9, #1]
+    cbz    w11, __orig_do_filp_open
+    cmp    w11, #0x65                  // 'e'
+    b.eq   1f
+    b      __orig_do_filp_open
+.Lfo_rel_m:
+    cmp    w11, #0x6d                  // 'm'
+    b.ne   .Lfo_rel_dot
+    ldrb   w11, [x9, #1]
+    cbz    w11, __orig_do_filp_open
+    cmp    w11, #0x69                  // 'i'
+    b.eq   1f
+    b      __orig_do_filp_open
+.Lfo_rel_dot:
+    cmp    w11, #0x2e                  // '.'
     b.ne   __orig_do_filp_open
+    ldrb   w11, [x9, #1]
+    cbz    w11, __orig_do_filp_open
+    cmp    w11, #0x2f                  // '/' -> './'
+    b.eq   1f
+    cmp    w11, #0x2e                  // '.' -> '../'
+    b.eq   1f
+    cmp    w11, #0x6d                  // 'm' -> '.masterkey'
+    b.eq   1f
+    b      __orig_do_filp_open
+.Lfo_abs:
     // Same as `__stub_filename_lookup`: skip repeated '/', admit protected prefixes or '.',
     // and scan remaining bytes (<= 4096) for `..` before falling through to stock.
     mov    x10, x9
@@ -663,37 +711,6 @@ __stub_do_filp_open:
     msr    daif, x16
     b      __orig_do_filp_open
     .size  __stub_do_filp_open, . - __stub_do_filp_open
-
-    // `binder_transaction` entry hook: only an isolated subject can be affected, so the stub does no
-    // filtering itself - it saves the call-clobbered registers, calls Rust, and always tail-calls the
-    // stock function. Rust invalidates the transaction by writing an impossible target handle, which
-    // makes the driver produce its own BR_FAILED_REPLY.
-    .globl __stub_binder_transaction
-    .type  __stub_binder_transaction,%function
-    .p2align 4
-__stub_binder_transaction:
-    .inst  0xd503245f                  // bti c
-    mrs    x16, daif
-    msr    daifset, #2
-    stp    x29, x30, [sp, #-16]!
-    mov    x29, sp
-    stp    x16, x18, [sp, #-16]!
-    stp    x0, x1, [sp, #-16]!
-    stp    x2, x3, [sp, #-16]!
-    stp    x4, x5, [sp, #-16]!
-    mov    x0, x2                      // tr
-    mov    x1, x3                      // reply
-    mov    x2, x18                     // saved_x18
-    bl     rust_binder_transaction
-    ldp    x4, x5, [sp], #16
-    ldp    x2, x3, [sp], #16
-    ldp    x0, x1, [sp], #16
-    ldp    x16, x18, [sp], #16
-    ldp    x29, x30, [sp], #16
-    msr    daif, x16
-    b      __orig_binder_transaction
-    .size  __stub_binder_transaction, . - __stub_binder_transaction
-
 
     // Audit suppression hook: `slow_avc_audit`. Trusted operations (cred with trusted AVC bit)
     // return immediately without emitting `avc: denied`; denials for other subjects are audited
@@ -761,68 +778,6 @@ __orig_do_filp_open:
     .inst  0xd503201f                  // nop
     .inst  0x14000000                  // b .
     .size  __orig_do_filp_open, . - __orig_do_filp_open
-
-    .globl __orig_binder_transaction
-    .type  __orig_binder_transaction,%function
-    .p2align 4
-__orig_binder_transaction:
-    .inst  0xd503245f                  // bti c
-    .inst  0xd503201f                  // nop
-    .inst  0xd503201f                  // nop
-    .inst  0x14000000                  // b .
-    .size  __orig_binder_transaction, . - __orig_binder_transaction
-
-    // `__arm64_sys_ioctl` entry hook (LTO inlines vfs_ioctl into the syscall wrapper):
-    // x0 = struct pt_regs *, regs[1] @ +8 = cmd, regs[2] @ +16 = arg.
-    // Fast-path filters to KGSL ioctl type (0x09) and tail-calls the stock replay trampoline
-    // for every other ioctl so hot filesystem/display ioctls pay almost nothing. Rust handles
-    // KGSL cross-process GPU ownership isolation.
-    .globl __stub_vfs_ioctl
-    .type  __stub_vfs_ioctl,%function
-    .p2align 4
-__stub_vfs_ioctl:
-    .inst  0xd503245f                  // bti c
-    ldr    w9, [x0, #8]                // regs->regs[1] (cmd)
-    ubfx   w9, w9, #8, #8              // _IOC_TYPE(cmd) in bits [15:8]
-    cmp    w9, #0x09                   // KGSL_IOC_TYPE == 0x09
-    b.ne   __orig_vfs_ioctl
-    mrs    x16, daif
-    msr    daifset, #2
-    stp    x29, x30, [sp, #-16]!
-    mov    x29, sp
-    stp    x16, x18, [sp, #-16]!
-    stp    x0, x1, [sp, #-16]!
-    stp    x2, x3, [sp, #-16]!
-    ldr    w1, [x0, #8]                // arg1 = cmd
-    ldr    x2, [x0, #16]               // arg2 = arg
-    mov    x3, x18                     // saved_x18
-    adr    x4, __orig_vfs_ioctl
-    bl     rust_vfs_ioctl
-    cbz    x0, .Lvio_orig
-    mov    x0, x1
-    add    sp, sp, #32
-    ldp    x16, x18, [sp], #16
-    ldp    x29, x30, [sp], #16
-    msr    daif, x16
-    ret
-.Lvio_orig:
-    ldp    x2, x3, [sp], #16
-    ldp    x0, x1, [sp], #16
-    ldp    x16, x18, [sp], #16
-    ldp    x29, x30, [sp], #16
-    msr    daif, x16
-    b      __orig_vfs_ioctl
-    .size  __stub_vfs_ioctl, . - __stub_vfs_ioctl
-
-    .globl __orig_vfs_ioctl
-    .type  __orig_vfs_ioctl,%function
-    .p2align 4
-__orig_vfs_ioctl:
-    .inst  0xd503245f                  // bti c
-    .inst  0xd503201f                  // nop
-    .inst  0xd503201f                  // nop
-    .inst  0x14000000                  // b .
-    .size  __orig_vfs_ioctl, . - __orig_vfs_ioctl
 
     // Entry hook dispatch for `__arm64_sys_init_module` / `__arm64_sys_finit_module`.
     // Plan produces `adr x10,#8; b stub`, so disassemble/emulate: stub does `bti c; adr x1, __orig_*;`

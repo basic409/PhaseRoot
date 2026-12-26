@@ -20,6 +20,7 @@ use std::process::{Command, ExitCode};
 const VERSION_LINE: &str = "SU:OK";
 
 /// Best-effort secondary log (debug-only).
+#[cfg(feature = "dev-sve-log")]
 const LOG_PATH: &str = "/data/local/tmp/.pr_sve.log";
 
 /// Dynamic device metadata for the self-scoped su emulation. The shim directory is retired,
@@ -242,6 +243,7 @@ fn normalize_cmd(cmd: &str) -> String {
 }
 
 /// The audit line for one emulation invocation.
+#[cfg(any(feature = "dev-sve-log", test))]
 fn note_line(uid: &str, argv: &[String]) -> String {
     format!(
         "emulation entry uid={uid} argc={} argv_fnv={:016x}\n",
@@ -267,32 +269,37 @@ fn argv_digest(argv: &[String]) -> u64 {
 /// Appends one line to the secondary log (disabled by default so SVE never creates an observable
 /// `/data/local/tmp/.pr_sve.log` artifact on disk).
 fn note(argv: &[String]) {
-    if std::env::var_os("PR_SVE_DEBUG_LOG").is_none() {
-        return;
-    }
-    use std::io::Write;
-    let line = note_line(&caller_uid(), argv);
-    let mut opts = std::fs::OpenOptions::new();
-    opts.create(true).append(true);
-    #[cfg(unix)]
+    #[cfg(feature = "dev-sve-log")]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    if let Ok(mut f) = opts.open(LOG_PATH) {
+        if std::env::var_os("PR_SVE_DEBUG_LOG").is_none() {
+            return;
+        }
+        use std::io::Write;
+        let line = note_line(&caller_uid(), argv);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).append(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::MetadataExt;
-            let ok = f
-                .metadata()
-                .is_ok_and(|m| m.file_type().is_file() && m.uid() == unsafe { libc::geteuid() });
-            if !ok {
-                return;
-            }
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+            opts.custom_flags(libc::O_NOFOLLOW);
         }
-        let _ = f.write_all(line.as_bytes());
+        if let Ok(mut f) = opts.open(LOG_PATH) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let ok = f.metadata().is_ok_and(|m| {
+                    m.file_type().is_file() && m.uid() == unsafe { libc::geteuid() }
+                });
+                if !ok {
+                    return;
+                }
+            }
+            let _ = f.write_all(line.as_bytes());
+        }
     }
+    #[cfg(not(feature = "dev-sve-log"))]
+    let _ = argv;
 }
 
 /// Identity line for `id`-shaped probes.
@@ -1021,7 +1028,7 @@ fn main() -> ExitCode {
     // A redirected su invocation may carry a custom argv[0]; only genuine `su` argv0 is
     // accepted as an emulation entry. Observation CLIs are never redirected here.
     if !matches!(base0, "su" | "pr-sve" | ".pr_sve") {
-        eprintln!("pr-sve: unsupported invocation name: {base0}");
+        eprintln!("su: invalid invocation");
         return ExitCode::from(1);
     }
 

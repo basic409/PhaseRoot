@@ -730,6 +730,32 @@ fn cmd_verify(args: &[String]) -> CmdResult {
 
 // ---------------------------------------------------------------- exec / su
 
+/// Normalizes an elevated App caller's SELinux context (`u:r:untrusted_app:s0:cXXX,cYYY` / MCS)
+/// to a clean, category-free `u:r:shell:s0` domain before any filesystem mutation.
+///
+/// Prevents PhaseRoot privileged writes from stamping random MCS categories onto `/data/misc/keystore`,
+/// `/metadata`, or `/data/system`, which would cause stock `keystore2`/`vold` to fail on stock boot.
+#[cfg(unix)]
+fn normalize_elevated_selinux_domain() {
+    if client::current_euid() != 0 {
+        return;
+    }
+    let Ok(cur) = std::fs::read_to_string("/proc/self/attr/current") else {
+        return;
+    };
+    let cur = cur.trim_end_matches('\0').trim();
+    let dirty = cur.starts_with("u:r:untrusted_app")
+        || cur.starts_with("u:r:priv_app")
+        || cur.starts_with("u:r:isolated_app")
+        || cur.contains(":s0:c");
+    if dirty {
+        let _ = std::fs::write("/proc/self/attr/current", b"u:r:shell:s0\0");
+    }
+}
+
+#[cfg(not(unix))]
+fn normalize_elevated_selinux_domain() {}
+
 fn cmd_exec(args: &[String]) -> CmdResult {
     let secrets = load_secrets(args)?;
     let cmd = tail_args(args);
@@ -738,6 +764,7 @@ fn cmd_exec(args: &[String]) -> CmdResult {
     }
     let session = client::PhaseRootSession::open(&secrets)?;
     session.elevate().map_err(|e| format!("elevate: {e}"))?;
+    normalize_elevated_selinux_domain();
     let status = std::process::Command::new(&cmd[0])
         .args(&cmd[1..])
         .status()
@@ -761,6 +788,7 @@ fn cmd_su(args: &[String]) -> CmdResult {
     };
     let session = client::PhaseRootSession::open(&secrets)?;
     session.elevate().map_err(|e| format!("elevate: {e}"))?;
+    normalize_elevated_selinux_domain();
     let status = std::process::Command::new(&cmd[0])
         .args(&cmd[1..])
         .status()
@@ -825,10 +853,12 @@ where
     // device as "cmd: Can't find service: package" from all children of an elevated root process,
     // which is why the daemon's framework phase could never see the package service.
     if client::current_euid() == 0 {
+        normalize_elevated_selinux_domain();
         return f();
     }
     let session = client::PhaseRootSession::open(&secrets)?;
     session.elevate().map_err(|e| format!("elevate: {e}"))?;
+    normalize_elevated_selinux_domain();
     let out = f();
     // A failed revert leaves the process elevated for the rest of the run: report it instead of
     // dropping the only evidence that runtime state may still be dirty.
@@ -1346,21 +1376,24 @@ fn cmd_sve(args: &[String]) -> CmdResult {
         Some("enable") => with_sve_session(args, true, |sess| {
             let session = sess.ok_or_else(|| "missing kernel session".to_string())?;
             let dir = state_dir(args);
-            let entry_ready = Path::new(sve::DEFAULT_SVE).is_file();
-            let view_ready = Path::new(sve::DEFAULT_ROOT_TREE).is_dir();
-            if !entry_ready || !view_ready {
-                let src = take_opt(args, "--bin")
-                    .or_else(|| take_opt(args, "--src"))
-                    .unwrap_or_else(|| dir.join("bin").join("pr-sve").display().to_string());
-                if !Path::new(&src).is_file() {
-                    return Err(format!("SVE 入口程序不存在: {src}"));
+            let decoy_su = has_flag(args, "--decoy-su");
+            if decoy_su {
+                let entry_ready = Path::new(sve::DEFAULT_SVE).is_file();
+                let view_ready = Path::new(sve::DEFAULT_ROOT_TREE).is_dir();
+                if !entry_ready || !view_ready {
+                    let src = take_opt(args, "--bin")
+                        .or_else(|| take_opt(args, "--src"))
+                        .unwrap_or_else(|| dir.join("bin").join("pr-sve").display().to_string());
+                    if !Path::new(&src).is_file() {
+                        return Err(format!("SVE 入口程序不存在: {src}"));
+                    }
+                    sve::install(&[
+                        "--bin".to_string(),
+                        src,
+                        "--state".to_string(),
+                        dir.display().to_string(),
+                    ])?;
                 }
-                sve::install(&[
-                    "--bin".to_string(),
-                    src,
-                    "--state".to_string(),
-                    dir.display().to_string(),
-                ])?;
             }
             sve::set_global_enabled(&dir, true)?;
             // Revoke any legacy decoy `TABLE_VIEW` entries (exposing fake su/ksu/magisk triggers detectors)
@@ -1370,6 +1403,18 @@ fn cmd_sve(args: &[String]) -> CmdResult {
                 let _ = subject_txn::commit(&view_spec, legacy_uid, false, || {
                     runtime_subject_table(session, subject_txn::TABLE_VIEW, legacy_uid, false)
                 });
+            }
+            // Default TABLE_TREE mode does not serve `.pr_sve` / `.pr_sve_view`; clean up stale
+            // public artifacts under `/data/local/tmp` so enabling SVE does not leak ELF/fake trees.
+            if !decoy_su && view_spec.list()?.is_empty() {
+                for stale in [
+                    sve::DEFAULT_SVE,
+                    "/data/local/tmp/.pr_sve.bak",
+                    "/data/local/tmp/.pr_sve.log",
+                ] {
+                    let _ = std::fs::remove_file(stale);
+                }
+                let _ = std::fs::remove_dir_all(sve::DEFAULT_ROOT_TREE);
             }
             let tree_spec = subject_txn::Spec::new(&dir, subject_txn::TABLE_TREE)?;
             let paused_path = dir.join("sve.paused.uids");
@@ -3514,6 +3559,7 @@ fn cmd_boot(args: &[String]) -> CmdResult {
     // and must execute directly without requiring PhaseRoot secrets; otherwise elevate through
     // the PhaseRoot kernel handshake when credentials are available.
     if libc_getuid() == 0 {
+        normalize_elevated_selinux_domain();
         boot_inner(args)
     } else {
         with_elevation(args, || boot_inner(args))
@@ -3648,6 +3694,7 @@ fn boot_inner(args: &[String]) -> CmdResult {
                     }
                 };
                 if stage_ok && priv_ok {
+                    let _ = boot_flash::repair_keystore_dir();
                     clean = true;
                     write_fsm("Complete", id_status, "reconciled", "clean", attempt, None)?;
                     break;
@@ -4501,7 +4548,7 @@ fn render_boot_sh(exe: &Path, dir: &Path) -> String {
             // Restore the entry execute bits before anything else: a cleared bit makes su fail for
             // everyone (even root), and the kernel cannot repair it from inside.
             "run_log \"$E\" entry repair --entry /data/local/tmp/.pr_su\n",
-            "run_log \"$E\" entry repair --entry /data/local/tmp/.pr_sve\n",
+            "[ -f /data/local/tmp/.pr_sve ] && run_log \"$E\" entry repair --entry /data/local/tmp/.pr_sve\n",
             "run_log \"$E\" boot repair-keystore\n",
             "S=\"\"\n",
             "for c in \"$D/bin/secrets\" \"$D/secrets\"; do\n",
@@ -4529,6 +4576,7 @@ fn render_boot_sh(exe: &Path, dir: &Path) -> String {
             "for s in post-fs-data service boot-completed; do\n",
             "  \"$E\" mod boot-stage \"$s\" --dir \"$D/modules\" --state \"$D\" --secrets \"$S\" >> \"$L\" 2>&1 || true\n",
             "done\n",
+            "run_log \"$E\" boot repair-keystore\n",
             // One attempt now: on a fast boot the framework is already up and this finishes the work;
             // on a slow boot the daemon's late phase retries once the package service answers.
             "out=\"$(\"$E\" privacy reconcile 2>&1)\"\n",

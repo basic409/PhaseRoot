@@ -1816,13 +1816,17 @@ pub fn mod_proc_arg(meta: &ModuleMeta) -> u64 {
     caps | avc_flag
 }
 
+/// Normalizes an App caller's SELinux context (`u:r:untrusted_app:s0:cXXX,cYYY` / MCS) to a
+/// clean, category-free `u:r:shell:s0` domain when no explicit `secontext` is declared.
 #[cfg(unix)]
-fn maybe_normalize_app_domain(meta: &ModuleMeta) {
-    if meta.secontext.is_some() || !meta.trusted_avc {
-        return;
-    }
+fn normalize_app_domain_to_shell() {
     if let Ok(cur) = fs::read_to_string("/proc/self/attr/current") {
-        if cur.trim_end_matches('\0').starts_with("u:r:untrusted_app") {
+        let cur = cur.trim_end_matches('\0').trim();
+        if cur.starts_with("u:r:untrusted_app")
+            || cur.starts_with("u:r:priv_app")
+            || cur.starts_with("u:r:isolated_app")
+            || cur.contains(":s0:c")
+        {
             if let Err(e) = fs::write("/proc/self/attr/current", b"u:r:shell:s0\0") {
                 eprintln!(
                     "warn: normalize module SELinux domain to u:r:shell:s0 failed: {e} (module keeps non-keystore domain)"
@@ -1830,6 +1834,17 @@ fn maybe_normalize_app_domain(meta: &ModuleMeta) {
             }
         }
     }
+}
+
+#[cfg(not(unix))]
+fn normalize_app_domain_to_shell() {}
+
+#[cfg(unix)]
+fn maybe_normalize_app_domain(meta: &ModuleMeta) {
+    if meta.secontext.is_some() {
+        return;
+    }
+    normalize_app_domain_to_shell();
 }
 
 #[cfg(unix)]
@@ -1932,6 +1947,9 @@ fn start_daemon(
         return Err(format!("module entry missing: {}", entry_path.display()));
     }
     let run_dir = mod_dir.join("run");
+    if meta.secontext.is_none() {
+        normalize_app_domain_to_shell();
+    }
     fs::create_dir_all(&run_dir).map_err(|e| format!("mkdir {}: {e}", run_dir.display()))?;
     let out_file =
         File::create(run_dir.join("stdout.log")).map_err(|e| format!("create stdout.log: {e}"))?;

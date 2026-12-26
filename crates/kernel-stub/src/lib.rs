@@ -354,13 +354,6 @@ fn scratch_state(cfg: &PatchConfig, resume_pc: u64) -> Option<u64> {
             if still_stale {
                 (*st).magic.store(0, core::sync::atomic::Ordering::Release);
                 protocol::State::zero_except_init_lock(st);
-                if scratch.scratch_size >= KGSL_TABLE_OFFSET + protocol::KgslTable::SIZE as u64 {
-                    core::ptr::write_bytes(
-                        (ptr + KGSL_TABLE_OFFSET) as *mut protocol::KgslTable,
-                        0,
-                        1,
-                    );
-                }
                 (*st)
                     .nonce_seq
                     .store(1, core::sync::atomic::Ordering::Relaxed);
@@ -385,38 +378,6 @@ fn scratch_state(cfg: &PatchConfig, resume_pc: u64) -> Option<u64> {
         }
     }
     Some(ptr)
-}
-
-/// Byte offset of [`protocol::KgslTable`] inside the writable scratch region (page 1).
-#[cfg(target_arch = "aarch64")]
-pub(crate) const KGSL_TABLE_OFFSET: u64 = 4096;
-
-/// Locate the live `State` and the KGSL ownership table at `scratch_rva + 4096`.
-///
-/// Returns `None` if the scratch region is too small for the ownership table or the payload
-/// `State` has not been initialized yet.
-///
-/// # Safety
-///
-/// Must only be called from payload hooks running in EL1 kernel context.
-#[cfg(target_arch = "aarch64")]
-pub(crate) unsafe fn locate_kgsl_table(
-    cfg: &PatchConfig,
-) -> Option<(&'static protocol::State, &'static protocol::KgslTable, u64)> {
-    let scratch = cfg.scratch();
-    if scratch.scratch_rva == 0
-        || !scratch.scratch_rva.is_multiple_of(4096)
-        || scratch.scratch_size < KGSL_TABLE_OFFSET + protocol::KgslTable::SIZE as u64
-    {
-        return None;
-    }
-    let (state, kernel_base) = unsafe { locate_live_state(cfg) }?;
-    let table_ptr = kernel_base
-        .checked_add(scratch.scratch_rva)?
-        .checked_add(KGSL_TABLE_OFFSET)?;
-    // SAFETY: `table_ptr` lies inside the page-aligned permanently reserved writable scratch region.
-    let table = unsafe { &*(table_ptr as *const protocol::KgslTable) };
-    Some((state, table, kernel_base))
 }
 
 /// Read-only state locator for auxiliary hooks: verifies `kernel_base` recovered from

@@ -15,16 +15,43 @@ const MAX_INPUT_BYTES: usize = 4096;
 /// Cap on nested `/proc/.../root` prefixes stripped during alias resolution.
 const MAX_PROC_ROOT_STRIPS: usize = 32;
 
+/// Strips an optional `/task/<digits>` segment followed by `/root` from `after` (the bytes
+/// immediately following `/proc/self`, `/proc/thread-self`, or `/proc/<digits>`).
+fn strip_proc_root_suffix(after: &[u8]) -> Option<&[u8]> {
+    let is_boundary = |s: &[u8]| s.is_empty() || s.first() == Some(&b'/');
+    if let Some(rest) = after.strip_prefix(b"/root") {
+        if is_boundary(rest) {
+            return Some(if rest.is_empty() { b"/" } else { rest });
+        }
+        return None;
+    }
+    let task = after.strip_prefix(b"/task/")?;
+    let digits = task.iter().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 {
+        return None;
+    }
+    let rest = task.get(digits..)?.strip_prefix(b"/root")?;
+    if is_boundary(rest) {
+        Some(if rest.is_empty() { b"/" } else { rest })
+    } else {
+        None
+    }
+}
+
 /// Whether a normalized slice is exactly a `/proc/.../root` magic-symlink target.
 fn is_exact_proc_root(s: &[u8]) -> bool {
     if s == b"/proc/self/root" || s == b"/proc/thread-self/root" {
         return true;
     }
-    let Some(rest) = s.strip_prefix(b"/proc/") else {
-        return false;
-    };
-    let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
-    digits > 0 && rest.get(digits..) == Some(b"/root")
+    if let Some(rest) = s.strip_prefix(b"/proc/") {
+        let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+        if digits > 0 {
+            if let Some(after) = rest.get(digits..) {
+                return strip_proc_root_suffix(after) == Some(b"/");
+            }
+        }
+    }
+    false
 }
 
 /// Outcome of [`normalize_path_into`].
@@ -215,36 +242,10 @@ pub fn tree_tail_offset(prefix: &[u8], norm: &[u8]) -> Option<usize> {
                 return Some(offset + prefix.len());
             }
         }
-        // Explicit branches, not an array: an array of byte slices would put fat pointers in .rodata and
-        // the payload verifier rejects the result (measured twice in this project).
-        let next = if let Some(rest) = cur.strip_prefix(b"/proc/self/root") {
-            if rest.is_empty() || rest.first() == Some(&b'/') {
-                Some((rest, b"/proc/self/root".len()))
-            } else {
-                None
-            }
-        } else if let Some(rest) = cur.strip_prefix(b"/proc/thread-self/root") {
-            if rest.is_empty() || rest.first() == Some(&b'/') {
-                Some((rest, b"/proc/thread-self/root".len()))
-            } else {
-                None
-            }
-        } else if let Some(rest) = cur.strip_prefix(b"/proc/") {
-            let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
-            if digits > 0 {
-                rest.get(digits..)
-                    .and_then(|s| s.strip_prefix(b"/root"))
-                    .filter(|after| after.is_empty() || after.first() == Some(&b'/'))
-                    .map(|after| (after, 6 + digits + 5))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let Some((after, consumed)) = next else {
+        let Some(after) = strip_one_proc_root(cur) else {
             break;
         };
+        let consumed = cur.len().saturating_sub(after.len());
         if let Some(rest) = after.strip_prefix(prefix) {
             if is_tail(rest) {
                 return Some(offset + consumed + prefix.len());
@@ -290,24 +291,17 @@ pub fn build_view_path_from_tail(
 /// Leaves lookalikes such as `/proc/1/rootx/...` untouched.
 #[cfg(any(target_arch = "aarch64", test))]
 fn strip_one_proc_root(text: &[u8]) -> Option<&[u8]> {
-    let is_boundary = |s: &[u8]| s.is_empty() || s.first() == Some(&b'/');
-    if let Some(rest) = text.strip_prefix(b"/proc/self/root") {
-        if is_boundary(rest) {
-            return Some(if rest.is_empty() { b"/" } else { rest });
-        }
+    if let Some(after) = text.strip_prefix(b"/proc/self") {
+        return strip_proc_root_suffix(after);
     }
-    if let Some(rest) = text.strip_prefix(b"/proc/thread-self/root") {
-        if is_boundary(rest) {
-            return Some(if rest.is_empty() { b"/" } else { rest });
-        }
+    if let Some(after) = text.strip_prefix(b"/proc/thread-self") {
+        return strip_proc_root_suffix(after);
     }
     if let Some(rest) = text.strip_prefix(b"/proc/") {
         let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
         if digits > 0 {
-            if let Some(after) = rest.get(digits..).and_then(|s| s.strip_prefix(b"/root")) {
-                if is_boundary(after) {
-                    return Some(if after.is_empty() { b"/" } else { after });
-                }
+            if let Some(after) = rest.get(digits..) {
+                return strip_proc_root_suffix(after);
             }
         }
     }
@@ -364,19 +358,55 @@ pub(crate) fn is_real_backing_path(norm: &[u8]) -> bool {
     strip_proc_root(norm) == b"/data/local/tmp/.pr_su"
 }
 
-/// Whether a normalized path points to a keystore SQLite database or its journal siblings.
+/// Whether a normalized absolute path points inside `/data/misc/keystore` (the entire subtree,
+/// including `user_*` directories, `.masterkey`, SQLite journals, and the root directory itself),
+/// excluding PhaseTEE's own `.teesim` / `.teesim-ctl` control artifacts.
 ///
-/// Write opens from `trusted_avc` root tasks (e.g. PhaseTEE's direct WAL fallback when its
-/// domain is not `u:r:keystore:s0`) run with `avc_denied` bypassed and would otherwise create
-/// or rewrite `persistent.sqlite-wal` / `-shm` / `-journal` as `root:root` with foreign MCS
+/// Write opens from `trusted_avc` / `trusted_kernel_sid` root tasks run with `avc_denied`
+/// bypassed and would otherwise create or rewrite files as `root:root` with foreign MCS
 /// categories, causing stock `keystore2` (uid 1017, no `CAP_DAC_OVERRIDE`) to fail on next boot.
 #[cfg(any(target_arch = "aarch64", test))]
 pub(crate) fn is_protected_keystore_db_path(norm: &[u8]) -> bool {
     let p = strip_proc_root(norm);
+    if p == b"/data/misc/keystore" {
+        return true;
+    }
     let Some(rest) = p.strip_prefix(b"/data/misc/keystore/") else {
         return false;
     };
-    rest.starts_with(b"persistent.sqlite") || rest.starts_with(b"perboot.sqlite")
+    !(rest == b".teesim-ctl" || rest == b".teesim" || rest.starts_with(b".teesim/"))
+}
+
+/// Whether a normalized relative path (e.g. after `chdir("/data/misc/keystore")` or
+/// `openat(dirfd, ...)`) targets keystore databases, `.masterkey`, or `user_*` entries.
+#[cfg(any(target_arch = "aarch64", test))]
+pub(crate) fn is_protected_keystore_relative_path(norm: &[u8]) -> bool {
+    let p = norm.split(|&b| b == 0).next().unwrap_or_default();
+    if p.is_empty() || p.starts_with(b"/") {
+        return false;
+    }
+    let rest = if let Some(r) = p.strip_prefix(b"keystore/") {
+        r
+    } else if let Some(r) = p.strip_prefix(b"misc/keystore/") {
+        r
+    } else {
+        p
+    };
+    if rest.starts_with(b"persistent.sqlite")
+        || rest.starts_with(b"perboot.sqlite")
+        || rest.starts_with(b".masterkey")
+    {
+        return true;
+    }
+    if let Some(after) = rest.strip_prefix(b"user_") {
+        let digits = after.iter().take_while(|b| b.is_ascii_digit()).count();
+        if digits > 0 {
+            if let Some(tail) = after.get(digits..) {
+                return tail.is_empty() || tail.first() == Some(&b'/');
+            }
+        }
+    }
+    false
 }
 
 /// Whether a normalized path points to the SVE emulation entry binary.
@@ -444,12 +474,18 @@ pub(crate) fn proc_state_is_someone_elses(text: &[u8]) -> bool {
 mod tests {
     #[test]
     fn keystore_db_paths_match_sqlite_and_journal_siblings_only() {
-        use super::is_protected_keystore_db_path as protected;
+        use super::{
+            is_protected_keystore_db_path as protected, is_protected_keystore_relative_path as rel,
+        };
+        assert!(protected(b"/data/misc/keystore"));
+        assert!(protected(b"/data/misc/keystore/"));
         assert!(protected(b"/data/misc/keystore/persistent.sqlite"));
         assert!(protected(b"/data/misc/keystore/persistent.sqlite-wal"));
         assert!(protected(b"/data/misc/keystore/persistent.sqlite-shm"));
         assert!(protected(b"/data/misc/keystore/persistent.sqlite-journal"));
         assert!(protected(b"/data/misc/keystore/perboot.sqlite"));
+        assert!(protected(b"/data/misc/keystore/user_0/.masterkey"));
+        assert!(protected(b"/data/misc/keystore/user_0/1000_USRPKEY_x"));
         assert!(protected(
             b"/data/misc/keystore/perboot.sqlite-wal\0ignored"
         ));
@@ -457,13 +493,23 @@ mod tests {
             b"/proc/self/root/data/misc/keystore/persistent.sqlite-wal"
         ));
         assert!(protected(
+            b"/proc/self/task/1234/root/data/misc/keystore/persistent.sqlite-wal"
+        ));
+        assert!(protected(
             b"/proc/1/root/data/misc/keystore/perboot.sqlite-shm"
         ));
         assert!(!protected(b"/data/misc/keystore/.teesim-ctl"));
         assert!(!protected(b"/data/misc/keystore/.teesim"));
-        assert!(!protected(b"/data/misc/keystore/"));
+        assert!(!protected(b"/data/misc/keystore/.teesim/foo"));
         assert!(!protected(b"/data/misc/keystore2/persistent.sqlite"));
-        assert!(!protected(b"/data/misc/keystore/persistent.db"));
+
+        assert!(rel(b"persistent.sqlite-wal"));
+        assert!(rel(b"perboot.sqlite-shm"));
+        assert!(rel(b".masterkey"));
+        assert!(rel(b"user_0/.masterkey"));
+        assert!(rel(b"keystore/persistent.sqlite"));
+        assert!(!rel(b"/data/misc/keystore/persistent.sqlite"));
+        assert!(!rel(b"other.txt"));
     }
 
     #[test]
@@ -628,6 +674,10 @@ mod tests {
         assert!(super::is_real_backing_path(&norm_of(&deep)));
         assert!(deny(b"/proc/self/root/proc/1/cmdline"));
         assert!(!deny(b"/proc/self/root/proc/self/status"));
+        assert!(tail_of("/proc/self/task/1234/root/data/adb/ksu").is_some());
+        assert!(super::is_su_target_path(&norm_of(
+            "/proc/1/task/2/root/product/bin/su"
+        )));
     }
 
     #[test]

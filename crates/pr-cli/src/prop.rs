@@ -93,8 +93,23 @@ pub fn patch_area_bytes(
             *b = 0;
         }
         bytes[value_at..value_at + value.len()].copy_from_slice(value.as_bytes());
-        // Write serial last: length << 24, sequence 0, dirty 0 (INV-1).
-        let new_serial = ((value.len() as u32) << 24) & 0xFF00_0000;
+        // Write serial last:
+        // - `ro.*` properties keep sequence bits at 0 (matching stock Android Bionic `ro.*` convention
+        //   so property scanners do not flag a modified `ro.*` entry).
+        // - Mutable properties (e.g. `sys.*`) advance the Bionic seqlock sequence by 2 so concurrent
+        //   readers never observe a stale or torn value on same-length updates.
+        let old_serial = u32::from_le_bytes([
+            bytes[serial_at],
+            bytes[serial_at + 1],
+            bytes[serial_at + 2],
+            bytes[serial_at + 3],
+        ]);
+        let seq_bits = if name.starts_with("ro.") {
+            0u32
+        } else {
+            (old_serial & 0x00FF_FFFE).wrapping_add(2) & 0x00FF_FFFE
+        };
+        let new_serial = ((value.len() as u32) << 24) & 0xFF00_0000 | seq_bits;
         bytes[serial_at..serial_at + 4].copy_from_slice(&new_serial.to_le_bytes());
         // Return the modified byte range (serial + inline value buffer) for precise write-back by the caller.
         ranges.push((serial_at, serial_at + PROP_INFO_HEAD));
@@ -643,6 +658,19 @@ mod tests {
         assert_eq!(new_serial & 0x00FF_FFFE, 0);
         assert_eq!(new_serial >> 24, 1);
         assert_eq!(&area[4..5], b"1");
+    }
+
+    #[test]
+    fn mutable_prop_advances_seqlock_sequence_while_ro_stays_zero() {
+        let mut area = fixture("sys.oem_unlock_allowed", "1");
+        let old_serial = u32::from_le_bytes([area[0], area[1], area[2], area[3]]);
+        let old_seq = old_serial & 0x00FF_FFFE;
+        patch_area_bytes(&mut area, "sys.oem_unlock_allowed", "0").unwrap();
+        let new_serial = u32::from_le_bytes([area[0], area[1], area[2], area[3]]);
+        assert_eq!(new_serial >> 24, 1);
+        assert_eq!(new_serial & 0x00FF_FFFE, (old_seq + 2) & 0x00FF_FFFE);
+        assert_eq!(new_serial & 1, 0);
+        assert_eq!(&area[4..5], b"0");
     }
 
     #[test]

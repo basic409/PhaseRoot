@@ -40,6 +40,12 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 overflow-checks = false
+strip = "symbols"
+
+# `patch-engine` parses `__stub_*` / `__orig_*` symbols from `stub.elf` during offline patching,
+# so `kernel-stub` must keep its ELF symbol table while all userspace binaries are stripped.
+[profile.release.package.kernel-stub]
+strip = false
 
 [profile.dev]
 panic = "abort"
@@ -47,6 +53,7 @@ panic = "abort"
 # 主机侧工具处理的是不受信任的镜像输入，索引/长度算出错必须炸出来而不是静默回绕。
 [profile.release.package.patch-engine]
 overflow-checks = true
+strip = "symbols"
 
 [profile.release.package.crypto-host]
 overflow-checks = true

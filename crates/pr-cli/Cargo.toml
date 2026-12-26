@@ -23,6 +23,8 @@ path = "src/sve_bin.rs"
 # explicitly enable only for development image test builds: --features dev-entry.
 default = []
 dev-entry = []
+# Development-only SVE debug log to `/data/local/tmp/.pr_sve.log`; stripped from release builds.
+dev-sve-log = []
 
 [dependencies]
 shared-abi = { workspace = true }

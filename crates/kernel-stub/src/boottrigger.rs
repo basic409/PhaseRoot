@@ -285,15 +285,6 @@ unsafe fn replay_state(cfg: &PatchConfig, kernel_base: u64) -> Option<&'static p
             if still_stale {
                 (*st).magic.store(0, Ordering::Release);
                 protocol::State::zero_except_init_lock(st);
-                if scratch.scratch_size
-                    >= crate::KGSL_TABLE_OFFSET + protocol::KgslTable::SIZE as u64
-                {
-                    core::ptr::write_bytes(
-                        (ptr + crate::KGSL_TABLE_OFFSET) as *mut protocol::KgslTable,
-                        0,
-                        1,
-                    );
-                }
                 (*st).nonce_seq.store(1, Ordering::Relaxed);
                 (*st).session_seq.store(1, Ordering::Relaxed);
                 if !handshake::init_state(cfg, &*st) {
@@ -741,15 +732,7 @@ pub(crate) unsafe fn read_uids_file(
     let task = unsafe { handshake::current_task_ptr() };
     let cred = unsafe { call_kernel(kernel_base + prep_cred_rva, saved_x18, task, 0, 0, 0) } as u64;
     if !handshake::is_valid_kernel_ptr(cred) {
-        unsafe {
-            klog(
-                cfg,
-                kernel_base,
-                saved_x18,
-                b"cred prep failed ptr=%p\0",
-                cred as i64,
-            )
-        };
+        unsafe { kdiag(cfg, kernel_base, saved_x18, b"cred prep failed\0", 0) };
         return -12; // -ENOMEM
     }
     // SAFETY: cred is a freshly allocated struct cred owned by this thread; securebits is a plain

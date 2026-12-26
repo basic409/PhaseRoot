@@ -625,6 +625,7 @@ pub const KGSL_OWNER_SLOTS: usize = 512;
 /// Each entry records the owning process `tgid` for a KGSL draw context or timeline id
 /// (`0` = unowned/free). Tracking and enforcement close the cross-process slot-probing vector
 /// where unprivileged callers check every context slot 1..=200 to observe parasitic overlays.
+#[allow(dead_code)]
 #[repr(C)]
 pub struct KgslTable {
     /// `drawctxt_id -> owner tgid` (0 = unowned).
@@ -633,6 +634,7 @@ pub struct KgslTable {
     pub tl_owner: [AtomicU32; KGSL_OWNER_SLOTS],
 }
 
+#[allow(dead_code)]
 impl KgslTable {
     /// Size of the ownership table in bytes.
     pub const SIZE: usize = core::mem::size_of::<Self>();

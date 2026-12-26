@@ -1185,8 +1185,11 @@ unsafe fn reload_avc_rules(cfg: &PatchConfig, state: &State, saved_x18: u64) -> 
         };
         let mut sids = [0u32; 2];
         for (i, ctx) in [sctx, tctx].into_iter().enumerate() {
-            sids[i] =
+            let sid =
                 unsafe { resolve_selinux_sid(ctx_to_sid_va, selinux_state_va, saved_x18, ctx) };
+            if let Some(slot) = sids.get_mut(i) {
+                *slot = sid;
+            }
         }
         let ssid = sids[0];
         let tsid = sids[1];
@@ -1236,60 +1239,6 @@ pub(crate) fn current_tgid(cfg: &PatchConfig) -> Option<u32> {
     }
     // SAFETY: `TaskTgid` offset was derived and verified offline.
     Some(unsafe { read_u32_at(task, tgid_off) })
-}
-
-/// Copies `dst.len()` bytes from a userspace pointer using `__arch_copy_from_user` with PAN/UAO safe
-/// IRQ unmasking (`call_kernel`). Returns `true` iff the entire copy succeeded (architecture copy
-/// returned 0 bytes remaining).
-#[cfg(target_arch = "aarch64")]
-#[inline(never)]
-unsafe fn copy_user_bytes(
-    cfg: &PatchConfig,
-    kernel_base: u64,
-    saved_x18: u64,
-    user_ptr: u64,
-    dst: &mut [u8],
-) -> bool {
-    if user_ptr == 0 || (user_ptr & (1u64 << 55)) != 0 {
-        return false;
-    }
-    let Some(copy_fn) = cfg.symbol_va(SymSlot::ArchCopyFromUser.index(), kernel_base) else {
-        return false;
-    };
-    extern "C" {
-        fn call_kernel(target: u64, saved_x18: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> i64;
-    }
-    let rc = unsafe {
-        call_kernel(
-            copy_fn,
-            saved_x18,
-            dst.as_mut_ptr() as u64,
-            user_ptr,
-            dst.len() as u64,
-            0,
-        )
-    };
-    rc == 0
-}
-
-/// Pure KGSL ownership-enforcement decision: only active SVE subjects (non-root, not
-/// allowlisted, and explicitly configured via tree-deny or emulation) participate.
-/// Ordinary apps, non-app UIDs, allowlisted apps, and unresolved states fail open to the
-/// stock KGSL driver path.
-#[inline]
-fn kgsl_subject_enforces(uid: u32, is_allowed: bool, tree_denied: bool, emulated: bool) -> bool {
-    uid >= 10000 && !is_allowed && (tree_denied || emulated)
-}
-
-#[cfg(target_arch = "aarch64")]
-#[inline]
-fn is_sve_subject(state: &protocol::State, uid: u32) -> bool {
-    kgsl_subject_enforces(
-        uid,
-        state.is_uid_allowed(uid),
-        state.is_tree_denied(uid),
-        state.is_emulated_uid(uid),
-    )
 }
 
 /// Reads the current task's `uid` (`cred->uid`).
@@ -1465,35 +1414,6 @@ impl ViewPath {
     }
 }
 
-/// Binder transaction codes used by the vendor zero-permission oracles.
-///
-/// A zero-permission app can call these on the activity/window extension interfaces and read back root
-/// process names, PIDs, CPU usage, floating-window rectangles and layer names. Denying them for isolated
-/// subjects closes the largest detection surface without touching any user-space code page.
-#[allow(dead_code)]
-pub(crate) const DENIED_BINDER_CODES: [u32; 5] = [48, 128, 19, 67, 58];
-
-/// Pure: whether a transaction code is one of the vendor oracle entry points.
-#[allow(dead_code)]
-pub(crate) fn binder_code_is_denied(code: u32) -> bool {
-    DENIED_BINDER_CODES.contains(&code)
-}
-
-/// Handles one `binder_transaction` call.
-///
-/// NOTE: Matching raw Binder transaction codes globally without an interface descriptor breaks
-/// core Android system services (`IActivityManager`, `IWindowManager`, etc.) and causes
-/// `DeadSystemException` on app startup, so this hook intentionally passes transactions through.
-///
-/// # Safety
-///
-/// Called from the assembly trampoline with ABI register arguments; performs no memory dereference.
-#[cfg(target_arch = "aarch64")]
-#[no_mangle]
-pub unsafe extern "C" fn rust_binder_transaction(tr: u64, reply: u64, _saved_x18: u64) {
-    let _ = (tr, reply, _saved_x18);
-}
-
 /// Common admission result before intercepting the su path.
 ///
 /// The `ViewPath` payload makes this the largest value on the hook's stack, and it cannot be boxed:
@@ -1626,13 +1546,28 @@ unsafe fn check_su_access(
         }
         if writable
             && !normalized.truncated
-            && crate::pathrules::is_protected_keystore_db_path(norm_text)
+            && (crate::pathrules::is_protected_keystore_db_path(norm_text)
+                || crate::pathrules::is_protected_keystore_relative_path(norm_text))
         {
             if let Some(cfg) = unsafe { crate::config_snapshot() } {
-                if current_uid(&cfg) == Some(0)
-                    && current_securebits(&cfg).is_some_and(protocol::securebits_trusted_avc)
-                {
-                    return SuAccess::DenyAccess;
+                if current_uid(&cfg) == Some(0) {
+                    let trusted_avc =
+                        current_securebits(&cfg).is_some_and(protocol::securebits_trusted_avc);
+                    let trusted_kernel_sid = if trusted_avc {
+                        false
+                    } else if let Some((state, kernel_base)) =
+                        unsafe { crate::locate_live_state(&cfg) }
+                    {
+                        let ksid = state.kernel_sid();
+                        ksid != 0
+                            && current_mm(&cfg).is_some_and(|mm| mm != 0)
+                            && unsafe { current_sid(&cfg, kernel_base) } == Some(ksid)
+                    } else {
+                        false
+                    };
+                    if trusted_avc || trusted_kernel_sid {
+                        return SuAccess::DenyAccess;
+                    }
                 }
             }
         }
@@ -1973,6 +1908,35 @@ pub(crate) unsafe fn restore_opened_file_cred(
     }
 }
 
+/// Shared three-condition AVC bypass predicate used by both `rust_avc_denied` and
+/// `rust_slow_avc_audit` so the allow and audit-suppression decisions can never drift apart.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn is_avc_bypassed(
+    cfg: &PatchConfig,
+    state: &protocol::State,
+    kernel_base: u64,
+    ssid: u32,
+    tsid: u32,
+) -> bool {
+    // Condition 1: current `cred->securebits` carries the trusted AVC marker (`MOD_PROC_TRUSTED_AVC` /
+    // `PHASE_SU` / `ExecTransientSu`). Lives on `cred`, inherited across fork/execve, and cleared on
+    // `commit_creds` or task exit.
+    let trusted_cred = current_securebits(cfg).is_some_and(protocol::securebits_trusted_avc);
+    // Condition 2: userspace task explicitly switched to the kernel SID (`MOD_PROC_KERNEL_SID`).
+    let trusted_kernel_sid = if trusted_cred {
+        false
+    } else {
+        let ksid = state.kernel_sid();
+        ksid != 0
+            && current_mm(cfg).is_some_and(|mm| mm != 0)
+            && unsafe { current_sid(cfg, kernel_base) } == Some(ksid)
+    };
+    // Condition 3: stateless cross-domain allowlist entry (`(ssid, tsid)` in `state.avc_allow_rules`).
+    let allowed_pair = !trusted_cred && !trusted_kernel_sid && state.is_avc_allowed(ssid, tsid);
+    trusted_cred || trusted_kernel_sid || allowed_pair
+}
+
 /// Stateless `avc_denied + 0x24` allow hook (leaves `policydb` completely untouched).
 ///
 /// Allow conditions (when `AVC_STRICT` is not set):
@@ -2006,22 +1970,7 @@ pub unsafe extern "C" fn rust_avc_denied(
     let Some((state, kernel_base)) = (unsafe { crate::locate_live_state(&cfg) }) else {
         return EACCES;
     };
-    // Condition 1: current `cred->securebits` carries the trusted AVC marker (`MOD_PROC_TRUSTED_AVC` /
-    // `PHASE_SU` / `ExecTransientSu`). Lives on `cred`, inherited across fork/execve, and cleared on
-    // `commit_creds` or task exit.
-    let trusted_cred = current_securebits(&cfg).is_some_and(protocol::securebits_trusted_avc);
-    // Condition 2: userspace task explicitly switched to the kernel SID (`MOD_PROC_KERNEL_SID`).
-    let trusted_kernel_sid = if trusted_cred {
-        false
-    } else {
-        let ksid = state.kernel_sid();
-        ksid != 0
-            && current_mm(&cfg).is_some_and(|mm| mm != 0)
-            && unsafe { current_sid(&cfg, kernel_base) } == Some(ksid)
-    };
-    // Condition 3: stateless cross-domain allowlist entry (`(ssid, tsid)` in `state.avc_allow_rules`).
-    let allowed_pair = !trusted_cred && !trusted_kernel_sid && state.is_avc_allowed(ssid, tsid);
-    if trusted_cred || trusted_kernel_sid || allowed_pair {
+    if unsafe { is_avc_bypassed(&cfg, state, kernel_base, ssid, tsid) } {
         if !avd.is_null() {
             // SAFETY: `avd` is the caller's local `struct av_decision`; `+0` is the `allowed` field.
             unsafe {
@@ -2037,9 +1986,9 @@ pub unsafe extern "C" fn rust_avc_denied(
 
 /// Audit suppression hook at `slow_avc_audit`. Returns non-zero to suppress this audit record.
 ///
-/// Applies to **trusted subjects** (`cred->securebits` has `TRUSTED_AVC_SECUREBIT`) and
-/// stateless cross-domain allowlist pairs (`state.is_avc_allowed(ssid, tsid)`): our own operations
-/// emit no `avc: denied`, while denials for all other tasks are audited normally.
+/// Shares [`is_avc_bypassed`] with `rust_avc_denied`: trusted creds, `MOD_PROC_KERNEL_SID` tasks,
+/// and stateless cross-domain allowlist pairs emit no `avc: denied`, while denials for all other
+/// tasks are audited normally.
 ///
 /// # Safety
 ///
@@ -2058,15 +2007,14 @@ pub unsafe extern "C" fn rust_slow_avc_audit(
     let Some(cfg) = (unsafe { crate::config_snapshot() }) else {
         return 0;
     };
-    if current_securebits(&cfg).is_some_and(protocol::securebits_trusted_avc) {
-        return 1;
+    let Some((state, kernel_base)) = (unsafe { crate::locate_live_state(&cfg) }) else {
+        return 0;
+    };
+    if unsafe { is_avc_bypassed(&cfg, state, kernel_base, ssid as u32, tsid as u32) } {
+        1
+    } else {
+        0
     }
-    if let Some((state, _)) = unsafe { crate::locate_live_state(&cfg) } {
-        if state.is_avc_allowed(ssid as u32, tsid as u32) {
-            return 1;
-        }
-    }
-    0
 }
 
 /// `filename_lookup` hook: hides (`-ENOENT`) or redirects `/product/bin/su` and related paths by UID.
@@ -2234,461 +2182,6 @@ pub unsafe extern "C" fn rust_do_filp_open(
     outcome
 }
 
-#[cfg(target_arch = "aarch64")]
-#[inline(always)]
-unsafe fn le32(b: &[u8], off: usize) -> u32 {
-    // SAFETY: Caller guarantees `off + 4 <= b.len()`.
-    unsafe { core::ptr::read_unaligned(b.as_ptr().add(off) as *const u32) }
-}
-
-#[cfg(target_arch = "aarch64")]
-#[inline(always)]
-unsafe fn le64(b: &[u8], off: usize) -> u64 {
-    // SAFETY: Caller guarantees `off + 8 <= b.len()`.
-    unsafe { core::ptr::read_unaligned(b.as_ptr().add(off) as *const u64) }
-}
-
-#[cfg(target_arch = "aarch64")]
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-unsafe fn check_timeline_array(
-    cfg: &PatchConfig,
-    table: &protocol::KgslTable,
-    kernel_base: u64,
-    saved_x18: u64,
-    tgid: u32,
-    arr_ptr: u64,
-    count: u32,
-    stride: u32,
-) -> i64 {
-    if count == 0 {
-        return 0;
-    }
-    if count > 64 || stride < 16 || arr_ptr == 0 {
-        return -22;
-    }
-    for i in 0..count {
-        let elem_ptr = arr_ptr.wrapping_add((i as u64).wrapping_mul(stride as u64));
-        let mut ebuf = [0u8; 12];
-        if !unsafe { copy_user_bytes(cfg, kernel_base, saved_x18, elem_ptr, &mut ebuf) } {
-            return -22;
-        }
-        let tl_id = unsafe { le32(&ebuf, 8) };
-        if !table.is_tl_owned_by(tl_id, tgid) {
-            return -19;
-        }
-    }
-    0
-}
-
-#[cfg(target_arch = "aarch64")]
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-unsafe fn check_syncpoint_list(
-    cfg: &PatchConfig,
-    table: &protocol::KgslTable,
-    kernel_base: u64,
-    saved_x18: u64,
-    tgid: u32,
-    list_ptr: u64,
-    count: u32,
-    type_first: bool,
-    stride: u32,
-) -> i64 {
-    if count == 0 {
-        return 0;
-    }
-    if count > 32 || list_ptr == 0 || !(24..=256).contains(&stride) {
-        return -22;
-    }
-    for i in 0..count {
-        let elem_ptr = list_ptr.wrapping_add((i as u64).wrapping_mul(stride as u64));
-        let mut sp = [0u8; 24];
-        if !unsafe { copy_user_bytes(cfg, kernel_base, saved_x18, elem_ptr, &mut sp) } {
-            return -22;
-        }
-        let (sp_type, priv_ptr) = if type_first {
-            (unsafe { le32(&sp, 0) }, unsafe { le64(&sp, 8) })
-        } else {
-            (unsafe { le32(&sp, 16) }, unsafe { le64(&sp, 0) })
-        };
-        if sp_type == 0 {
-            let mut cb = [0u8; 4];
-            if !unsafe { copy_user_bytes(cfg, kernel_base, saved_x18, priv_ptr, &mut cb) } {
-                return -22;
-            }
-            let cid = unsafe { le32(&cb, 0) };
-            if !table.is_ctx_owned_by(cid, tgid) {
-                return -22;
-            }
-        } else if sp_type == 2 {
-            let mut tb = [0u8; 16];
-            if !unsafe { copy_user_bytes(cfg, kernel_base, saved_x18, priv_ptr, &mut tb) } {
-                return -22;
-            }
-            let arr = unsafe { le64(&tb, 0) };
-            let cnt = unsafe { le32(&tb, 8) };
-            let st = unsafe { le32(&tb, 12) };
-            let rc = unsafe {
-                check_timeline_array(cfg, table, kernel_base, saved_x18, tgid, arr, cnt, st)
-            };
-            if rc != 0 {
-                return rc;
-            }
-        }
-    }
-    0
-}
-
-/// `vfs_ioctl` entry hook: enforces cross-process KGSL GPU ownership isolation for unprivileged
-/// subjects (`uid >= 10000 && !allowlisted`).
-///
-/// # Safety
-///
-/// Called only by `__stub_vfs_ioctl` at EL1 with `regs` (`struct pt_regs *`), `cmd`
-/// (`regs->regs[1]`), `arg` (`regs->regs[2]`), plus `saved_x18` (stock SCS pointer) and
-/// `orig_va` (`__orig_vfs_ioctl` = `__arm64_sys_ioctl`).
-#[cfg(target_arch = "aarch64")]
-#[no_mangle]
-pub unsafe extern "C" fn rust_vfs_ioctl(
-    regs: u64,
-    cmd: u64,
-    arg: u64,
-    saved_x18: u64,
-    orig_va: u64,
-) -> HookOutcome {
-    const EACCES: i64 = -13;
-    const ENODEV: i64 = -19;
-    const EINVAL: i64 = -22;
-
-    let nr = (cmd & 0xFF) as u8;
-    let ioc_dir = (cmd >> 30) & 3;
-    let ioc_size = (cmd >> 16) & 0x3FFF;
-    // Fast-path drop every ioctl that does not participate in KGSL ownership or enforcement
-    // (all draw/submit/alloc/sync hot-path ioctls return immediately without touching memory).
-    let is_track_only = matches!(nr, 0x13 | 0x14 | 0x58 | 0x5d);
-    let is_enforce = matches!(
-        nr,
-        0x33 | 0x38..=0x3b | 0x3d | 0x4a | 0x4b | 0x57 | 0x59..=0x5c
-    );
-    if !is_track_only && !is_enforce {
-        return HookOutcome {
-            handled: 0,
-            value: 0,
-        };
-    }
-    // Validate KGSL ioctl _IOC_DIR/_IOC_SIZE so non-KGSL drivers sharing magic 0x09 (e.g. md)
-    // bypass immediately instead of triggering enforcement or struct misparsing.
-    let kgsl_shape_ok = match nr {
-        0x13 | 0x58 => ioc_dir == 3 && ioc_size >= 8,
-        0x14 | 0x5d => ioc_dir != 0 && ioc_size >= 4,
-        0x33 | 0x5a | 0x5c => ioc_dir != 0 && ioc_size >= 12,
-        0x59 => ioc_dir != 0 && ioc_size >= 32,
-        0x5b => ioc_dir != 0 && ioc_size >= 16,
-        0x4a => ioc_dir != 0 && ioc_size >= 0x38,
-        0x3d => ioc_dir != 0 && ioc_size >= 0x28,
-        0x57 => ioc_dir != 0 && ioc_size >= 40,
-        0x38..=0x3b | 0x4b => ioc_dir != 0 && ioc_size >= 8,
-        _ => false,
-    };
-    if !kgsl_shape_ok {
-        return HookOutcome {
-            handled: 0,
-            value: 0,
-        };
-    }
-
-    let Some(cfg) = (unsafe { crate::config_snapshot() }) else {
-        return HookOutcome {
-            handled: 0,
-            value: 0,
-        };
-    };
-    let Some(uid) = current_uid(&cfg) else {
-        return HookOutcome {
-            handled: 0,
-            value: 0,
-        };
-    };
-    let Some((state, table, kernel_base)) = (unsafe { crate::locate_kgsl_table(&cfg) }) else {
-        return HookOutcome {
-            handled: 0,
-            value: 0,
-        };
-    };
-    let enforce = is_sve_subject(state, uid);
-    if !enforce && !is_track_only {
-        return HookOutcome {
-            handled: 0,
-            value: 0,
-        };
-    }
-    let Some(tgid) = current_tgid(&cfg) else {
-        return if enforce {
-            HookOutcome {
-                handled: 1,
-                value: EACCES,
-            }
-        } else {
-            HookOutcome {
-                handled: 0,
-                value: 0,
-            }
-        };
-    };
-    extern "C" {
-        fn call_kernel(target: u64, saved_x18: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> i64;
-    }
-
-    match nr {
-        // DRAWCTXT_CREATE (0x13) / TIMELINE_CREATE (0x58):
-        // call orig, then record ownership from arg+4 (drawctxt) or arg+8 (timeline).
-        0x13 | 0x58 => {
-            let ret = unsafe { call_kernel(orig_va, saved_x18, regs, 0, 0, 0) };
-            if ret == 0 && arg != 0 {
-                let is_tl = nr == 0x58;
-                let off = if is_tl { 8u64 } else { 4u64 };
-                let mut idb = [0u8; 4];
-                if unsafe {
-                    copy_user_bytes(
-                        &cfg,
-                        kernel_base,
-                        saved_x18,
-                        arg.wrapping_add(off),
-                        &mut idb,
-                    )
-                } {
-                    table.set_owner(is_tl, unsafe { le32(&idb, 0) }, tgid);
-                }
-            }
-            HookOutcome {
-                handled: 1,
-                value: ret,
-            }
-        }
-        // DRAWCTXT_DESTROY (0x14) / TIMELINE_DESTROY (0x5d):
-        // pre-read id at arg+0, call orig, then clear ownership if ret == 0.
-        0x14 | 0x5d => {
-            let mut idb = [0u8; 4];
-            let ok = unsafe { copy_user_bytes(&cfg, kernel_base, saved_x18, arg, &mut idb) };
-            let ret = unsafe { call_kernel(orig_va, saved_x18, regs, 0, 0, 0) };
-            if ret == 0 && ok {
-                table.clear_owner(nr == 0x5d, unsafe { le32(&idb, 0) }, tgid);
-            }
-            HookOutcome {
-                handled: 1,
-                value: ret,
-            }
-        }
-        // Perfcounter (0x38..=0x3b) & preemption counters (0x4b): deny unprivileged non-allowlisted.
-        0x38..=0x3b | 0x4b => HookOutcome {
-            handled: 1,
-            value: EACCES,
-        },
-        // TIMESTAMP_EVENT (0x33, ctx_id @ arg+8) / TIMELINE_QUERY (0x5a) & FENCE_GET (0x5c) (tl_id @ arg+8).
-        0x33 | 0x5a | 0x5c => {
-            let is_ctx = nr == 0x33;
-            let err = if is_ctx { EINVAL } else { ENODEV };
-            let mut idb = [0u8; 4];
-            if !unsafe {
-                copy_user_bytes(&cfg, kernel_base, saved_x18, arg.wrapping_add(8), &mut idb)
-            } {
-                return HookOutcome {
-                    handled: 1,
-                    value: err,
-                };
-            }
-            if !table.is_owned_by(!is_ctx, unsafe { le32(&idb, 0) }, tgid) {
-                return HookOutcome {
-                    handled: 1,
-                    value: err,
-                };
-            }
-            HookOutcome {
-                handled: 0,
-                value: 0,
-            }
-        }
-        // TIMELINE_WAIT (0x59, array @ arg+16) / TIMELINE_SIGNAL (0x5b, array @ arg+0):
-        // both 16-byte headers { arr_ptr: u64, count: u32, stride: u32 }.
-        0x59 | 0x5b => {
-            let off = if nr == 0x59 { 16u64 } else { 0u64 };
-            let mut hdr = [0u8; 16];
-            if !unsafe {
-                copy_user_bytes(
-                    &cfg,
-                    kernel_base,
-                    saved_x18,
-                    arg.wrapping_add(off),
-                    &mut hdr,
-                )
-            } {
-                return HookOutcome {
-                    handled: 1,
-                    value: EINVAL,
-                };
-            }
-            let arr_ptr = unsafe { le64(&hdr, 0) };
-            let count = unsafe { le32(&hdr, 8) };
-            let stride = unsafe { le32(&hdr, 12) };
-            let rc = unsafe {
-                check_timeline_array(
-                    &cfg,
-                    table,
-                    kernel_base,
-                    saved_x18,
-                    tgid,
-                    arr_ptr,
-                    count,
-                    stride,
-                )
-            };
-            if rc != 0 {
-                return HookOutcome {
-                    handled: 1,
-                    value: rc,
-                };
-            }
-            HookOutcome {
-                handled: 0,
-                value: 0,
-            }
-        }
-        // GPU_COMMAND (0x4a: synclist @ arg+0x28, count @ +0x30) /
-        // SUBMIT_COMMANDS (0x3d: synclist @ arg+0x18, count @ +0x20).
-        0x4a | 0x3d => {
-            let (off, type_first) = if nr == 0x4a {
-                (0x28u64, false)
-            } else {
-                (0x18u64, true)
-            };
-            let mut buf = [0u8; 16];
-            if !unsafe {
-                copy_user_bytes(
-                    &cfg,
-                    kernel_base,
-                    saved_x18,
-                    arg.wrapping_add(off),
-                    &mut buf,
-                )
-            } {
-                return HookOutcome {
-                    handled: 1,
-                    value: EINVAL,
-                };
-            }
-            let synclist = unsafe { le64(&buf, 0) };
-            let count = if type_first {
-                unsafe { le32(&buf, 8) }
-            } else {
-                unsafe { le32(&buf, 12) }
-            };
-            let stride = if type_first {
-                24u32
-            } else {
-                unsafe { le32(&buf, 8) }
-            };
-            if count == 0 {
-                return HookOutcome {
-                    handled: 0,
-                    value: 0,
-                };
-            }
-            let rc = unsafe {
-                check_syncpoint_list(
-                    &cfg,
-                    table,
-                    kernel_base,
-                    saved_x18,
-                    tgid,
-                    synclist,
-                    count,
-                    type_first,
-                    stride,
-                )
-            };
-            if rc != 0 {
-                return HookOutcome {
-                    handled: 1,
-                    value: rc,
-                };
-            }
-            HookOutcome {
-                handled: 0,
-                value: 0,
-            }
-        }
-        // GPU_AUX_COMMAND (0x57): flags @ +0x0, cmdlist @ +0x8, numcmds @ +0x14,
-        // cmdsize @ +0x10, synclist @ +0x18, numsynclist @ +0x24, syncsize @ +0x20.
-        0x57 => {
-            let mut buf = [0u8; 40];
-            if !unsafe { copy_user_bytes(&cfg, kernel_base, saved_x18, arg, &mut buf) } {
-                return HookOutcome {
-                    handled: 1,
-                    value: EINVAL,
-                };
-            }
-            let flags = unsafe { le64(&buf, 0) };
-            let cmdlist = unsafe { le64(&buf, 8) };
-            let cmdsize = unsafe { le32(&buf, 16) };
-            let numcmds = unsafe { le32(&buf, 20) };
-            let synclist = unsafe { le64(&buf, 24) };
-            let syncsize = unsafe { le32(&buf, 32) };
-            let numsynclist = unsafe { le32(&buf, 36) };
-            if (flags & 0x400) != 0 && numsynclist != 0 {
-                let rc1 = unsafe {
-                    check_syncpoint_list(
-                        &cfg,
-                        table,
-                        kernel_base,
-                        saved_x18,
-                        tgid,
-                        synclist,
-                        numsynclist,
-                        false,
-                        syncsize,
-                    )
-                };
-                if rc1 != 0 {
-                    return HookOutcome {
-                        handled: 1,
-                        value: rc1,
-                    };
-                }
-            }
-            if numcmds != 0 {
-                let rc2 = unsafe {
-                    check_syncpoint_list(
-                        &cfg,
-                        table,
-                        kernel_base,
-                        saved_x18,
-                        tgid,
-                        cmdlist,
-                        numcmds,
-                        false,
-                        cmdsize,
-                    )
-                };
-                if rc2 != 0 {
-                    return HookOutcome {
-                        handled: 1,
-                        value: rc2,
-                    };
-                }
-            }
-            HookOutcome {
-                handled: 0,
-                value: 0,
-            }
-        }
-        _ => HookOutcome {
-            handled: 0,
-            value: 0,
-        },
-    }
-}
-
 /// `unlocked_ioctl` callback body.
 ///
 /// Signature: `long (*)(struct file *, unsigned int, unsigned long)` (assembly stub forwards `saved_x18`).
@@ -2845,17 +2338,7 @@ pub unsafe fn fops_matches_live(cfg: &PatchConfig, st: &State) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{kgsl_subject_enforces, parse_avc_allow_pair};
-
-    #[test]
-    fn kgsl_subject_enforces_only_active_sve_apps() {
-        assert!(kgsl_subject_enforces(10321, false, true, false));
-        assert!(kgsl_subject_enforces(1010321, false, false, true));
-        assert!(!kgsl_subject_enforces(10321, true, true, true));
-        assert!(!kgsl_subject_enforces(10321, false, false, false));
-        assert!(!kgsl_subject_enforces(1000, false, true, true));
-        assert!(!kgsl_subject_enforces(0, false, true, true));
-    }
+    use super::parse_avc_allow_pair;
 
     #[test]
     fn parse_avc_allow_pair_accepts_arrow_and_whitespace() {

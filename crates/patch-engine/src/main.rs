@@ -1268,6 +1268,9 @@ fn cmd_patch(args: &[String]) -> CmdResult {
     }
 
     // (2) `filename_lookup` & `do_filp_open`: hijack after `entry::judge` verification and populate stock replay trampolines.
+    // NOTE: `binder_transaction` (100% pass-through zombie hook) and `__arm64_sys_ioctl` (broken KGSL
+    // ownership hook with cross-driver magic 0x09 collisions and SVE-ON signature) are intentionally omitted
+    // to shrink the kernel patch footprint and keep full GKI/OEM stability.
     for (sym_name, stub_off, orig_off) in [
         (
             "filename_lookup",
@@ -1278,19 +1281,6 @@ fn cmd_patch(args: &[String]) -> CmdResult {
             "do_filp_open",
             hook_offs.stub_do_filp_open,
             hook_offs.orig_do_filp_open,
-        ),
-        // Vendor zero-permission oracles (activity/window extension codes) are denied to isolated
-        // subjects here. The stub invalidates the transaction by writing an impossible target handle,
-        // so the driver produces its own BR_FAILED_REPLY and nothing else in the path changes.
-        (
-            "binder_transaction",
-            hook_offs.stub_binder_transaction,
-            hook_offs.orig_binder_transaction,
-        ),
-        (
-            "__arm64_sys_ioctl",
-            hook_offs.stub_vfs_ioctl,
-            hook_offs.orig_vfs_ioctl,
         ),
     ] {
         if stub_off == 0 || orig_off == 0 {
