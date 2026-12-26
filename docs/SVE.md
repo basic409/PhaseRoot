@@ -13,13 +13,14 @@ PhaseRoot 的隐蔽策略不是全局隐藏，而是**按 UID 分档收敛**：�
 | 表 | 内核容量 | 含义 | 保守侧 |
 | --- | --- | --- | --- |
 | `allow.uids` | 64 槽 | 允许执行 `su` 并获得临时提权的主体 | 不在表内 |
-| `view.uids` | 16 槽 | 重定向至 SVE 入口并接收合成视图的主体 | 不在表内 |
-| `tree.deny` | 16 槽 | 禁止访问真实管理树 `/data/adb`、并对 `/proc` 实施隔离的主体 | 在表内 |
+| `view.uids` | 16 槽（Page 2 溢出后 144 槽） | 重定向至 SVE 入口并接收合成视图的主体 | 不在表内 |
+| `tree.deny` | 16 槽（Page 2 溢出后 144 槽） | 禁止访问真实管理树 `/data/adb`、并对 `/proc` 实施隔离的主体 | 在表内 |
 
 要点：
 
 - 三张表独立维护：`shell`（uid 2000）可被授权 `su`，但可同时列入 `tree.deny`，使普通终端进程看不到模块配置；
 - `uid 0` 永不作为主体写入任何表（写命令返回 `-EINVAL`）；
+- 当 writable scratch 容量 ≥ 9 KiB 时，内核自动启用 Page 2 溢出表（`SveUidExtTable`，`tree.deny` 与 `view.uids` 各扩 128 槽，总容量 **144**）；小 scratch 内核回退至 16 槽；
 - 每次变更均走 [ARCHITECTURE.md](ARCHITECTURE.md#8-主体两阶段提交与启动对账) 所述的两阶段提交与回执机制。
 
 ---
@@ -106,11 +107,12 @@ SVE 入口仅作为兼容性外壳，不是提权通道：若调用方按真实�
 除 `/proc` 外，内核层还包含：
 
 - **系统工具始终原生执行**：`dumpsys`、`screencap`、`settings`、`wm`、`cmd`、`service` 不再按 `__FMODE_EXEC` 重定向到 `.pr_sve`，因此不存在只读 ELF 与 execve 的语义分裂，OEM/Android 版本差异由原厂二进制处理；
-- **TREE_DENY 只驱动 `/data/adb` 管理树隔离**：SVE 主体表只决定管理树可见性、`prctl privacy` 的 AppOps/设置事务与 KGSL ownership 过滤；
-- **KGSL 上下文与时间轴归属表（512 槽）**：仅对活跃 SVE 主体执行跨进程 context/timeline ownership 过滤；sysfs 与 `DEVICE_SHADOW`/mmap 能力查询完全透传原驱动，不再制造 `stat/open` 分裂或全零伪响应；
+- **内部路径与产物收敛**：非 root 调用方访问 `/metadata/vendor-helper`（`init.rc` 托管目录）与 `/data/local/tmp/.pr_*` / `.prs.*`（指纹、备份、日志、锁与临时文件）一律返回 `-ENOENT`；`anon_inode_getfd` 句柄名使用中性 `sync_file`；
+- **冷启动 `sve.ext` 重放与 PID/TID 同步**：`prctl` 同步原子写入 `#pr-table v1` 格式的 `/data/adb/phaseroot/sve.ext`，内核 `boottrigger` 在冷启动阶段自动恢复 `SVE_FEAT_*` 开关；`SveRuntimeExt` 受保护 PID/TID 槽扩容至 **56**，同时覆盖守护进程/模块主 PID 及其工作线程 TID；
+- **KGSL 全进程归属追踪**：开启 `SVE_FEAT_KGSL` 后，对全部进程的 `DRAWCTXT`/`TIMELINE` 创建与销毁维护 `KgslTable`（512 槽）归属；仅对活跃 SVE 主体执行跨进程阻断（`owner != 0 && owner != tgid`），包含 `WAITTIMESTAMP_CTXTID`（`0x34`）与 `READTIMESTAMP_CTXTID`（`0x36`），未记录的历史 ID 与能力/sysfs/mmap 查询透传原驱动，避免热开启导致渲染异常；
 - **shim 已退役**：默认不再创建 `/data/local/tmp/.pr_sve_shim`，旧版目录在升级时安全删除；`--shim-dir` / `--no-shim` 仅为兼容参数（deprecated no-op）；
 - 进程名 / init 服务命名收敛，且不监听任何网络端口；
-- release 内核组件默认静默，不输出诊断或审计内核日志（`diag-klog` / `audit-klog` 仅为显式调试特性）。
+- release 内核组件默认静默，不输出诊断或审计内核日志（`diag-klog` / `audit-klog` 仅为显式调试特性），并接入双 ABI `slow_avc_audit` 审计抑制钩子。
 
 ### 4.4 框架通道收紧（`prctl privacy`）
 

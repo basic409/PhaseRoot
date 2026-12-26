@@ -63,7 +63,12 @@ impl TypeHash {
                 "kvm_vm_ioctl",
                 "posix_clock_ioctl",
             ],
-            Self::Release => &["single_release", "kvm_vm_release"],
+            Self::Release => &[
+                "single_release",
+                "kvm_vm_release",
+                "seq_release",
+                "simple_attr_release",
+            ],
         }
     }
 
@@ -245,7 +250,7 @@ pub fn hash_from_call_sites(
         .max_by_key(|(_, c)| *c)
 }
 
-/// Scan **all** kCFI check sequences within a function body (`0x400` bytes starting at `addr`).
+/// Scan **all** kCFI check sequences within a function body (`0x800` bytes starting at `addr`).
 fn scan_body_kcfi(payload: &[u8], addr: usize) -> Vec<u32> {
     const LDUR_W16_MASK: u32 = 0xFFFF_FC1F;
     const MOV_WIDE_MASK: u32 = 0xFFC0_001F;
@@ -253,10 +258,10 @@ fn scan_body_kcfi(payload: &[u8], addr: usize) -> Vec<u32> {
     const MOVK_W17: u32 = 0x7280_0011;
     const MOVN_W17: u32 = 0x1280_0011;
     const CMP_W16_W17: u32 = 0x6B11_021F;
-    const BRK_MASK: u32 = 0xFFFF_F000;
-    const BRK_OP: u32 = 0xD430_4000;
+    const BRK_MASK: u32 = 0xFFFF_801F;
+    const BRK_OP: u32 = 0xD430_0000;
 
-    let end = addr.saturating_add(0x400).min(payload.len());
+    let end = addr.saturating_add(0x800).min(payload.len());
     let mut out = Vec::new();
     let mut p = addr;
     while p + 0x20 <= end {

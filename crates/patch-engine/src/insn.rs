@@ -146,9 +146,9 @@ const MOVN_W17_OP: u32 = 0x1280_0011;
 /// `cmp w16, w17`.
 const CMP_W16_W17: u32 = 0x6B11_021F;
 
-/// `brk #0x82xx`.
-const BRK_MASK: u32 = 0xFFFF_F000;
-const BRK_OP: u32 = 0xD430_4000;
+/// `brk #0x8000..#0x83ff` (full ARM64 kCFI range, Clang 16–20+).
+const BRK_MASK: u32 = 0xFFFF_801F;
+const BRK_OP: u32 = 0xD430_0000;
 
 /// `blr xR`.
 const BLR_MASK: u32 = 0xFFFF_FC1F;
@@ -885,6 +885,8 @@ pub fn rules() -> Vec<Rule> {
                 "capable",
                 "capable_wrt_inode_uidgid",
                 "__arm64_sys_getuid",
+                "__arm64_sys_geteuid",
+                "__arm64_sys_getgid",
             ],
             adjudicate: Some(Adjudicate::Majority),
         },
@@ -909,7 +911,7 @@ pub fn rules() -> Vec<Rule> {
         Rule {
             slot: TaskStartTime,
             shape: StoreAfterCall {
-                callees: &["ktime_get", "ktime_get_with_offset"],
+                callees: &["ktime_get", "ktime_get_with_offset", "ktime_get_ns"],
             },
             min_sources: 1,
             needs_kcfi: false,
@@ -925,10 +927,9 @@ pub fn rules() -> Vec<Rule> {
             min_sources: 1,
             needs_kcfi: false,
             align: 1,
-            // `__get_task_comm`'s `add x1, x19, #0x830` (`x19` from `mov x19, x2`).
-            // The other candidate `0x908` is eliminated by `init_task+0x830 == "swapper"`.
-            anchors: &["__get_task_comm"],
-            // `init_task+0x830 == "swapper"` eliminates the other candidate `0x908`.
+            // `__get_task_comm` (5.10–6.6) uses `Arg(2)`; `__set_task_comm`/`set_task_comm`
+            // (6.12+) use `Arg(0)`. `init_task+off == "swapper"` eliminates unrelated offsets.
+            anchors: &["__get_task_comm", "__set_task_comm", "set_task_comm"],
             adjudicate: Some(Adjudicate::StaticBytes {
                 base: "init_task",
                 expect: b"swapper",
@@ -1111,8 +1112,13 @@ pub fn rules() -> Vec<Rule> {
             min_sources: 1,
             needs_kcfi: false,
             align: 8,
-            anchors: &["security_file_free", "security_file_alloc"],
-            adjudicate: None,
+            anchors: &[
+                "security_file_free",
+                "security_file_alloc",
+                "selinux_file_permission",
+                "selinux_file_open",
+            ],
+            adjudicate: Some(Adjudicate::Majority),
         },
     ]
 }
@@ -1237,6 +1243,13 @@ fn scan_anchor_for(
             }
         }
         Shape::AddImm { root } => {
+            let effective_root = if rule.slot == OffsetSlot::TaskComm
+                && matches!(anchor, "__set_task_comm" | "set_task_comm")
+            {
+                Root::Arg(0)
+            } else {
+                *root
+            };
             let mut prov: [Option<Root>; 32] =
                 std::array::from_fn(|i| (i < 8).then_some(Root::Arg(i as u8)));
             let mut p = start;
@@ -1263,7 +1276,8 @@ fn scan_anchor_for(
                     // shifted left by 12 bits when `sh` is set.
                     let imm12 = (insn >> 10) & 0xFFF;
                     let imm = (imm12 << (if insn & (1 << 22) != 0 { 12 } else { 0 })) as u16;
-                    if prov[rn] == Some(*root) && imm != 0 && imm <= MAX_REASONABLE_OFFSET {
+                    if prov[rn] == Some(effective_root) && imm != 0 && imm <= MAX_REASONABLE_OFFSET
+                    {
                         scan.candidates.entry(imm).or_insert(p);
                     }
                 } else if (insn & ADD_REG_SHIFTED_MASK == ADD_REG_SHIFTED_OP)
@@ -1294,18 +1308,33 @@ fn scan_anchor_for(
                         break;
                     };
                     if decode_bl(insn, p) == Some(callee_addr) {
-                        // The immediately following `str x0,[xR,#imm]` is the timestamp store site.
+                        // Track `x0` across optional `mov xD, x0` (Clang 18–20 reordering) until
+                        // the timestamp store `str xD, [xR, #imm]` within 48 bytes.
+                        let mut holds_ts = [false; 32];
+                        holds_ts[0] = true;
                         let mut q = p + 4;
-                        while q + 4 <= end && q <= p + 16 {
+                        while q + 4 <= end && q <= p + 48 {
                             let Some(next) = rd_u32(payload, q) else {
                                 break;
                             };
                             if next & STR_X_MASK == STR_X_OP {
                                 let (_rn, rt, imm) = decode_mem(next, 8);
-                                if rt == 0 && imm != 0 && imm <= MAX_REASONABLE_OFFSET {
+                                if holds_ts[rt as usize] && imm != 0 && imm <= MAX_REASONABLE_OFFSET
+                                {
                                     scan.candidates.entry(imm).or_insert(q);
+                                    break;
                                 }
+                            } else if next & MOV_MASK == MOV_OP {
+                                let rm = ((next >> 16) & 0x1F) as usize;
+                                let rd = (next & 0x1F) as usize;
+                                holds_ts[rd] = rm != 31 && holds_ts[rm];
+                            } else if next & BL_MASK == BL_OP
+                                || (next & BLR_MASK == BLR_OP)
+                                || next == RET_X30
+                            {
                                 break;
+                            } else if clobbers_rd(next) {
+                                holds_ts[(next & 0x1F) as usize] = false;
                             }
                             q += 4;
                         }
@@ -1580,6 +1609,37 @@ fn derive_one(
     })
 }
 
+/// Returns whether `v` is a contiguous full-capability bitmask (`(1 << n) - 1`, `n` in 41..=48),
+/// accepting current 41-bit Linux `CAP_FULL_SET` (`0x1ff_ffff_ffff`) and future GKI 6.18+ additions.
+fn is_valid_cap_full_set(v: u64) -> bool {
+    (41u32..=48).any(|n| v == (1u64 << n) - 1)
+}
+
+/// Scans `init_task + [0x100..MAX_REASONABLE_OFFSET)` for a unique `"swapper\0"` / `"swapper/0\0"`
+/// fallback when `__get_task_comm` / `__set_task_comm` are fully inlined (GKI 6.12/6.18+).
+fn scan_init_task_comm(payload: &[u8], init_task: usize) -> Option<u16> {
+    let mut hits = Vec::new();
+    let max_off = (MAX_REASONABLE_OFFSET as usize).min(payload.len().saturating_sub(init_task));
+    for off in 0x100..max_off {
+        let at = init_task + off;
+        let is_swapper = payload.get(at..at + 8).is_some_and(|b| b == b"swapper\0")
+            || payload
+                .get(at..at + 10)
+                .is_some_and(|b| b == b"swapper/0\0");
+        if is_swapper {
+            // Require leading NUL or non-printable byte so we don't match mid-string.
+            if off == 0 || payload.get(at - 1).is_some_and(|&b| b == 0) {
+                hits.push(off as u16);
+            }
+        }
+    }
+    if hits.len() == 1 {
+        Some(hits[0])
+    } else {
+        None
+    }
+}
+
 /// Filter candidate offsets per [`Adjudicate`]; returns all surviving offsets.
 fn adjudicate(
     payload: &[u8],
@@ -1610,7 +1670,14 @@ fn adjudicate(
                     payload
                         .get(addr + c as usize..addr + c as usize + 8)
                         .and_then(|b| <[u8; 8]>::try_from(b).ok())
-                        .map(|b| u64::from_le_bytes(b) == *expect)
+                        .map(|b| {
+                            let v = u64::from_le_bytes(b);
+                            if *expect == 0x0000_01ff_ffff_ffff {
+                                is_valid_cap_full_set(v)
+                            } else {
+                                v == *expect
+                            }
+                        })
                         .unwrap_or(false)
                 })
                 .collect()
@@ -1815,9 +1882,37 @@ pub fn derive(
     }
 
     for rule in ordered {
-        let d = derive_one(payload, rule, resolve, next_symbol, &settled)?;
-        settled[rule.slot.index()] = Some(d.offset);
-        out[rule.slot.index()] = Some(d);
+        let optional_slot = matches!(
+            rule.slot,
+            OffsetSlot::TaskComm | OffsetSlot::FileCred | OffsetSlot::FileSecurity
+        );
+        match derive_one(payload, rule, resolve, next_symbol, &settled) {
+            Ok(d) => {
+                settled[rule.slot.index()] = Some(d.offset);
+                out[rule.slot.index()] = Some(d);
+            }
+            Err(InsnError::NoEvidence { .. }) if rule.slot == OffsetSlot::TaskComm => {
+                if let Some(init_task) = resolve("init_task").and_then(|a| usize::try_from(a).ok())
+                {
+                    if let Some(off) = scan_init_task_comm(payload, init_task) {
+                        settled[rule.slot.index()] = Some(off);
+                        out[rule.slot.index()] = Some(Derived {
+                            offset: off,
+                            evidence: vec![(
+                                "init_task(static)".to_string(),
+                                init_task + off as usize,
+                            )],
+                            kcfi_hashes: Vec::new(),
+                        });
+                    }
+                }
+            }
+            Err(InsnError::NoEvidence { .. }) if optional_slot => {
+                // Optional auxiliary slots (FileCred/FileSecurity) may remain unset (`OFF_INVALID`)
+                // on kernels where the anchor symbol was inlined or renamed.
+            }
+            Err(e) => return Err(e),
+        }
     }
 
     let get = |s: OffsetSlot| {
@@ -1926,18 +2021,20 @@ pub fn derive(
                 ),
             });
         }
-        let comm = get(OffsetSlot::TaskComm) as usize;
-        let bytes = payload
-            .get(init_task + comm..init_task + comm + 7)
-            .ok_or_else(|| InsnError::StaticMismatch {
-                slot: shared_abi::offsets::SLOT_NAMES[OffsetSlot::TaskComm.index()],
-                what: format!("init_task+0x{comm:x} is out of bounds and cannot be read"),
-            })?;
-        if bytes != b"swapper" {
-            return Err(InsnError::StaticMismatch {
-                slot: shared_abi::offsets::SLOT_NAMES[OffsetSlot::TaskComm.index()],
-                what: format!("init_task+0x{comm:x} is not \"swapper\", got {bytes:?}"),
-            });
+        if let Some(comm_d) = out[OffsetSlot::TaskComm.index()].as_ref() {
+            let comm = comm_d.offset as usize;
+            let bytes = payload
+                .get(init_task + comm..init_task + comm + 7)
+                .ok_or_else(|| InsnError::StaticMismatch {
+                    slot: shared_abi::offsets::SLOT_NAMES[OffsetSlot::TaskComm.index()],
+                    what: format!("init_task+0x{comm:x} is out of bounds and cannot be read"),
+                })?;
+            if bytes != b"swapper" {
+                return Err(InsnError::StaticMismatch {
+                    slot: shared_abi::offsets::SLOT_NAMES[OffsetSlot::TaskComm.index()],
+                    what: format!("init_task+0x{comm:x} is not \"swapper\", got {bytes:?}"),
+                });
+            }
         }
         let mm_off = get(OffsetSlot::TaskMm);
         let init_mm = read_u64(init_task, mm_off).ok_or_else(|| InsnError::StaticMismatch {
@@ -1968,25 +2065,23 @@ pub fn derive(
         }
     }
 
-    // `init_cred` capability group: three adjacent `CAP_FULL_SET` values (`permitted`/`effective`/`bset`),
+    // `init_cred` capability group: three adjacent full capability values (`permitted`/`effective`/`bset`),
     // with `cap_effective` in the middle; `security` is statically 0 (populated at runtime by `security_init()`).
     {
-        const CAP_FULL_SET: u64 = 0x0000_01ff_ffff_ffff;
         let cap_eff = get(OffsetSlot::CredCapEff);
         let v = read_u64(init_cred, cap_eff).ok_or_else(|| InsnError::StaticMismatch {
             slot: shared_abi::offsets::SLOT_NAMES[OffsetSlot::CredCapEff.index()],
             what: format!("init_cred+0x{cap_eff:x} is out of bounds and cannot be read"),
         })?;
-        if v != CAP_FULL_SET {
+        if !is_valid_cap_full_set(v) {
             return Err(InsnError::StaticMismatch {
                 slot: shared_abi::offsets::SLOT_NAMES[OffsetSlot::CredCapEff.index()],
                 what: format!(
-                    "init_cred+0x{cap_eff:x}=0x{v:x} is not CAP_FULL_SET (0x{CAP_FULL_SET:x})"
+                    "init_cred+0x{cap_eff:x}=0x{v:x} is not a valid full capability mask"
                 ),
             });
         }
-        // `cap_permitted` and `cap_bset` are also `CAP_FULL_SET`, with `cap_effective` between them.
-        // Out-of-bounds or `cap_eff < 8` (`cap_permitted` doesn't exist) is an error; never skip silently.
+        // `cap_permitted` and `cap_bset` must equal `cap_effective`, with `cap_effective` between them.
         let prev_off = cap_eff
             .checked_sub(8)
             .ok_or_else(|| InsnError::StaticMismatch {
@@ -2004,12 +2099,11 @@ pub fn derive(
                 cap_eff + 8
             ),
         })?;
-        if prev != CAP_FULL_SET || next != CAP_FULL_SET {
+        if prev != v || next != v {
             return Err(InsnError::StaticMismatch {
                 slot: shared_abi::offsets::SLOT_NAMES[OffsetSlot::CredCapEff.index()],
                 what: format!(
-                    "init_cred+0x{prev_off:x}/+0x{:x} is not CAP_FULL_SET;\
-                     cap_effective is not bracketed by permitted and bset",
+                    "init_cred+0x{prev_off:x}/+0x{:x} does not match cap_effective=0x{v:x}",
                     cap_eff + 8
                 ),
             });
@@ -2190,6 +2284,27 @@ mod tests {
         let mut buf = vec![0u8; 0x100];
         write_kcfi(&mut buf, 0x20, 8, 0xe014_08cd);
         assert_eq!(kcfi_hash_after(&buf, 0x20, 8), Some(0xe014_08cd));
+        // Clang 18–20 alternate kCFI `brk #0x8028` encoding.
+        emit(&mut buf, 0x20 + 16, 0xD430_0500);
+        assert_eq!(kcfi_hash_after(&buf, 0x20, 8), Some(0xe014_08cd));
+    }
+
+    #[test]
+    fn valid_cap_full_set_accepts_41_to_48_bit_masks() {
+        assert!(is_valid_cap_full_set(0x0000_01ff_ffff_ffff));
+        assert!(is_valid_cap_full_set(0x0000_03ff_ffff_ffff));
+        assert!(is_valid_cap_full_set(0x0000_ffff_ffff_ffff));
+        assert!(!is_valid_cap_full_set(0));
+        assert!(!is_valid_cap_full_set(0x0000_00ff_ffff_ffff));
+        assert!(!is_valid_cap_full_set(0x0000_01ff_ffff_fffe));
+    }
+
+    #[test]
+    fn scan_init_task_comm_finds_unique_swapper_fallback() {
+        let mut buf = vec![0u8; 0x1000];
+        let at = 0x830;
+        buf[at..at + 10].copy_from_slice(b"swapper/0\0");
+        assert_eq!(scan_init_task_comm(&buf, 0), Some(0x830));
     }
 
     #[test]

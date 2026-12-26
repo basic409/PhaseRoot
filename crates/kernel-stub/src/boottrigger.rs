@@ -52,14 +52,16 @@ pub const DIAG: bool = cfg!(feature = "diag-klog");
 /// payloads stay silent. Build with the audit-klog feature when tracing a specific incident.
 pub const AUDIT: bool = cfg!(feature = "audit-klog");
 
-/// Writes one diagnostic line; a no-op unless DIAG is enabled.
-#[cfg(target_arch = "aarch64")]
+/// Writes one diagnostic line; compiled to a no-op unless `diag-klog` is enabled.
+#[cfg(all(target_arch = "aarch64", feature = "diag-klog"))]
 unsafe fn kdiag(kernel_base: u64, saved_x18: u64, fmt: &[u8], arg: i64) {
-    if !DIAG {
-        return;
-    }
     unsafe { klog(kernel_base, saved_x18, fmt, arg) };
 }
+
+/// No-op stub when `diag-klog` is disabled so release builds drop all diagnostic format strings.
+#[cfg(all(target_arch = "aarch64", not(feature = "diag-klog")))]
+#[inline(always)]
+unsafe fn kdiag(_kernel_base: u64, _saved_x18: u64, _fmt: &[u8], _arg: i64) {}
 /// Diagnostic logging through printk (no-op when the symbol is unavailable).
 #[cfg(target_arch = "aarch64")]
 unsafe fn klog(kernel_base: u64, saved_x18: u64, fmt: &[u8], arg: i64) {
@@ -98,6 +100,10 @@ const TREE_DENY_PATH: &[u8] = b"/data/adb/phaseroot/tree.deny\0";
 /// Path of the UID allowlist replayed at boot (NUL-terminated kernel string).
 #[cfg(target_arch = "aarch64")]
 const ALLOW_UIDS_PATH: &[u8] = b"/data/adb/phaseroot/allow.uids\0";
+
+/// Path of the SVE kernel extension feature flags replayed at boot (NUL-terminated kernel string).
+#[cfg(target_arch = "aarch64")]
+const SVE_EXT_PATH: &[u8] = b"/data/adb/phaseroot/sve.ext\0";
 
 /// Hard cap on the number of bytes read from the allowlist file (single-shot budget).
 #[cfg(target_arch = "aarch64")]
@@ -253,15 +259,15 @@ pub(crate) unsafe fn is_internal_replay_path(name_ptr: u64) -> bool {
         handshake::cstr_eq(name_ptr, ALLOW_UIDS_PATH)
             || handshake::cstr_eq(name_ptr, VIEW_UIDS_PATH)
             || handshake::cstr_eq(name_ptr, TREE_DENY_PATH)
+            || handshake::cstr_eq(name_ptr, SVE_EXT_PATH)
             || handshake::cstr_eq(name_ptr, REPLAY_BLOCK_PATH)
     }
 }
 
 /// Diagnostic: logs which branch of the su decision ran (grep dmesg for `su diag`).
 ///
-/// Temporary instrumentation for the "first su after a reboot is denied" defect: it makes the
-/// silent `Deny` branches distinguishable without a debugger on the device.
-#[cfg(target_arch = "aarch64")]
+/// Compiled to a no-op unless `diag-klog` is enabled.
+#[cfg(all(target_arch = "aarch64", feature = "diag-klog"))]
 pub(crate) unsafe fn su_diag(saved_x18: u64, code: u8, val: i64) {
     let Some(base) = handshake::stub_kernel_base_from(crate::fast_stub_rva()) else {
         return;
@@ -283,6 +289,11 @@ pub(crate) unsafe fn su_diag(saved_x18: u64, code: u8, val: i64) {
         _ => {}
     }
 }
+
+/// No-op stub when `diag-klog` is disabled.
+#[cfg(all(target_arch = "aarch64", not(feature = "diag-klog")))]
+#[inline(always)]
+pub(crate) unsafe fn su_diag(_saved_x18: u64, _code: u8, _val: i64) {}
 
 /// Prepares a temporary root credential carrying the trusted-AVC securebit.
 ///
@@ -434,17 +445,27 @@ pub(crate) unsafe fn replay_into(state: &protocol::State, saved_x18: u64) -> usi
             state.mark_tree_applied();
             state.mark_tree_unavailable();
         }
+        if let Some(ext) = unsafe { crate::locate_sve_ext(base) } {
+            if !ext.ext_applied() {
+                ext.mark_ext_applied();
+            }
+        }
         return 0;
     }
     let mut applied = 0usize;
     if !state.allow_applied() {
-        applied += unsafe { replay_table_unblocked(base, state, saved_x18, 1) };
+        applied += unsafe { replay_table_unblocked(base, state, saved_x18, 1, ALLOW_UIDS_PATH) };
     }
     if !state.view_applied() {
-        applied += unsafe { replay_table_unblocked(base, state, saved_x18, 2) };
+        applied += unsafe { replay_table_unblocked(base, state, saved_x18, 2, VIEW_UIDS_PATH) };
     }
     if !state.tree_applied() {
-        applied += unsafe { replay_table_unblocked(base, state, saved_x18, 3) };
+        applied += unsafe { replay_table_unblocked(base, state, saved_x18, 3, TREE_DENY_PATH) };
+    }
+    if let Some(ext) = unsafe { crate::locate_sve_ext(base) } {
+        if !ext.ext_applied() {
+            let _ = unsafe { replay_table_unblocked(base, state, saved_x18, 4, SVE_EXT_PATH) };
+        }
     }
     applied
 }
@@ -464,9 +485,15 @@ pub(crate) unsafe fn ensure_table(state: &protocol::State, saved_x18: u64, table
         return 0;
     }
     match table {
-        1 if !state.allow_applied() => unsafe { replay_table_unblocked(base, state, saved_x18, 1) },
-        2 if !state.view_applied() => unsafe { replay_table_unblocked(base, state, saved_x18, 2) },
-        3 if !state.tree_applied() => unsafe { replay_table_unblocked(base, state, saved_x18, 3) },
+        1 if !state.allow_applied() => unsafe {
+            replay_table_unblocked(base, state, saved_x18, 1, ALLOW_UIDS_PATH)
+        },
+        2 if !state.view_applied() => unsafe {
+            replay_table_unblocked(base, state, saved_x18, 2, VIEW_UIDS_PATH)
+        },
+        3 if !state.tree_applied() => unsafe {
+            replay_table_unblocked(base, state, saved_x18, 3, TREE_DENY_PATH)
+        },
         _ => 0,
     }
 }
@@ -499,21 +526,22 @@ unsafe fn replay_table_unblocked(
     state: &protocol::State,
     saved_x18: u64,
     kind: u8,
+    path: &[u8],
 ) -> usize {
-    let path = match kind {
-        1 => ALLOW_UIDS_PATH,
-        2 => VIEW_UIDS_PATH,
-        _ => TREE_DENY_PATH,
-    };
     let mark_done = |unavail: bool| match kind {
         1 => state.mark_allow_applied(),
         2 => state.mark_view_applied(),
-        _ => {
+        3 => {
             state.mark_tree_applied();
             if unavail {
                 state.mark_tree_unavailable();
             } else {
                 state.clear_tree_unavailable();
+            }
+        }
+        _ => {
+            if let Some(ext) = unsafe { crate::locate_sve_ext(kernel_base) } {
+                ext.mark_ext_applied();
             }
         }
     };
@@ -526,13 +554,13 @@ unsafe fn replay_table_unblocked(
         return 0;
     }
     if bytes < 0 || bytes as usize >= buf.len() {
-        if kind == 3 {
+        if kind >= 3 {
             mark_done(true);
         }
         return 0;
     }
     let Some(text) = buf.get(..bytes as usize) else {
-        if kind == 3 {
+        if kind >= 3 {
             mark_done(true);
         }
         return 0;
@@ -542,14 +570,17 @@ unsafe fn replay_table_unblocked(
         return 0;
     }
     let list = parse_uid_list(text);
+    if kind == 4 {
+        if let Some(ext) = unsafe { crate::locate_sve_ext(kernel_base) } {
+            let flags = list.as_slice().first().copied().unwrap_or(0);
+            ext.set_feat_flags(flags);
+        }
+        return 0;
+    }
     let mut applied = 0usize;
     let mut complete = true;
     for uid in list.as_slice() {
-        let ok = match kind {
-            1 => state.set_policy_uid(*uid, true),
-            2 => state.set_view_uid(*uid, true),
-            _ => state.set_tree_denied(*uid, true),
-        };
+        let ok = unsafe { handshake::state_table_set(state, kernel_base, kind, *uid, true) };
         if ok {
             applied += 1;
         } else {
@@ -759,9 +790,11 @@ pub unsafe fn maybe_trigger(filename_ptr: u64, saved_x18: u64) {
     let Some((state, kernel_base)) = (unsafe { ensure_state() }) else {
         return;
     };
-    // Idempotence gate: once every table has been established this boot, every later /data open is
-    // a no-op and stays silent (no printk storm from the thousands of /data opens per boot).
-    if state.allow_applied() && state.view_applied() && state.tree_applied() {
+    // Idempotence gate: once every table (and sve.ext when available) has been established this
+    // boot, every later /data open is a no-op and stays silent.
+    let ext_done = unsafe { crate::locate_sve_ext(kernel_base) }
+        .is_none_or(protocol::SveRuntimeExt::ext_applied);
+    if state.allow_applied() && state.view_applied() && state.tree_applied() && ext_done {
         return;
     }
     let ctl = unsafe { crate::locate_replay_ctl(kernel_base) };
@@ -930,5 +963,38 @@ mod tests {
             .as_slice()
             .is_empty());
         assert!(parse_uid_list(b"abc-def").as_slice().is_empty());
+    }
+
+    #[test]
+    fn sve_ext_flags_reuse_table_parser_and_mask_unknown_bits() {
+        use crate::protocol::{SVE_FEAT_KGSL, SVE_FEAT_KNOWN_MASK, SVE_FEAT_PID_CLOCK};
+        assert!(!table_is_trusted(b"3\n"));
+        assert!(table_is_trusted(b"#pr-table v1\n"));
+        assert_eq!(
+            parse_uid_list(b"#pr-table v1\n0\n")
+                .as_slice()
+                .first()
+                .copied()
+                .unwrap_or(0),
+            0
+        );
+        assert_eq!(
+            parse_uid_list(b"#pr-table v1\n3\n")
+                .as_slice()
+                .first()
+                .copied()
+                .unwrap_or(0)
+                & SVE_FEAT_KNOWN_MASK,
+            SVE_FEAT_KGSL | SVE_FEAT_PID_CLOCK
+        );
+        assert_eq!(
+            parse_uid_list(b"#pr-table v1\n65535\n")
+                .as_slice()
+                .first()
+                .copied()
+                .unwrap_or(0)
+                & SVE_FEAT_KNOWN_MASK,
+            SVE_FEAT_KNOWN_MASK
+        );
     }
 }

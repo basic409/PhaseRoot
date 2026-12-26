@@ -299,8 +299,8 @@ pub unsafe fn grant_fd(
     // Build `file_operations` pointer from `state.fops`.
     let fops = &state.fops as *const protocol::FileOps as u64;
 
-    // Build `name` pointer in payload read-only data (use a generic name with no project signature).
-    let name = c"anon_fd".as_ptr() as u64;
+    // Build `name` pointer in payload read-only data (use a generic stock name with no project signature).
+    let name = c"sync_file".as_ptr() as u64;
 
     // Build `priv` pointer to the session entry.
     let Some(sess) = state.sessions.get(session_idx) else {
@@ -718,6 +718,7 @@ unsafe fn apply_cred_profile(
 
 /// Transient privilege elevation/restoration (`StubIoctl::ExecTransientSu = 0x4B02`).
 #[cfg(target_arch = "aarch64")]
+#[inline(never)]
 unsafe fn exec_transient_su(
     cfg: &PatchConfig,
     state: &State,
@@ -863,6 +864,7 @@ unsafe fn exec_transient_su(
 
 /// Grants a restricted capability set to an L0 native module process (`StubIoctl::RegisterModProc = 0x4B03`).
 #[cfg(target_arch = "aarch64")]
+#[inline(never)]
 unsafe fn register_mod_proc(
     cfg: &PatchConfig,
     state: &State,
@@ -944,8 +946,102 @@ unsafe fn elevate_authorized_uid(
     }
 }
 
+/// Combined subject-table capacity (primary 16 + optional 128-slot page-2 overflow).
+#[cfg(target_arch = "aarch64")]
+#[inline(never)]
+pub(crate) unsafe fn state_table_capacity(kernel_base: u64) -> usize {
+    if unsafe { crate::locate_sve_uid_ext(kernel_base) }.is_some() {
+        16 + protocol::SVE_UID_EXT_SLOTS
+    } else {
+        16
+    }
+}
+
+/// Checks membership in table `1` (allow), `2` (view), or `3` (tree deny), including page-2 overflow.
+#[cfg(target_arch = "aarch64")]
+#[inline(never)]
+pub(crate) unsafe fn state_table_contains(
+    state: &State,
+    kernel_base: u64,
+    table: u8,
+    uid: u32,
+) -> bool {
+    match table {
+        1 => state.is_uid_allowed(uid),
+        2 => {
+            state.is_emulated_uid(uid)
+                || unsafe { crate::locate_sve_uid_ext(kernel_base) }
+                    .is_some_and(|ext| ext.is_emulated_uid(uid))
+        }
+        3 => {
+            state.is_tree_denied(uid)
+                || unsafe { crate::locate_sve_uid_ext(kernel_base) }
+                    .is_some_and(|ext| ext.is_tree_denied(uid))
+        }
+        _ => false,
+    }
+}
+
+/// Updates table `1` (allow), `2` (view), or `3` (tree deny), spilling `2`/`3` into page-2 overflow.
+#[cfg(target_arch = "aarch64")]
+#[inline(never)]
+pub(crate) unsafe fn state_table_set(
+    state: &State,
+    kernel_base: u64,
+    table: u8,
+    uid: u32,
+    on: bool,
+) -> bool {
+    if uid == 0 {
+        return false;
+    }
+    if table == 1 {
+        return state.set_policy_uid(uid, on);
+    }
+    let ext = unsafe { crate::locate_sve_uid_ext(kernel_base) };
+    let ok = if on {
+        if unsafe { state_table_contains(state, kernel_base, table, uid) } {
+            true
+        } else if (table == 2 && state.set_view_uid(uid, true))
+            || (table != 2 && state.set_tree_denied(uid, true))
+        {
+            true
+        } else {
+            ext.is_some_and(|e| {
+                if table == 2 {
+                    e.set_view_uid(uid, true)
+                } else {
+                    e.set_tree_denied(uid, true)
+                }
+            })
+        }
+    } else {
+        if table == 2 {
+            let _ = state.set_view_uid(uid, false);
+            if let Some(e) = ext {
+                let _ = e.set_view_uid(uid, false);
+            }
+        } else {
+            let _ = state.set_tree_denied(uid, false);
+            if let Some(e) = ext {
+                let _ = e.set_tree_denied(uid, false);
+            }
+        }
+        true
+    };
+    if ok {
+        if table == 2 {
+            state.mark_view_applied();
+        } else {
+            state.mark_tree_applied();
+        }
+    }
+    ok
+}
+
 /// Unified command dispatcher (shared by `cb_unlocked_ioctl` and `PHASE_DISPATCH`).
 #[cfg(target_arch = "aarch64")]
+#[inline(never)]
 unsafe fn dispatch_cmd(
     cfg: &PatchConfig,
     state: &State,
@@ -989,11 +1085,15 @@ unsafe fn dispatch_cmd(
                 }
                 3 => ext.feat_flags() as i64,
                 4 => ext.hidden_pid_count() as i64,
+                5 => unsafe { state_table_capacity(state.kernel_base()) as i64 },
                 _ => -22, // -EINVAL
             }
         }
         0x4B06 => {
             state.revoke_all();
+            if let Some(ext) = unsafe { crate::locate_sve_uid_ext(state.kernel_base()) } {
+                ext.clear_all();
+            }
             0
         }
         0x4B07 => {
@@ -1029,7 +1129,7 @@ unsafe fn dispatch_cmd(
                 -22 // -EINVAL: uid 0 is never a view subject
             } else {
                 unsafe { crate::boottrigger::ensure_table(state, saved_x18, 2) };
-                if state.set_view_uid(uid, on) {
+                if unsafe { state_table_set(state, state.kernel_base(), 2, uid, on) } {
                     0
                 } else {
                     -12 // -ENOMEM: view table full
@@ -1043,7 +1143,7 @@ unsafe fn dispatch_cmd(
                 -22 // -EINVAL: root always sees the tree
             } else {
                 unsafe { crate::boottrigger::ensure_table(state, saved_x18, 3) };
-                if state.set_tree_denied(uid, denied) {
+                if unsafe { state_table_set(state, state.kernel_base(), 3, uid, denied) } {
                     0
                 } else {
                     -12 // -ENOMEM: table full
@@ -1051,20 +1151,15 @@ unsafe fn dispatch_cmd(
             }
         }
         // Read back one subject table: arg = (table << 32) | uid.
-        //
-        // 1 = su allowlist, 2 = controlled view, 3 = tree deny. Returns 1 when the uid is in the
-        // table, 0 when it is not, -EINVAL for an unknown table or uid 0.
-        //
-        // The operator side needs this for its two-phase commit: a return code from the write only
-        // says the kernel accepted the call, and "runtime confirmed" has to mean the table actually
-        // reads back the way the caller intended.
         0x4B0C => {
             let uid = (arg & 0xFFFF_FFFF) as u32;
             let table = (arg >> 32) as u32;
-            match state.table_membership(table, uid) {
-                Some(true) => 1,
-                Some(false) => 0,
-                None => -22, // -EINVAL
+            if uid == 0 || !matches!(table, 1..=3) {
+                -22 // -EINVAL
+            } else {
+                i64::from(unsafe {
+                    state_table_contains(state, state.kernel_base(), table as u8, uid)
+                })
             }
         }
         // Retired boot-state write operation: ENOSYS.
@@ -1168,6 +1263,7 @@ unsafe fn resolve_selinux_sid(
 
 /// Reloads `/data/adb/phaseroot/avc.allow` into `state.avc_allow_rules` using `security_context_str_to_sid`.
 #[cfg(target_arch = "aarch64")]
+#[inline(never)]
 unsafe fn reload_avc_rules(cfg: &PatchConfig, state: &State, saved_x18: u64) -> i64 {
     let kernel_base = state.kernel_base();
     if kernel_base == 0 {
@@ -1247,7 +1343,7 @@ pub(crate) fn is_valid_kernel_ptr(ptr: u64) -> bool {
 
 /// Reads the current task's `mm` pointer (`0` for kernel threads).
 #[cfg(target_arch = "aarch64")]
-#[inline]
+#[inline(never)]
 fn current_mm() -> Option<u64> {
     let off = crate::fast_offset(OffsetSlot::TaskMm)?;
     // SAFETY: `TaskMm` offset was derived and verified offline.
@@ -1256,7 +1352,7 @@ fn current_mm() -> Option<u64> {
 
 /// Reads the current task's `tgid` (`task_struct->tgid`).
 #[cfg(target_arch = "aarch64")]
-#[inline]
+#[inline(never)]
 pub(crate) fn current_tgid() -> Option<u32> {
     let tgid_off = crate::fast_offset(OffsetSlot::TaskTgid)?;
     let task = unsafe { current_task_ptr() };
@@ -1269,7 +1365,7 @@ pub(crate) fn current_tgid() -> Option<u32> {
 
 /// Reads the current task's `uid` (`cred->uid`).
 #[cfg(target_arch = "aarch64")]
-#[inline]
+#[inline(never)]
 pub(crate) fn current_uid() -> Option<u32> {
     let cred_off = crate::fast_offset(OffsetSlot::TaskCred)?;
     let uid_off = crate::fast_offset(OffsetSlot::CredUid)?;
@@ -1286,7 +1382,7 @@ pub(crate) fn current_uid() -> Option<u32> {
 /// Used by the `avc_denied` hook to check the trusted AVC marker; returns `None` if offsets are
 /// unavailable or the `cred` pointer is invalid (callers must fail-closed).
 #[cfg(target_arch = "aarch64")]
-#[inline]
+#[inline(never)]
 fn current_securebits() -> Option<u32> {
     let cred_off = crate::fast_offset(OffsetSlot::TaskCred)?;
     let uid_off = crate::fast_offset(OffsetSlot::CredUid)?;
@@ -1304,7 +1400,7 @@ fn current_securebits() -> Option<u32> {
 
 /// Reads the current task's SELinux `sid`.
 #[cfg(target_arch = "aarch64")]
-#[inline]
+#[inline(never)]
 unsafe fn current_sid(kernel_base: u64) -> Option<u32> {
     let cred_off = crate::fast_offset(OffsetSlot::TaskCred)?;
     let cred_sec_off = crate::fast_offset(OffsetSlot::CredSecurity)?;
@@ -1545,28 +1641,32 @@ unsafe fn check_su_access(filename_ptr: u64, writable: bool, saved_x18: u64) -> 
     let mut norm = [0u8; crate::pathrules::MAX_NORM_PATH];
     let normalized = unsafe { crate::pathrules::normalize_path_into(name_ptr, &mut norm) };
     let norm_text = normalized.text(&norm);
-    let is_target = !normalized.truncated && crate::pathrules::is_su_target_path(norm_text);
-    let is_real_backing =
-        !normalized.truncated && crate::pathrules::is_real_backing_path(norm_text);
-    let is_sve_backing = !normalized.truncated && crate::pathrules::is_sve_backing_path(norm_text);
+    let stripped = crate::pathrules::strip_proc_root(norm_text);
+    let tmp_kind = if normalized.truncated {
+        0
+    } else {
+        crate::pathrules::classify_tmp_path(stripped)
+    };
+    let is_target = !normalized.truncated && crate::pathrules::is_su_target_path(stripped);
+    let is_real_backing = tmp_kind == 1;
+    let is_sve_backing = tmp_kind == 2;
     let is_backing = is_real_backing || is_sve_backing;
     let tree_tail = crate::pathrules::tree_tail_offset(ROOT_TREE_PREFIX, norm_text);
 
-    // Non-target / non-backing / non-tree fast path: check only hidden/decoy, keystore, kgsl, /proc/<pid>.
+    // Non-target / non-backing / non-tree fast path: check only hidden/decoy/initrc, keystore, kgsl, /proc/<pid>.
     if !is_target && !is_backing && tree_tail.is_none() {
-        let is_hidden_tmp =
-            !normalized.truncated && crate::pathrules::is_hidden_tmp_artifact(norm_text);
-        let is_decoy_dir =
-            !normalized.truncated && crate::pathrules::is_decoy_runtime_dir(norm_text);
+        let is_hidden_tmp = tmp_kind == 4
+            || (!normalized.truncated && crate::pathrules::is_hidden_initrc_artifact(stripped));
+        let is_decoy_dir = tmp_kind == 3;
         let is_keystore = writable
             && !normalized.truncated
-            && (crate::pathrules::is_protected_keystore_db_path(norm_text)
+            && (crate::pathrules::is_protected_keystore_db_path(stripped)
                 || crate::pathrules::is_protected_keystore_relative_path(norm_text));
         let is_kgsl_sysfs =
-            !normalized.truncated && crate::pathrules::is_kgsl_sysfs_telemetry_path(norm_text);
+            !normalized.truncated && crate::pathrules::is_kgsl_sysfs_telemetry_path(stripped);
         let proc_pid = if !normalized.truncated && !is_kgsl_sysfs && !is_hidden_tmp && !is_decoy_dir
         {
-            crate::pathrules::parse_proc_pid_path(norm_text)
+            crate::pathrules::parse_proc_pid_path(stripped)
         } else {
             None
         };
@@ -1599,12 +1699,13 @@ unsafe fn check_su_access(filename_ptr: u64, writable: bool, saved_x18: u64) -> 
             let live = unsafe { crate::locate_live_state() };
             if is_decoy_dir {
                 match live {
-                    Some((state, _)) if state.is_emulated_uid(uid) => {}
+                    Some((state, kernel_base))
+                        if unsafe { state_table_contains(state, kernel_base, 2, uid) } => {}
                     _ => return SuAccess::Deny,
                 }
             }
             if let Some((state, kernel_base)) = live {
-                if is_sve_subject(state, uid) {
+                if unsafe { is_sve_subject(state, kernel_base, uid) } {
                     if let Some(ext) = unsafe { crate::locate_sve_ext(kernel_base) } {
                         if is_kgsl_sysfs && ext.has_feat(protocol::SVE_FEAT_KGSL) {
                             return SuAccess::DenyAccess;
@@ -1637,12 +1738,12 @@ unsafe fn check_su_access(filename_ptr: u64, writable: bool, saved_x18: u64) -> 
         };
         if state.is_uid_allowed(uid)
             && state.tree_applied()
-            && !state.is_tree_denied(uid)
+            && !unsafe { state_table_contains(state, kernel_base, 3, uid) }
             && !state.tree_unavailable()
         {
             return SuAccess::PassThrough;
         }
-        if !state.is_emulated_uid(uid) {
+        if !unsafe { state_table_contains(state, kernel_base, 2, uid) } {
             return SuAccess::Deny;
         }
         return SuAccess::EmulateTree(kernel_base);
@@ -1700,7 +1801,7 @@ unsafe fn check_su_access(filename_ptr: u64, writable: bool, saved_x18: u64) -> 
     if uid == 0 || state.is_uid_allowed(uid) {
         unsafe { crate::boottrigger::su_diag(saved_x18, 5, uid as i64) };
         SuAccess::Redirect(kernel_base)
-    } else if state.is_emulated_uid(uid) {
+    } else if unsafe { state_table_contains(state, kernel_base, 2, uid) } {
         // Subject explicitly served a controlled view: it gets a working entry that grants nothing.
         unsafe { crate::boottrigger::note_su_emulation(saved_x18, uid) };
         SuAccess::Emulate(kernel_base)
@@ -1952,7 +2053,7 @@ pub(crate) unsafe fn restore_opened_file_cred(
 /// Shared three-condition AVC bypass predicate used by both `rust_avc_denied` and
 /// `rust_slow_avc_audit` so the allow and audit-suppression decisions can never drift apart.
 #[cfg(target_arch = "aarch64")]
-#[inline]
+#[inline(never)]
 unsafe fn is_avc_bypassed(state: &protocol::State, kernel_base: u64, ssid: u32, tsid: u32) -> bool {
     // Condition 1: current `cred->securebits` carries the trusted AVC marker (`MOD_PROC_TRUSTED_AVC` /
     // `PHASE_SU` / `ExecTransientSu`). Lives on `cred`, inherited across fork/execve, and cleared on
@@ -2018,9 +2119,8 @@ pub unsafe extern "C" fn rust_avc_denied(
 
 /// Audit suppression hook at `slow_avc_audit`. Returns non-zero to suppress this audit record.
 ///
-/// Shares [`is_avc_bypassed`] with `rust_avc_denied`: trusted creds, `MOD_PROC_KERNEL_SID` tasks,
-/// and stateless cross-domain allowlist pairs emit no `avc: denied`, while denials for all other
-/// tasks are audited normally.
+/// Adapts argument layout across Linux <= 6.3 (`arg0 = &selinux_state, arg1 = ssid, arg2 = tsid`)
+/// and Linux >= 6.4 (`arg0 = ssid, arg1 = tsid`). Shares [`is_avc_bypassed`] with `rust_avc_denied`.
 ///
 /// # Safety
 ///
@@ -2028,18 +2128,25 @@ pub unsafe extern "C" fn rust_avc_denied(
 #[cfg(target_arch = "aarch64")]
 #[no_mangle]
 pub unsafe extern "C" fn rust_slow_avc_audit(
-    ssid: u64,
-    tsid: u64,
-    _tclass: u64,
-    _requested: u64,
-    _result: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    _a3: u64,
+    _a4: u64,
     saved_x18: u64,
 ) -> u64 {
     let _ = saved_x18;
     let Some((state, kernel_base)) = (unsafe { crate::locate_live_state() }) else {
         return 0;
     };
-    if unsafe { is_avc_bypassed(state, kernel_base, ssid as u32, tsid as u32) } {
+    let use_state_arg = shared_abi::PatchFlags(crate::fast_flags())
+        .contains(shared_abi::PatchFlags::SELINUX_STATE_ARG);
+    let (ssid, tsid) = if use_state_arg {
+        (a1 as u32, a2 as u32)
+    } else {
+        (a0 as u32, a1 as u32)
+    };
+    if unsafe { is_avc_bypassed(state, kernel_base, ssid, tsid) } {
         1
     } else {
         0
@@ -2209,7 +2316,7 @@ unsafe fn live_sve_ctx(
         return None;
     }
     let uid = current_uid()?;
-    if !is_sve_subject(state, uid) {
+    if !unsafe { is_sve_subject(state, kernel_base, uid) } {
         return None;
     }
     Some((state, ext, kernel_base))
@@ -2217,10 +2324,11 @@ unsafe fn live_sve_ctx(
 
 #[cfg(target_arch = "aarch64")]
 #[inline]
-fn is_sve_subject(state: &protocol::State, uid: u32) -> bool {
+unsafe fn is_sve_subject(state: &protocol::State, kernel_base: u64, uid: u32) -> bool {
     uid >= 10000
         && !state.is_uid_allowed(uid)
-        && (state.is_tree_denied(uid) || state.is_emulated_uid(uid))
+        && (unsafe { state_table_contains(state, kernel_base, 3, uid) }
+            || unsafe { state_table_contains(state, kernel_base, 2, uid) })
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -2258,8 +2366,10 @@ unsafe fn copy_u32_user(kernel_base: u64, saved_x18: u64, user_ptr: u64) -> Opti
 
 /// Exact-command KGSL cross-process GPU ownership & perfcounter guard (runtime feature-gated).
 ///
-/// Only active when `SVE_FEAT_KGSL` is enabled and the caller is an SVE subject; non-SVE callers
-/// and all GPU submit/draw hot paths never touch `KgslTable` or return errors.
+/// Tracks `CREATE`/`DESTROY` for **all** processes while `SVE_FEAT_KGSL` is enabled so ownership
+/// is accurate across SurfaceFlinger and every app. Enforcement applies only to SVE subjects, and
+/// untracked IDs (`owner == 0`) pass through to the stock driver to avoid breaking contexts created
+/// before SVE was toggled on.
 ///
 /// # Safety
 ///
@@ -2279,24 +2389,24 @@ pub unsafe extern "C" fn rust_vfs_ioctl(
         value: 0,
     };
     let kind = match cmd as u32 {
-        0xC008_0913 => 1u8,
-        0xC010_0958 => 2u8,
-        0x4004_0914 => 3u8,
-        0x4004_095D => 4u8,
+        0xC008_0913 => 1u8, // DRAWCTXT_CREATE
+        0xC010_0958 => 2u8, // TIMELINE_CREATE
+        0x4004_0914 => 3u8, // DRAWCTXT_DESTROY
+        0x4004_095D => 4u8, // TIMELINE_DESTROY
         0xC018_0938 | 0x4010_0939 | 0xC018_093A | 0xC010_093B | 0xC018_094B => 5u8,
-        0x4020_0933 => 6u8,
-        0xC018_095A | 0xC018_095C => 7u8,
+        0x4020_0933 => 6u8,               // TIMESTAMP_EVENT (context_id @ +8)
+        0xC018_095A | 0xC018_095C => 7u8, // TIMELINE_FENCE_GET / QUERY (timeline_id @ +8)
+        0x400C_0934 | 0xC00C_0936 => 8u8, // WAITTIMESTAMP_CTXTID / READTIMESTAMP_CTXTID (context_id @ +0)
         _ => return pass,
     };
-    let Some((_state, _ext, kernel_base)) = (unsafe { live_sve_ctx(protocol::SVE_FEAT_KGSL) })
-    else {
+    let Some((state, kernel_base)) = (unsafe { crate::locate_live_state() }) else {
         return pass;
     };
-    if kind == 5 {
-        return HookOutcome {
-            handled: 1,
-            value: -13,
-        };
+    let Some(ext) = (unsafe { crate::locate_sve_ext(kernel_base) }) else {
+        return pass;
+    };
+    if !ext.has_feat(protocol::SVE_FEAT_KGSL) {
+        return pass;
     }
     let (scratch_rva, scratch_size) = crate::fast_scratch();
     if scratch_size < crate::KGSL_TABLE_OFFSET + protocol::KgslTable::SIZE as u64 {
@@ -2346,17 +2456,34 @@ pub unsafe extern "C" fn rust_vfs_ioctl(
             }
         }
         _ => {
+            let Some(uid) = current_uid() else {
+                return pass;
+            };
+            if !unsafe { is_sve_subject(state, kernel_base, uid) } {
+                return pass;
+            }
+            if kind == 5 {
+                return HookOutcome {
+                    handled: 1,
+                    value: -13, // -EACCES
+                };
+            }
             let is_tl = kind == 7;
+            let off = if kind == 8 { 0u64 } else { 8u64 };
             let err = if is_tl { -19 } else { -22 };
-            let ok = unsafe { copy_u32_user(kernel_base, saved_x18, arg.wrapping_add(8)) }
-                .is_some_and(|id| table.is_owned_by(is_tl, id, tgid));
-            if ok {
-                pass
-            } else {
+            let Some(id) =
+                (unsafe { copy_u32_user(kernel_base, saved_x18, arg.wrapping_add(off)) })
+            else {
+                return pass;
+            };
+            let owner = table.owner_of(is_tl, id);
+            if owner != 0 && owner != tgid {
                 HookOutcome {
                     handled: 1,
                     value: err,
                 }
+            } else {
+                pass
             }
         }
     }

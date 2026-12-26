@@ -25,6 +25,6 @@ pub use errno::Errno;
 pub use ioctl::{SessionBinding, StubIoctl};
 
 /// Runtime state layout size on 64-bit devices; any change requires an ABI review.
-/// Bumped with the stateless cross-domain AVC allowlist (16 pairs x 8 bytes): the injector sizes
-/// the writable scratch region from this value, so the payload and the image must be rebuilt together.
-pub const RUNTIME_STATE_BYTES: usize = 3184;
+/// Bumped with `FileOps` expanded from 33 to 44 slots (0x160 bytes) for Linux 6.9–6.18+
+/// `struct file_operations` compatibility (`fop_flags`, `uring_cmd`, etc.).
+pub const RUNTIME_STATE_BYTES: usize = 3272;

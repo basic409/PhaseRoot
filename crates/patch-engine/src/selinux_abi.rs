@@ -53,11 +53,13 @@ pub fn detect_selinux_abi(plain: &[u8], avc_rva: usize) -> Result<SelinuxKernelA
     let mut has_tbnz_w6 = false;
     for i in 0..16usize {
         if let Ok(w) = rd_insn(avc_rva + i * 4) {
-            if (w & 0xFFF8_001F) == 0x3700_0007 {
+            // `tbnz/tbz w7, #0` (0x3700_0007 / 0x3600_0007) or `tst w7, #1` (`ands wzr, w7, #1` = 0x7200_00ff)
+            if (w & 0xFEF8_001F) == 0x3600_0007 || w == 0x7200_00FF {
                 has_tbnz_w7 = true;
                 break;
             }
-            if (w & 0xFFF8_001F) == 0x3700_0006 {
+            // `tbnz/tbz w6, #0` (0x3700_0006 / 0x3600_0006) or `tst w6, #1` (`ands wzr, w6, #1` = 0x7200_00df)
+            if (w & 0xFEF8_001F) == 0x3600_0006 || w == 0x7200_00DF {
                 has_tbnz_w6 = true;
             }
         }
@@ -131,5 +133,18 @@ mod tests {
         let insns = vec![0xd503_201f; 16];
         let img = put(&insns);
         assert!(detect_selinux_abi(&img, 0x40).is_err());
+    }
+
+    #[test]
+    fn detects_clang19_tbz_and_tst_forms() {
+        let img_tbz = put(&[0xd503_245f, 0x3600_0106]); // bti c; tbz w6, #0
+        let abi = detect_selinux_abi(&img_tbz, 0x40).unwrap();
+        assert_eq!(abi.avc_denied, AvcDeniedShape::V64EntryHook);
+        assert!(!abi.takes_selinux_state);
+
+        let img_tst = put(&[0xd503_245f, 0x7200_00FF]); // bti c; tst w7, #1
+        let abi = detect_selinux_abi(&img_tst, 0x40).unwrap();
+        assert_eq!(abi.avc_denied, AvcDeniedShape::V61EntryHook);
+        assert!(abi.takes_selinux_state);
     }
 }

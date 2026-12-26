@@ -612,4 +612,43 @@ mod tests {
         assert!(plain[stub..0x4000].iter().all(|&b| b == 0));
         assert!(find_patch_config(&plain).is_none());
     }
+
+    #[test]
+    fn restores_bti_shifted_hook_at_plus_four() {
+        let mut plain = vec![0u8; 0x8000];
+        let stub = 0x3000usize;
+        let fn_entry = 0x1100usize;
+        let hook_at = fn_entry + 4;
+        let displaced = [0xD503_233Fu32, 0xD101_03FFu32];
+
+        // Leading `bti c` stays untouched at fn_entry.
+        wr_u32(&mut plain, fn_entry, 0xD503_245F);
+        let b_main = encode_b(hook_at + 4, stub).unwrap();
+        wr_u32(&mut plain, hook_at, ADR_X10_IMM8);
+        wr_u32(&mut plain, hook_at + 4, b_main);
+
+        let mut cfg = PatchConfig::placeholder();
+        cfg.fast_fail_key = 0x1234_5678_9ABC_DEF0;
+        cfg.verify_key = [7u8; 32];
+        cfg.set_stub_rva(stub as u64);
+        cfg.set_hook(&shared_abi::config::HookDescriptor {
+            entry_rva: hook_at as u64,
+            displaced0: displaced[0],
+            displaced1: displaced[1],
+            resume_rva: (hook_at + 8) as u64,
+        });
+        cfg.seal();
+        plain[stub + 0x100..stub + 0x100 + shared_abi::SIZE].copy_from_slice(&cfg.to_bytes());
+
+        let ks = Kallsyms::from_pairs(&[
+            ("_stext", 0x1000),
+            ("__start_rodata", 0x4000),
+            ("__init_begin", 0x5000),
+        ]);
+        let rep = unpatch_kernel(&mut plain, &ks).expect("unpatch should succeed");
+        assert_eq!(rep.hooks_restored, 1);
+        assert_eq!(rd_u32(&plain, fn_entry), Some(0xD503_245F));
+        assert_eq!(rd_u32(&plain, hook_at), Some(displaced[0]));
+        assert_eq!(rd_u32(&plain, hook_at + 4), Some(displaced[1]));
+    }
 }

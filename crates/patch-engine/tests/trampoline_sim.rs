@@ -169,10 +169,12 @@ impl Cpu {
                 let z = (self.nzcv >> 30) & 1 == 1;
                 let c = (self.nzcv >> 29) & 1 == 1;
                 let taken = match cond {
-                    0 => z,  // EQ
-                    1 => !z, // NE
-                    2 => c,  // CS / HS
-                    3 => !c, // CC / LO
+                    0 => z,       // EQ
+                    1 => !z,      // NE
+                    2 => c,       // CS / HS
+                    3 => !c,      // CC / LO
+                    8 => c && !z, // HI
+                    9 => !c || z, // LS
                     _ => panic!("unimplemented B.cond={cond}"),
                 };
                 self.pc = if taken {
@@ -231,18 +233,29 @@ impl Cpu {
                 continue;
             }
 
-            // ADD / SUB immediate (64-bit, sf=1, S=0)
-            if (insn & 0xFF00_0000) == 0x9100_0000 || (insn & 0xFF00_0000) == 0xD100_0000 {
+            // ADD / SUB immediate (32-bit and 64-bit, S=0)
+            if (insn & 0x7F00_0000) == 0x1100_0000 || (insn & 0x7F00_0000) == 0x5100_0000 {
+                let sf = (insn >> 31) & 1;
                 let is_sub = (insn >> 30) & 1 == 1;
                 let sh = ((insn >> 22) & 1) * 12;
                 let imm12 = (((insn >> 10) & 0xFFF) as u64) << sh;
                 let rn = (insn >> 5) & 0x1F;
                 let rd = insn & 0x1F;
                 let base = if rn == 31 { self.sp } else { self.reg(rn) };
-                let res = if is_sub {
-                    base.wrapping_sub(imm12)
+                let res = if sf == 1 {
+                    if is_sub {
+                        base.wrapping_sub(imm12)
+                    } else {
+                        base.wrapping_add(imm12)
+                    }
                 } else {
-                    base.wrapping_add(imm12)
+                    let b32 = base as u32;
+                    let i32v = imm12 as u32;
+                    u64::from(if is_sub {
+                        b32.wrapping_sub(i32v)
+                    } else {
+                        b32.wrapping_add(i32v)
+                    })
                 };
                 if rd == 31 {
                     self.sp = res;
@@ -386,15 +399,24 @@ impl Cpu {
                 continue;
             }
 
-            // UBFM Wd, Wn, #immr, #31 (covers LSR Wd, Wn, #immr)
-            if (insn & 0xFFC0_0000) == 0x5300_0000 && ((insn >> 10) & 0x3F) == 31 {
+            // UBFM Wd, Wn, #immr, #imms (covers LSR and UBFX)
+            if (insn & 0xFFC0_0000) == 0x5300_0000 {
                 let immr = (insn >> 16) & 0x3F;
+                let imms = (insn >> 10) & 0x3F;
                 let rn = (insn >> 5) & 0x1F;
                 let rd = insn & 0x1F;
-                let val = (self.reg(rn) as u32).wrapping_shr(immr);
-                self.set_reg(rd, u64::from(val));
-                self.pc = next_pc;
-                continue;
+                if imms >= immr && imms < 32 {
+                    let width = imms - immr + 1;
+                    let mask = if width == 32 {
+                        u32::MAX
+                    } else {
+                        (1u32 << width) - 1
+                    };
+                    let val = (self.reg(rn) as u32).wrapping_shr(immr) & mask;
+                    self.set_reg(rd, u64::from(val));
+                    self.pc = next_pc;
+                    continue;
+                }
             }
 
             // LDRB Wt, [Xn, #uimm12]
@@ -415,6 +437,18 @@ impl Cpu {
                 let rn = (insn >> 5) & 0x1F;
                 let rd = insn & 0x1F;
                 self.set_reg(rd, self.reg(rn) ^ self.reg(rm));
+                self.pc = next_pc;
+                continue;
+            }
+
+            // LDR Wt, [Xn, #uimm12*4] (32-bit unsigned offset)
+            if (insn & 0xFFC0_0000) == 0xB940_0000 {
+                let imm12 = ((insn >> 10) & 0xFFF) as u64;
+                let rn = (insn >> 5) & 0x1F;
+                let rt = insn & 0x1F;
+                let base = if rn == 31 { self.sp } else { self.reg(rn) };
+                let val = self.rd32(base + imm12 * 4);
+                self.set_reg(rt, u64::from(val));
                 self.pc = next_pc;
                 continue;
             }
@@ -1490,4 +1524,68 @@ fn stub_clock_gettime_fast_miss_and_pid_dispatch() {
     assert_eq!(cpu.x[0], regs_va);
     assert_eq!(cpu.x[18], 0x1818_EEEE);
     assert_eq!(cpu.daif, 0);
+}
+
+#[test]
+fn stub_filename_lookup_admits_metadata_vendor_helper() {
+    let Some((mut blob, syms)) = load_stub_and_syms() else {
+        return;
+    };
+    let _orig_va = prepare_orig_trampoline(&mut blob, &syms, "__orig_filename_lookup");
+    let mut cpu = Cpu::new(&blob);
+    let str_va = KERN_ALIAS_BASE + 0x18400;
+    let fname_va = KERN_ALIAS_BASE + 0x18300;
+    cpu.wr_bytes(str_va, b"/metadata/vendor-helper/vold.rc\0");
+    cpu.wr64(fname_va, str_va);
+    cpu.x[0] = 0xFFFFFF9C;
+    cpu.x[1] = fname_va;
+    cpu.x[18] = 0x1818_7777;
+    cpu.x[29] = STACK_TOP + 0x80;
+    cpu.x[30] = ORIG_X30;
+    cpu.pc = syms["__stub_filename_lookup"];
+    let rust_body = syms["rust_filename_lookup"];
+
+    let exit_pc = cpu.step_until_exit(|c, target| {
+        assert_eq!(target, rust_body);
+        c.x[0] = 1; // handled=1
+        c.x[1] = (-2i64) as u64; // -ENOENT
+    });
+    assert_eq!(exit_pc, ORIG_X30);
+    assert_eq!(cpu.x[0], (-2i64) as u64);
+    assert_eq!(cpu.sp, STACK_TOP);
+    assert_eq!(cpu.x[18], 0x1818_7777);
+    assert_eq!(cpu.daif, 0);
+}
+
+#[test]
+fn stub_vfs_ioctl_dispatches_kgsl_wait_and_read_timestamp() {
+    let Some((mut blob, syms)) = load_stub_and_syms() else {
+        return;
+    };
+    let _orig_va = prepare_orig_trampoline(&mut blob, &syms, "__orig_vfs_ioctl");
+    let rust_body = syms["rust_vfs_ioctl"];
+
+    for cmd in [0x400C_0934u64, 0xC00C_0936u64] {
+        let mut cpu = Cpu::new(&blob);
+        let regs_va = MEM_BASE + 0x18500;
+        cpu.wr64(regs_va + 8, cmd);
+        cpu.wr64(regs_va + 16, 0x7F00_1000);
+        cpu.x[0] = regs_va;
+        cpu.x[18] = 0x1818_5555;
+        cpu.x[29] = STACK_TOP + 0x80;
+        cpu.x[30] = ORIG_X30;
+        cpu.pc = syms["__stub_vfs_ioctl"];
+
+        let exit_pc = cpu.step_until_exit(|c, target| {
+            assert_eq!(target, rust_body);
+            assert_eq!(c.x[1] as u32, cmd as u32);
+            c.x[0] = 1; // handled=1
+            c.x[1] = (-22i64) as u64; // -EINVAL
+        });
+        assert_eq!(exit_pc, ORIG_X30);
+        assert_eq!(cpu.x[0], (-22i64) as u64);
+        assert_eq!(cpu.sp, STACK_TOP);
+        assert_eq!(cpu.x[18], 0x1818_5555);
+        assert_eq!(cpu.daif, 0);
+    }
 }

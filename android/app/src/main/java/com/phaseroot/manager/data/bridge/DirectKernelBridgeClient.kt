@@ -1928,6 +1928,7 @@ class DirectKernelBridgeClient(
             pidClockIsolation = obj.optBoolean("pid_clock_isolation", true),
             oemBinderGuard = obj.optBoolean("oem_binder_guard", false),
             hiddenPidCount = obj.optInt("hidden_pid_count", 0),
+            tableCapacity = obj.optInt("table_capacity", 16),
             staleArtifacts = obj.optInt("stale_artifacts", 0),
             uids = intList("uids"),
             runtimeUids = intList("runtime_uids"),

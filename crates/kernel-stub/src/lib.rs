@@ -296,6 +296,7 @@ pub(crate) fn fast_cred_rva(idx: usize) -> u64 {
 /// Whether the live `State` exists and every subject table has already been established this boot,
 /// or a throttled replay is currently in flight / within its backoff window.
 #[cfg(target_arch = "aarch64")]
+#[inline(never)]
 pub(crate) fn state_gates_closed_or_throttled(bypass_throttle: bool) -> bool {
     if !fast_config_ready() {
         return false;
@@ -326,7 +327,20 @@ pub(crate) fn state_gates_closed_or_throttled(bypass_throttle: bool) -> bool {
         return false;
     }
     if st.allow_applied() && st.view_applied() && st.tree_applied() {
-        return true;
+        let ext_ok = if scratch_size >= SVE_EXT_OFFSET + protocol::SveRuntimeExt::SIZE as u64 {
+            match ptr.checked_add(SVE_EXT_OFFSET) {
+                Some(ext_ptr) => {
+                    // SAFETY: `ext_ptr` lies inside the permanently reserved writable tail region.
+                    unsafe { &*(ext_ptr as *const protocol::SveRuntimeExt) }.ext_applied()
+                }
+                None => false,
+            }
+        } else {
+            true
+        };
+        if ext_ok {
+            return true;
+        }
     }
     if bypass_throttle {
         return false;
@@ -448,23 +462,29 @@ pub unsafe extern "C" fn stub_hit(
     }
 }
 
-/// Byte offset of [`protocol::SveRuntimeExt`] inside writable scratch region page 0 tail.
-#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
-pub(crate) const SVE_EXT_OFFSET: u64 = 3840;
-
 /// Byte offset of [`protocol::BootReplayCtl`] inside writable scratch region page 0 tail.
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
-pub(crate) const REPLAY_CTL_OFFSET: u64 = 3760;
+pub(crate) const REPLAY_CTL_OFFSET: u64 = 3832;
+
+/// Byte offset of [`protocol::SveRuntimeExt`] inside writable scratch region page 0 tail.
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+pub(crate) const SVE_EXT_OFFSET: u64 = 3856;
 
 /// Byte offset of [`protocol::KgslTable`] inside writable scratch region (page 1).
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 pub(crate) const KGSL_TABLE_OFFSET: u64 = 4096;
 
+/// Byte offset of [`protocol::SveUidExtTable`] inside writable scratch region (page 2).
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+pub(crate) const SVE_UID_EXT_OFFSET: u64 = 8192;
+
 const _: () = assert!(
-    modblock::MOD_BLOCK_OFFSET + core::mem::size_of::<modblock::ModBlockState>() as u64
-        <= REPLAY_CTL_OFFSET
+    protocol::State::SIZE as u64 <= modblock::MOD_BLOCK_OFFSET
+        && modblock::MOD_BLOCK_OFFSET + core::mem::size_of::<modblock::ModBlockState>() as u64
+            <= REPLAY_CTL_OFFSET
         && REPLAY_CTL_OFFSET + protocol::BootReplayCtl::SIZE as u64 <= SVE_EXT_OFFSET
         && SVE_EXT_OFFSET + protocol::SveRuntimeExt::SIZE as u64 <= KGSL_TABLE_OFFSET
+        && KGSL_TABLE_OFFSET + protocol::KgslTable::SIZE as u64 <= SVE_UID_EXT_OFFSET
 );
 
 /// Shared `State` initializer/locator used by both `scratch_state` and `boottrigger::replay_state`.
@@ -539,6 +559,13 @@ pub(crate) unsafe fn init_or_get_state(kernel_base: u64) -> Option<&'static prot
                         1,
                     );
                 }
+                if scratch_size >= SVE_UID_EXT_OFFSET + protocol::SveUidExtTable::SIZE as u64 {
+                    core::ptr::write_bytes(
+                        (ptr + SVE_UID_EXT_OFFSET) as *mut protocol::SveUidExtTable,
+                        0,
+                        1,
+                    );
+                }
                 (*st)
                     .nonce_seq
                     .store(1, core::sync::atomic::Ordering::Relaxed);
@@ -605,6 +632,7 @@ pub(crate) unsafe fn locate_replay_ctl(
 
 /// Locate [`protocol::SveRuntimeExt`] inside page 0 tail.
 #[cfg(target_arch = "aarch64")]
+#[inline(never)]
 pub(crate) unsafe fn locate_sve_ext(kernel_base: u64) -> Option<&'static protocol::SveRuntimeExt> {
     let (scratch_rva, scratch_size) = fast_scratch();
     if scratch_rva == 0
@@ -619,6 +647,25 @@ pub(crate) unsafe fn locate_sve_ext(kernel_base: u64) -> Option<&'static protoco
     Some(unsafe { &*(ext_ptr as *const protocol::SveRuntimeExt) })
 }
 
+/// Locate [`protocol::SveUidExtTable`] inside page 2 (returns `None` on small-scratch kernels).
+#[cfg(target_arch = "aarch64")]
+#[inline(never)]
+pub(crate) unsafe fn locate_sve_uid_ext(
+    kernel_base: u64,
+) -> Option<&'static protocol::SveUidExtTable> {
+    let (scratch_rva, scratch_size) = fast_scratch();
+    if scratch_rva == 0
+        || !scratch_rva.is_multiple_of(4096)
+        || scratch_size < SVE_UID_EXT_OFFSET + protocol::SveUidExtTable::SIZE as u64
+    {
+        return None;
+    }
+    let ext_ptr = kernel_base
+        .checked_add(scratch_rva)?
+        .checked_add(SVE_UID_EXT_OFFSET)?;
+    Some(unsafe { &*(ext_ptr as *const protocol::SveUidExtTable) })
+}
+
 /// Read-only state locator for auxiliary hooks: verifies `kernel_base` recovered from
 /// `__stub_slot` as well as `State` magic and live fops pointers; fails closed (`None`) if not
 /// yet initialized.
@@ -627,6 +674,7 @@ pub(crate) unsafe fn locate_sve_ext(kernel_base: u64) -> Option<&'static protoco
 ///
 /// Must only be called from payload hooks running in EL1 kernel context.
 #[cfg(target_arch = "aarch64")]
+#[inline(never)]
 pub(crate) unsafe fn locate_live_state() -> Option<(&'static protocol::State, u64)> {
     let key = fast_fail_key();
     let (scratch_rva, scratch_size) = fast_scratch();

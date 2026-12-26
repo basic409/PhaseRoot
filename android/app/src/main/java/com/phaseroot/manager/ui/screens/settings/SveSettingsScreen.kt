@@ -186,11 +186,11 @@ fun SveSettingsScreen(
                         val statusText = when {
                             isBusy -> "正在同步 SVE 运行时状态..."
                             status.enabled && status.runtimeUids.size != status.uids.size ->
-                                "已启用 · $modeLabel · 内核 ${status.runtimeUids.size}/${status.uids.size} · 残留 ${status.staleArtifacts}"
+                                "已启用 · $modeLabel · 内核 ${status.runtimeUids.size}/${status.uids.size}（容量 ${status.tableCapacity}） · 残留 ${status.staleArtifacts}"
                             status.enabled ->
-                                "已启用 · $modeLabel · 生效 UID ${status.runtimeUids.size} · 残留 ${status.staleArtifacts}"
+                                "已启用 · $modeLabel · 生效 UID ${status.runtimeUids.size}/${status.tableCapacity} · 残留 ${status.staleArtifacts}"
                             else ->
-                                "未启用 · $modeLabel · 残留 ${status.staleArtifacts}"
+                                "未启用 · $modeLabel · 表容量 ${status.tableCapacity} · 残留 ${status.staleArtifacts}"
                         }
                         val statusColor by animateColorAsState(
                             targetValue = if (status.enabled) colors.primary else colors.textSecondary,
@@ -323,7 +323,7 @@ fun SveSettingsScreen(
                                 )
                                 Spacer(modifier = Modifier.height(2.dp))
                                 Text(
-                                    text = "已配置 ${status.uids.size} · 内核生效 ${status.runtimeUids.size}",
+                                    text = "已配置 ${status.uids.size} · 内核生效 ${status.runtimeUids.size} · 表容量 ${status.tableCapacity}",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = colors.textSecondary,
                                 )

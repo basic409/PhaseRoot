@@ -1294,6 +1294,11 @@ fn cmd_patch(args: &[String]) -> CmdResult {
             hook_offs.orig_clock_gettime,
         ),
         (
+            "slow_avc_audit",
+            hook_offs.stub_slow_avc_audit,
+            hook_offs.orig_slow_avc_audit,
+        ),
+        (
             "binder_transaction",
             hook_offs.stub_binder_transaction,
             hook_offs.orig_binder_transaction,

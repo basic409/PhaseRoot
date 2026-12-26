@@ -28,9 +28,9 @@ pub const BLOCK_MODULES_CAP: usize = 256;
 
 /// Byte offset of [`ModBlockState`] inside the writable scratch region page 0.
 ///
-/// `State` occupies `[0..3184)` and `KgslTable` starts at page 1 (`4096`), leaving `[3200..4096)`
-/// (896 bytes) free for `ModBlockState`.
-pub const MOD_BLOCK_OFFSET: u64 = 3200;
+/// `State` occupies `[0..3272)` and `KgslTable` starts at page 1 (`4096`), leaving `[3280..4096)`
+/// for `ModBlockState` (552 B), `BootReplayCtl` (16 B), and `SveRuntimeExt` (240 B).
+pub const MOD_BLOCK_OFFSET: u64 = 3280;
 
 /// State magic mixed with `fast_fail_key ^ kernel_base`.
 const MOD_BLOCK_MAGIC: u64 = 0x5042_4C4B_5631_4D42; // "PBLKV1MB"

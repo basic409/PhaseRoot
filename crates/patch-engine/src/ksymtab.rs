@@ -118,10 +118,14 @@ fn ident_at(payload: &[u8], off: usize, allow_empty: bool, require_start: bool) 
     }
     let end = rest.iter().take(MAX_NAME).position(|&b| b == 0)?;
     let s = &rest[..end];
-    if !s
-        .iter()
-        .all(|&c| c.is_ascii_alphanumeric() || c == b'_' || c == b'.' || c == b'$')
-    {
+    let valid_char = |c: u8| {
+        c.is_ascii_alphanumeric()
+            || c == b'_'
+            || c == b'.'
+            || c == b'$'
+            || (allow_empty && matches!(c, b':' | b'-'))
+    };
+    if !s.iter().all(|&c| valid_char(c)) {
         return None;
     }
     core::str::from_utf8(s).ok()
@@ -657,5 +661,14 @@ mod tests {
             Ksymtab::parse_with_limit(&[0u8; 64], 64),
             Err(KsymtabError::NoTable)
         ));
+    }
+
+    #[test]
+    fn namespace_accepts_colon_and_hyphen_for_6_13_plus() {
+        let mut fx = Fixture::new();
+        fx.push(0x100, "ns_sym", Some("module:my-ns"));
+        fill(&mut fx, MIN_RUN + 4);
+        let tab = Ksymtab::parse_with_limit(&fx.buf, TOTAL as u64).unwrap();
+        assert_eq!(tab.lookup("ns_sym").unwrap().namespace, "module:my-ns");
     }
 }

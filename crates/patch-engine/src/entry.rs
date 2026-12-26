@@ -364,10 +364,13 @@ fn judge_inner(
         // this ordering is fixed in `HookDescriptor`'s replay contract, noted here only.
     }
 
-    // BTI landing pad: under `CONFIG_ARM64_BTI_KERNEL`, an entry `bti c` serves as the
-    // landing pad and overwriting `+0` breaks it. Although `bti c` itself is `Noop`,
-    // indirect calls would lose a valid landing pad. Fail-closed: reject `bti` at +0.
+    // BTI landing pad: under `CONFIG_ARM64_BTI_KERNEL`, an entry `bti c` / `bti jc` serves as the
+    // landing pad and overwriting `+0` breaks it. Try keeping `+0` intact and shifting the patch
+    // point to `entry + 4` before falling back to rejection.
     if matches!(a, 0xD503_245F | 0xD503_249F | 0xD503_24DF) {
+        if let Some(v) = try_skip_bti_prologue(payload, entry, mcount) {
+            return v;
+        }
         return Verdict::Rejected {
             why: format!("prologue +0 is a BTI landing pad (0x{a:08x}); overwriting it leaves indirect calls without a legal target"),
         };
@@ -453,6 +456,47 @@ fn try_skip_prologue(
     }
     Some(Verdict::Usable {
         patch_at: entry + 8,
+        prologue: skipped,
+    })
+}
+
+/// Keep a leading `bti c`/`bti jc` landing pad intact at `entry + 0` and place the 8-byte hook at
+/// `entry + 4`, replaying `+4` and `+8` (used on GKI 6.12/6.18 kernels compiled with BTI).
+fn try_skip_bti_prologue(
+    payload: &[u8],
+    entry: usize,
+    mcount: Option<Option<&[u64]>>,
+) -> Option<Verdict> {
+    let a = rd_u32(payload, entry)?;
+    if !matches!(a, 0xD503_245F | 0xD503_24DF) {
+        return None;
+    }
+    let b = rd_u32(payload, entry + 4)?;
+    let c = rd_u32(payload, entry + 8)?;
+    let skipped = [classify(b), classify(c)];
+    if skipped.iter().any(|i| i.replay == Replay::Reject) {
+        return None;
+    }
+    if [b, c].iter().any(|i| reads_x10(*i)) {
+        return None;
+    }
+    if matches!(b, 0xD503_245F | 0xD503_249F | 0xD503_24DF) {
+        return None;
+    }
+    match mcount {
+        Some(Some(table)) => {
+            for &addr in table {
+                let addr = addr as usize;
+                if addr >= entry && addr < entry + 12 {
+                    return None;
+                }
+            }
+        }
+        Some(None) => {}
+        None => return None,
+    }
+    Some(Verdict::Usable {
+        patch_at: entry + 4,
         prologue: skipped,
     })
 }
@@ -797,6 +841,28 @@ mod tests {
             Verdict::Rejected { why } => assert!(why.contains("out of bounds"), "{why}"),
             Verdict::Usable { .. } => panic!("out of bounds must be rejected"),
         }
+    }
+
+    #[test]
+    fn bti_landing_pad_skips_to_plus_four_when_next_two_are_replayable() {
+        let mut buf = vec![0u8; 0x100];
+        emit(&mut buf, 0x20, 0xD503_245F); // bti c
+        emit(&mut buf, 0x24, 0xD503_233F); // paciasp
+        emit(&mut buf, 0x28, 0xD101_03FF); // sub sp, sp, #0x40
+        match judge(&buf, 0x20, Some(Some(EMPTY_MCOUNT))) {
+            Verdict::Usable { patch_at, prologue } => {
+                assert_eq!(patch_at, 0x24);
+                assert_eq!(prologue[0].raw, 0xD503_233F);
+                assert_eq!(prologue[1].raw, 0xD101_03FF);
+            }
+            Verdict::Rejected { why } => panic!("should skip bti to +4: {why}"),
+        }
+        // Unreplayable instruction at +4 must still fail closed.
+        emit(&mut buf, 0x24, 0xB02B_34D9); // adrp
+        assert!(matches!(
+            judge(&buf, 0x20, Some(Some(EMPTY_MCOUNT))),
+            Verdict::Rejected { .. }
+        ));
     }
 
     #[test]

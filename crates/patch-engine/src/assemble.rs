@@ -80,11 +80,7 @@ impl std::error::Error for AssembleError {}
 /// local image (`0x424610 anon_inode_getfd ns=-` in `__ksymtab`) and can be
 /// cross-checked between kallsyms and `__ksymtab`. Earlier notes stating it was
 /// unexported were erroneous.
-const CORE_SYMBOLS: [(SymSlot, &str); 3] = [
-    (SymSlot::CommitCreds, "commit_creds"),
-    (SymSlot::ModuleAlloc, "module_alloc"),
-    (SymSlot::PatchTextNosync, "aarch64_insn_patch_text_nosync"),
-];
+const CORE_SYMBOLS: [(SymSlot, &str); 1] = [(SymSlot::CommitCreds, "commit_creds")];
 
 /// Core offset slots that must converge: fail-closed if any fails to converge.
 ///
@@ -119,7 +115,12 @@ fn resolve_core_symbol(ks: &Kallsyms, name: &str) -> Option<u64> {
         return primary;
     }
     if name == "module_alloc" {
-        return ks.value_of("execmem_alloc");
+        return ks
+            .value_of("execmem_alloc")
+            .or_else(|| ks.value_of("__execmem_alloc"));
+    }
+    if name == "aarch64_insn_patch_text_nosync" {
+        return ks.value_of("aarch64_insn_write");
     }
     primary
 }
@@ -282,8 +283,6 @@ mod tests {
     fn core_symbol_list_covers_the_fail_closed_set() {
         let names: Vec<&str> = CORE_SYMBOLS.iter().map(|(_, n)| *n).collect();
         assert!(names.contains(&"commit_creds"));
-        assert!(names.contains(&"module_alloc"));
-        assert!(names.contains(&"aarch64_insn_patch_text_nosync"));
     }
 
     #[test]

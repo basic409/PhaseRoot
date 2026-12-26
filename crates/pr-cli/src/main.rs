@@ -898,6 +898,9 @@ fn sync_sve_kernel_ext(dir: &Path, session: &client::PhaseRootSession) {
     let cfg = sve::load_config(dir);
     let enabled = sve::is_global_enabled(dir);
     let flags = cfg.kernel_feature_flags(enabled);
+    if let Err(e) = sve::publish_sve_ext(dir, flags) {
+        eprintln!("warn: publish_sve_ext({flags}) failed: {e}");
+    }
     if let Err(rc) = session.set_sve_features(flags) {
         if rc != -38 {
             eprintln!("warn: set_sve_features(0x{flags:x}) rc={rc}");
@@ -1338,12 +1341,13 @@ fn sve_list_json(dir: &Path, session: Option<&client::PhaseRootSession>) -> Resu
         "privacy_confine"
     };
     let stale_count = sve::stale_artifacts(cfg.decoy_su).len();
-    let (kernel_features, hidden_pid_count) = match session {
+    let (kernel_features, hidden_pid_count, table_capacity) = match session {
         Some(sess) => (
             sess.query_sve_features().unwrap_or(0),
             sess.query_hidden_pid_count().unwrap_or(0),
+            sess.query_sve_table_capacity().unwrap_or(16),
         ),
-        None => (0, 0),
+        None => (0, 0, 16),
     };
     let uids = subject_txn::Spec::new(dir, subject_txn::TABLE_TREE)?.list()?;
     let mut runtime_uids = Vec::new();
@@ -1361,7 +1365,7 @@ fn sve_list_json(dir: &Path, session: Option<&client::PhaseRootSession>) -> Resu
             .join(",")
     };
     Ok(format!(
-        "{{\"enabled\":{enabled},\"installed\":{installed},\"entry_ready\":{entry_ready},\"view_ready\":{view_ready},\"mode\":\"{mode}\",\"appops_confinement\":{},\"observation_settings\":{},\"decoy_su\":{},\"kgsl_isolation\":{},\"pid_clock_isolation\":{},\"oem_binder_guard\":{},\"kernel_features\":{kernel_features},\"hidden_pid_count\":{hidden_pid_count},\"stale_artifacts\":{stale_count},\"uids\":[{}],\"runtime_uids\":[{}]}}",
+        "{{\"enabled\":{enabled},\"installed\":{installed},\"entry_ready\":{entry_ready},\"view_ready\":{view_ready},\"mode\":\"{mode}\",\"appops_confinement\":{},\"observation_settings\":{},\"decoy_su\":{},\"kgsl_isolation\":{},\"pid_clock_isolation\":{},\"oem_binder_guard\":{},\"kernel_features\":{kernel_features},\"hidden_pid_count\":{hidden_pid_count},\"table_capacity\":{table_capacity},\"stale_artifacts\":{stale_count},\"uids\":[{}],\"runtime_uids\":[{}]}}",
         cfg.appops_confinement,
         cfg.observation_settings,
         cfg.decoy_su,
@@ -3561,6 +3565,13 @@ fn mod_inner(args: &[String]) -> CmdResult {
                 "unknown"
             };
             let started = modules_result.unwrap_or_default();
+            if matches!(
+                stage,
+                modules::BootStage::Service | modules::BootStage::BootCompleted
+            ) && sve::is_global_enabled(state_dir)
+            {
+                sync_sve_kernel_ext(state_dir, &session);
+            }
             let revert_ok = session.revert().is_ok();
             if !revert_ok {
                 eprintln!("boot-stage: kernel session revert failed (runtime state may not be cleaned up)");

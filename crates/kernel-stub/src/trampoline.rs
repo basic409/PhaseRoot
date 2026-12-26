@@ -539,6 +539,8 @@ __stub_filename_lookup:
     b.eq   1f
     cmp    w11, #0x6f                  // 'o' /odm/bin/su
     b.eq   1f
+    cmp    w11, #0x6d                  // 'm' /metadata/vendor-helper
+    b.eq   1f
     cmp    w11, #0x2e                  // '.' /./ or /../
     b.eq   1f
     mov    w12, w11                    // prime previous byte
@@ -668,6 +670,8 @@ __stub_do_filp_open:
     cmp    w11, #0x76                  // 'v' /vendor/bin/su
     b.eq   1f
     cmp    w11, #0x6f                  // 'o' /odm/bin/su
+    b.eq   1f
+    cmp    w11, #0x6d                  // 'm' /metadata/vendor-helper
     b.eq   1f
     cmp    w11, #0x2e                  // '.' /./ or /../
     b.eq   1f
@@ -800,6 +804,10 @@ __stub_vfs_ioctl:
     cmp    w10, #0x14
     b.eq   .Lvio_hit
     cmp    w10, #0x33
+    b.eq   .Lvio_hit
+    cmp    w10, #0x34
+    b.eq   .Lvio_hit
+    cmp    w10, #0x36
     b.eq   .Lvio_hit
     cmp    w10, #0x4b
     b.eq   .Lvio_hit

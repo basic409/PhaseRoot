@@ -508,6 +508,18 @@ impl PhaseRootSession {
             Err(r)
         }
     }
+
+    pub fn query_sve_table_capacity(&self) -> Result<usize, isize> {
+        let r = self.dispatch_raw(StubIoctl::SetHideTarget as u32, 5u64 << 32);
+        if r >= 0 {
+            Ok(r as usize)
+        } else if r == -22 {
+            // Older kernels without page-2 overflow support 16 slots.
+            Ok(16)
+        } else {
+            Err(r)
+        }
+    }
 }
 
 pub fn phase_su_elevate(secrets: &Secrets) -> Result<(), isize> {

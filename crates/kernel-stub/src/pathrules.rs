@@ -347,14 +347,52 @@ fn matches_nul_list(s: &[u8], list: &[u8]) -> bool {
 pub(crate) fn is_su_target_path(norm: &[u8]) -> bool {
     matches_nul_list(
         strip_proc_root(norm),
-        b"/product/bin/su\0/system/bin/su\0/system/xbin/su\0/system/sbin/su\0/vendor/bin/su\0/odm/bin/su\0/su/bin/su\0/debug_ramdisk/su",
+        b"/product/bin/su\0/system/bin/su\0/system/xbin/su\0/system/sbin/su\0/system_ext/bin/su\0/vendor/bin/su\0/vendor/xbin/su\0/odm/bin/su\0/sbin/su\0/su/bin/su\0/debug_ramdisk/su",
     )
 }
 
-/// Whether a normalized path points to the real `su` backing binary.
+/// Classifies a `/data/local/tmp/...` path (already passed through `strip_proc_root`):
+/// `0` = normal, `1` = `.pr_su`, `2` = `.pr_sve`, `3` = decoy dir (`.pr_sve_shim`/`.pr_sve_view`),
+/// `4` = hidden internal artifact (`.pr_*` / `.prs.*`).
 #[cfg(any(target_arch = "aarch64", test))]
+#[inline(never)]
+pub(crate) fn classify_tmp_path(stripped: &[u8]) -> u8 {
+    let prefix = b"/data/local/tmp/";
+    if stripped.len() <= prefix.len() || !stripped.starts_with(prefix) {
+        return 0;
+    }
+    let name = stripped.get(prefix.len()..).unwrap_or_default();
+    if name.starts_with(b".prs.") {
+        return 4;
+    }
+    let Some(rest) = name.strip_prefix(b".pr_") else {
+        return 0;
+    };
+    if rest == b"su" {
+        return 1;
+    }
+    if rest == b"sve" {
+        return 2;
+    }
+    if rest.starts_with(b"sve_shim") {
+        let tail = rest.get(8..).unwrap_or_default();
+        if tail.is_empty() || tail.first() == Some(&b'/') {
+            return 3;
+        }
+    }
+    if rest.starts_with(b"sve_view") {
+        let tail = rest.get(8..).unwrap_or_default();
+        if tail.is_empty() || tail.first() == Some(&b'/') {
+            return 3;
+        }
+    }
+    4
+}
+
+/// Whether a normalized path points to the real `su` backing binary.
+#[cfg(test)]
 pub(crate) fn is_real_backing_path(norm: &[u8]) -> bool {
-    strip_proc_root(norm) == b"/data/local/tmp/.pr_su"
+    classify_tmp_path(strip_proc_root(norm)) == 1
 }
 
 /// Whether a normalized absolute path points inside `/data/misc/keystore` (the entire subtree,
@@ -409,9 +447,9 @@ pub(crate) fn is_protected_keystore_relative_path(norm: &[u8]) -> bool {
 }
 
 /// Whether a normalized path points to the SVE emulation entry binary.
-#[cfg(any(target_arch = "aarch64", test))]
+#[cfg(test)]
 pub(crate) fn is_sve_backing_path(norm: &[u8]) -> bool {
-    strip_proc_root(norm) == b"/data/local/tmp/.pr_sve"
+    classify_tmp_path(strip_proc_root(norm)) == 2
 }
 
 /// Whether a normalized path targets a raw framebuffer device node.
@@ -424,25 +462,24 @@ pub(crate) fn is_raw_fb_path(norm: &[u8]) -> bool {
 
 #[cfg(any(target_arch = "aarch64", test))]
 #[inline(never)]
-/// Whether a normalized path targets an internal PhaseRoot staging/log artifact under /data/local/tmp.
-pub(crate) fn is_hidden_tmp_artifact(norm: &[u8]) -> bool {
-    matches_nul_list(
-        strip_proc_root(norm),
-        b"/data/local/tmp/.pr_su.fingerprint\0/data/local/tmp/.pr_sve.bak\0/data/local/tmp/.pr_sve.log\0/data/local/tmp/.pr_bootstrap\0/data/local/tmp/.prs.sock.lock\0/data/local/tmp/.prs.sock.log",
-    )
+/// Whether a normalized path targets the staged `init.rc` artifact under `/metadata/vendor-helper`.
+pub(crate) fn is_hidden_initrc_artifact(norm: &[u8]) -> bool {
+    let p = strip_proc_root(norm);
+    p == b"/metadata/vendor-helper"
+        || p.strip_prefix(b"/metadata/vendor-helper")
+            .is_some_and(|r| r.first() == Some(&b'/'))
 }
 
-#[cfg(any(target_arch = "aarch64", test))]
-#[inline(never)]
+#[cfg(test)]
+/// Whether a normalized path targets an internal PhaseRoot staging/log/temp artifact under `/data/local/tmp`.
+pub(crate) fn is_hidden_tmp_artifact(norm: &[u8]) -> bool {
+    classify_tmp_path(strip_proc_root(norm)) == 4
+}
+
+#[cfg(test)]
 /// Whether a normalized path targets the SVE shim or view directory (needed only by decoy view subjects).
 pub(crate) fn is_decoy_runtime_dir(norm: &[u8]) -> bool {
-    let p = strip_proc_root(norm);
-    p == b"/data/local/tmp/.pr_sve_shim"
-        || p.strip_prefix(b"/data/local/tmp/.pr_sve_shim")
-            .is_some_and(|r| r.first() == Some(&b'/'))
-        || p == b"/data/local/tmp/.pr_sve_view"
-        || p.strip_prefix(b"/data/local/tmp/.pr_sve_view")
-            .is_some_and(|r| r.first() == Some(&b'/'))
+    classify_tmp_path(strip_proc_root(norm)) == 3
 }
 
 /// Whether a normalized path points to KGSL GPU utilization/clock sysfs telemetry nodes.
@@ -528,7 +565,7 @@ pub(crate) fn parcel_has_oem_vendor_descriptor(buf: &[u8]) -> bool {
         }
     }
     let s = ascii.get(..n).unwrap_or_default();
-    let list = b"android.app.IOplus\0android.view.IOplus\0com.oplus.\0cn.nubia.\0com.nubia.\0com.zui.\0android.app.IZui";
+    let list = b"android.app.IOplus\0android.view.IOplus\0com.oplus.\0cn.nubia.\0com.nubia.\0com.zui.\0android.app.IZui\0miui.security.\0vivo.app.security\0com.vivo.framework.security";
     let mut start = 0usize;
     let mut i = 0usize;
     while let Some(&b) = list.get(i) {
@@ -805,6 +842,9 @@ mod tests {
             "/proc/self/root/system/bin/su",
             "/proc/thread-self/root/product/bin/su",
             "/proc/1234/root/vendor/bin//su",
+            "/vendor/xbin/su",
+            "/system_ext/bin/su",
+            "/sbin/su",
             "/debug_ramdisk/su",
         ] {
             let norm = norm_of(alias);
@@ -824,8 +864,10 @@ mod tests {
 
         for hidden in [
             "/data/local/tmp/.pr_su.fingerprint",
+            "/data/local/tmp/.pr_su.tmp.999",
             "/data/local/tmp/.pr_sve.bak",
             "/data/local/tmp/.pr_sve.log",
+            "/data/local/tmp/.pr_sve.tmp.123",
             "/data/local/tmp/.pr_bootstrap",
             "/data/local/tmp/.prs.sock.lock",
             "/data/local/tmp/.prs.sock.log",
@@ -837,6 +879,21 @@ mod tests {
         }
         assert!(!super::is_hidden_tmp_artifact(&norm_of(
             "/data/local/tmp/other"
+        )));
+        assert!(!super::is_hidden_tmp_artifact(&norm_of(
+            "/data/local/tmp/.pr_su"
+        )));
+        assert!(!super::is_hidden_tmp_artifact(&norm_of(
+            "/data/local/tmp/.pr_sve"
+        )));
+        assert!(super::is_hidden_initrc_artifact(&norm_of(
+            "/metadata/vendor-helper"
+        )));
+        assert!(super::is_hidden_initrc_artifact(&norm_of(
+            "/proc/self/root/metadata/vendor-helper/vold.rc"
+        )));
+        assert!(!super::is_hidden_initrc_artifact(&norm_of(
+            "/metadata/vendor-helper2/vold.rc"
         )));
         assert!(super::is_decoy_runtime_dir(&norm_of(
             "/data/local/tmp/.pr_sve_shim"
@@ -903,6 +960,15 @@ mod tests {
         )));
         assert!(parcel_has_oem_vendor_descriptor(&build_parcel(
             "com.zui.safecenter.ISafeService"
+        )));
+        assert!(parcel_has_oem_vendor_descriptor(&build_parcel(
+            "miui.security.ISecurityService"
+        )));
+        assert!(parcel_has_oem_vendor_descriptor(&build_parcel(
+            "vivo.app.security.ISecurityService"
+        )));
+        assert!(parcel_has_oem_vendor_descriptor(&build_parcel(
+            "com.vivo.framework.security.ISec"
         )));
         assert!(!parcel_has_oem_vendor_descriptor(&build_parcel(
             "android.app.IActivityManager"

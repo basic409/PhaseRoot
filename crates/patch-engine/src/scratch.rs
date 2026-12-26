@@ -126,12 +126,14 @@ pub const PAGE: usize = 4096;
 /// Runtime state capacity shared with the device.
 pub const STATE_SIZE: usize = shared_abi::RUNTIME_STATE_BYTES;
 
-/// Locates the writable region `[init_pg_end, _end)`.
+/// Locates the writable region `[init_pg_end, _end)` (Linux 5.10–6.6) or falls back to
+/// `[align_up(__bss_stop, PAGE), _end)` (Linux 6.9/6.12/6.18+, where `init_pg_end` was removed).
 ///
 /// `need` is the required byte count; fails closed if capacity is insufficient.
 pub fn find_scratch(ks: &Kallsyms, need: usize) -> Result<Scratch, ScratchError> {
     let start = ks
         .value_of("init_pg_end")
+        .or_else(|| ks.value_of("__bss_stop"))
         .ok_or(ScratchError::MissingSymbol {
             name: "init_pg_end",
         })? as usize;
@@ -271,5 +273,18 @@ mod tests {
                 name: "init_pg_end"
             })
         ));
+    }
+
+    #[test]
+    fn falls_back_to_bss_stop_on_6_12_plus_kernels() {
+        let ks_612 = Kallsyms::from_pairs(&[
+            ("_data", 0x20a_0000),
+            ("__bss_stop", 0x233_5800),
+            ("_end", 0x234_0000),
+        ]);
+        let s = find_scratch(&ks_612, 1024).expect("should fall back to __bss_stop");
+        assert_eq!(s.start, 0x233_6000);
+        assert_eq!(s.end, 0x234_0000);
+        assert_eq!(s.len(), 40 * 1024);
     }
 }

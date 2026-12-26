@@ -59,8 +59,8 @@ const MAX_TOKEN_TABLE: usize = 0x1000;
 /// Minimum `markers` entries (small counts match zeros by coincidence; real device has 422).
 const MIN_MARKERS: usize = 4;
 
-/// Maximum `markers` entries (up to `1024 * 256` symbols).
-const MAX_MARKERS: usize = 1024;
+/// Maximum `markers` entries (up to `2048 * 256` = 524,288 symbols for GKI 6.12/6.18+).
+const MAX_MARKERS: usize = 2048;
 
 /// Search slack for locating the start of `names` before `markers[-1]`.
 const NAMES_SEARCH_SLACK: usize = 0x8000;
@@ -399,7 +399,7 @@ fn find_markers_in_range(
 
 /// Search for `markers` in a window before `token_table_at`, falling back to the full payload.
 fn find_markers_nearby(payload: &[u8], token_table_at: usize) -> Vec<(usize, usize)> {
-    let lo = token_table_at.saturating_sub(0x400_000);
+    let lo = token_table_at.saturating_sub(0x800_000);
     let mut hits = find_markers_in_range(payload, lo, token_table_at, 32);
     if hits.is_empty() {
         hits = find_markers_in_range(payload, lo, token_table_at, MIN_MARKERS);

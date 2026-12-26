@@ -65,6 +65,12 @@ pub const SVE_CONFIG_FILE: &str = "sve.conf";
 /// Manual protected-PID list file inside the state directory.
 pub const SVE_HIDE_PIDS_FILE: &str = "sve.hide.pids";
 
+/// Cold-boot kernel replay file for SVE extension feature flags (`#pr-table v1\n<flags>\n`).
+pub const SVE_EXT_FILE: &str = "sve.ext";
+
+/// Maximum protected PID/TID slots (mirrored with `kernel-stub::protocol::HIDDEN_PID_SLOTS`).
+pub const MAX_HIDDEN_PID_SLOTS: usize = 56;
+
 /// Kernel feature bitmask values (mirrored with `kernel-stub::protocol::SVE_FEAT_*`).
 pub const FEAT_KGSL: u32 = 1 << 0;
 pub const FEAT_PID_CLOCK: u32 = 1 << 1;
@@ -164,6 +170,15 @@ pub fn save_config(state_dir: &Path, cfg: &SveConfig) -> Result<(), String> {
     crate::safe_fs::write_private_atomic(&state_dir.join(SVE_CONFIG_FILE), body.as_bytes())
 }
 
+/// Persists the active `SVE_FEAT_*` bitmask in `#pr-table v1` format so the kernel boot trigger
+/// can restore extension guards before userspace finishes starting.
+pub fn publish_sve_ext(state_dir: &Path, feat_flags: u32) -> Result<(), String> {
+    std::fs::create_dir_all(state_dir)
+        .map_err(|e| format!("mkdir {}: {e}", state_dir.display()))?;
+    let body = format!("#pr-table v1\n{feat_flags}\n");
+    crate::safe_fs::write_private_atomic(&state_dir.join(SVE_EXT_FILE), body.as_bytes())
+}
+
 pub fn load_manual_hide_pids(state_dir: &Path) -> Vec<u32> {
     let Ok(text) = std::fs::read_to_string(state_dir.join(SVE_HIDE_PIDS_FILE)) else {
         return Vec::new();
@@ -177,7 +192,7 @@ pub fn load_manual_hide_pids(state_dir: &Path) -> Vec<u32> {
             }
         }
     }
-    out.truncate(32);
+    out.truncate(MAX_HIDDEN_PID_SLOTS);
     out
 }
 
@@ -185,7 +200,7 @@ pub fn save_manual_hide_pids(state_dir: &Path, pids: &[u32]) -> Result<(), Strin
     std::fs::create_dir_all(state_dir)
         .map_err(|e| format!("mkdir {}: {e}", state_dir.display()))?;
     let mut body = String::new();
-    for &pid in pids.iter().take(32) {
+    for &pid in pids.iter().take(MAX_HIDDEN_PID_SLOTS) {
         if pid > 1 {
             body.push_str(&format!("{pid}\n"));
         }
@@ -200,7 +215,7 @@ fn read_pid_file(path: &Path) -> Option<u32> {
 }
 
 fn push_live_pid(out: &mut Vec<u32>, pid: u32) {
-    if pid <= 1 || out.contains(&pid) || out.len() >= 32 {
+    if pid <= 1 || out.contains(&pid) || out.len() >= MAX_HIDDEN_PID_SLOTS {
         return;
     }
     #[cfg(unix)]
@@ -210,6 +225,9 @@ fn push_live_pid(out: &mut Vec<u32>, pid: u32) {
     out.push(pid);
 }
 
+/// Collects live daemon/module/manual PIDs first, then fills remaining slots (up to
+/// [`MAX_HIDDEN_PID_SLOTS`]) with their worker thread TIDs so cross-PID/TID `clock_gettime`
+/// stays consistent with `/proc/<pid>` hiding.
 pub fn collect_protected_pids(state_dir: &Path) -> Vec<u32> {
     let mut out = Vec::new();
     for rel in ["daemon.pid", "run/daemon.pid"] {
@@ -244,32 +262,60 @@ pub fn collect_protected_pids(state_dir: &Path) -> Vec<u32> {
     for pid in load_manual_hide_pids(state_dir) {
         push_live_pid(&mut out, pid);
     }
+    let mains = out.clone();
+    for pid in mains {
+        if out.len() >= MAX_HIDDEN_PID_SLOTS {
+            break;
+        }
+        if let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) {
+            for entry in tasks.flatten() {
+                if out.len() >= MAX_HIDDEN_PID_SLOTS {
+                    break;
+                }
+                if let Ok(tid) = entry.file_name().to_string_lossy().parse::<u32>() {
+                    push_live_pid(&mut out, tid);
+                }
+            }
+        }
+    }
     out
 }
 
-pub fn stale_artifacts(decoy_su: bool) -> Vec<&'static str> {
-    let mut candidates = vec![
-        "/data/local/tmp/.pr_sve.bak",
-        "/data/local/tmp/.pr_sve.log",
-        DEFAULT_SHIM_DIR,
-        "/data/local/tmp/.pr_bootstrap",
-        "/data/local/tmp/.prs.sock.lock",
-        "/data/local/tmp/.prs.sock.log",
+pub fn stale_artifacts(decoy_su: bool) -> Vec<String> {
+    let mut candidates: Vec<String> = vec![
+        "/data/local/tmp/.pr_sve.bak".to_string(),
+        "/data/local/tmp/.pr_sve.log".to_string(),
+        DEFAULT_SHIM_DIR.to_string(),
+        "/data/local/tmp/.pr_bootstrap".to_string(),
+        "/data/local/tmp/.prs.sock.lock".to_string(),
+        "/data/local/tmp/.prs.sock.log".to_string(),
     ];
     if !decoy_su {
-        candidates.push(DEFAULT_SVE);
-        candidates.push(DEFAULT_ROOT_TREE);
+        candidates.push(DEFAULT_SVE.to_string());
+        candidates.push(DEFAULT_ROOT_TREE.to_string());
     }
-    candidates
+    let mut found: Vec<String> = candidates
         .into_iter()
         .filter(|p| Path::new(p).symlink_metadata().is_ok())
-        .collect()
+        .collect();
+    if let Ok(entries) = std::fs::read_dir("/data/local/tmp") {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with(".pr_su.tmp.") || name.starts_with(".pr_sve.tmp.") {
+                let full = format!("/data/local/tmp/{name}");
+                if !found.contains(&full) {
+                    found.push(full);
+                }
+            }
+        }
+    }
+    found
 }
 
 pub fn prune_stale_artifacts(decoy_su: bool) -> usize {
     let mut removed = 0usize;
     for path_str in stale_artifacts(decoy_su) {
-        let p = Path::new(path_str);
+        let p = Path::new(&path_str);
         let Ok(meta) = p.symlink_metadata() else {
             continue;
         };

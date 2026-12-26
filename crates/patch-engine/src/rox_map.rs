@@ -210,7 +210,10 @@ fn find_create_pgd_locked(
     mark_rodata_ro: Option<usize>,
     map_kernel_segment: usize,
 ) -> Result<usize, RoxMapError> {
-    if let Some(v) = ks.value_of("__create_pgd_mapping_locked") {
+    if let Some(v) = ks
+        .value_of("__create_pgd_mapping_locked")
+        .or_else(|| ks.value_of("__create_pgd_mapping"))
+    {
         return Ok(v as usize);
     }
     let caller = update_prot

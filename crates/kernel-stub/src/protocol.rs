@@ -491,13 +491,13 @@ impl Default for Session {
 /// would then jump to those values as function pointers.
 #[repr(C)]
 pub struct FileOps {
-    /// Raw table storage (8-byte aligned, covering the first 0x108 bytes of `struct file_operations`).
-    pub raw: [AtomicU64; 33],
+    /// Raw table storage (8-byte aligned, covering the first 0x160 bytes of `struct file_operations`).
+    pub raw: [AtomicU64; 44],
 }
 
 impl FileOps {
-    /// Table size (first 0x108 bytes of `struct file_operations`, covering all used slots).
-    pub const SIZE: usize = 0x108;
+    /// Table size (first 0x160 bytes of `struct file_operations`, covering Linux 5.10–6.18+).
+    pub const SIZE: usize = 0x160;
 
     /// `owner` slot offset (must be 0).
     pub const OWNER: usize = 0x00;
@@ -511,7 +511,7 @@ impl FileOps {
     /// All-zero table (`const`).
     pub const fn new() -> Self {
         Self {
-            raw: [const { AtomicU64::new(0) }; 33],
+            raw: [const { AtomicU64::new(0) }; 44],
         }
     }
 
@@ -705,18 +705,55 @@ pub const SVE_FEAT_OEM_BINDER: u32 = 1 << 2;
 /// Bitmask of all known runtime SVE kernel extension feature flags.
 pub const SVE_FEAT_KNOWN_MASK: u32 = SVE_FEAT_KGSL | SVE_FEAT_PID_CLOCK | SVE_FEAT_OEM_BINDER;
 
-/// Capacity of the protected-PID table inside [`SveRuntimeExt`].
-pub const HIDDEN_PID_SLOTS: usize = 32;
+/// Capacity of the protected-PID/TID table inside [`SveRuntimeExt`].
+pub const HIDDEN_PID_SLOTS: usize = 56;
 
-/// Compact runtime state for SVE kernel extensions, placed at page-0 tail (`scratch_rva + 3840`)
-/// between [`crate::modblock::ModBlockState`] and page 1 ([`KgslTable`]).
+/// Capacity of each overflow UID table inside [`SveUidExtTable`].
+pub const SVE_UID_EXT_SLOTS: usize = 128;
+
+/// Linear membership scan shared by all fixed-capacity `AtomicU32` tables (`0` = empty slot).
+#[inline(never)]
+pub(crate) fn u32_table_contains(slots: &[AtomicU32], val: u32) -> bool {
+    val != 0 && slots.iter().any(|s| s.load(Ordering::Acquire) == val)
+}
+
+/// Shared add/remove helper for fixed-capacity `AtomicU32` tables (`0` = empty slot).
+#[inline(never)]
+pub(crate) fn u32_table_update(slots: &[AtomicU32], val: u32, on: bool) -> bool {
+    if val == 0 {
+        return false;
+    }
+    if on {
+        if u32_table_contains(slots, val) {
+            return true;
+        }
+        for s in slots.iter() {
+            if s.compare_exchange(0, val, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return true;
+            }
+        }
+        false
+    } else {
+        for s in slots.iter() {
+            let _ = s.compare_exchange(val, 0, Ordering::AcqRel, Ordering::Acquire);
+        }
+        true
+    }
+}
+
+/// Compact runtime state for SVE kernel extensions, placed at page-0 tail (`scratch_rva + 3856`)
+/// between [`BootReplayCtl`] and page 1 ([`KgslTable`]).
 #[repr(C, align(8))]
 pub struct SveRuntimeExt {
     /// Bitmask of enabled `SVE_FEAT_*` features (`0` = all disabled).
     pub feat_flags: AtomicU32,
-    /// Alignment padding.
-    pub pad: AtomicU32,
-    /// Protected PIDs hidden consistently from `/proc/<pid>` and cross-PID `clock_gettime` (`0` = free).
+    /// Cold-boot `sve.ext` replay gate (`0` = not yet established, `1` = established).
+    pub ext_applied: AtomicU32,
+    /// Alignment padding to keep header 16-byte aligned (total struct size = 240 B).
+    pub pad: [AtomicU32; 2],
+    /// Protected PIDs/TIDs hidden consistently from `/proc/<pid>` and cross-PID `clock_gettime` (`0` = free).
     pub hidden_pids: [AtomicU32; HIDDEN_PID_SLOTS],
 }
 
@@ -728,15 +765,28 @@ impl SveRuntimeExt {
     pub const fn new() -> Self {
         Self {
             feat_flags: AtomicU32::new(0),
-            pad: AtomicU32::new(0),
+            ext_applied: AtomicU32::new(0),
+            pad: [const { AtomicU32::new(0) }; 2],
             hidden_pids: [const { AtomicU32::new(0) }; HIDDEN_PID_SLOTS],
         }
     }
 
-    /// Replaces the enabled feature bitmask (masked to [`SVE_FEAT_KNOWN_MASK`]).
+    /// Replaces the enabled feature bitmask (masked to [`SVE_FEAT_KNOWN_MASK`]) and closes the
+    /// cold-boot replay gate.
     pub fn set_feat_flags(&self, flags: u32) {
         self.feat_flags
             .store(flags & SVE_FEAT_KNOWN_MASK, Ordering::Release);
+        self.mark_ext_applied();
+    }
+
+    /// Returns whether `sve.ext` has been authoritatively established this boot.
+    pub fn ext_applied(&self) -> bool {
+        self.ext_applied.load(Ordering::Acquire) != 0
+    }
+
+    /// Marks `sve.ext` as authoritatively established this boot (idempotent).
+    pub fn mark_ext_applied(&self) {
+        self.ext_applied.store(1, Ordering::Release);
     }
 
     /// Returns the currently enabled feature bitmask.
@@ -751,28 +801,7 @@ impl SveRuntimeExt {
 
     /// Adds or removes a protected PID (`pid == 0` is always rejected).
     pub fn set_hidden_pid(&self, pid: u32, hide: bool) -> bool {
-        if pid == 0 {
-            return false;
-        }
-        if hide {
-            if self.is_hidden_pid(pid) {
-                return true;
-            }
-            for slot in self.hidden_pids.iter() {
-                if slot
-                    .compare_exchange(0, pid, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-                {
-                    return true;
-                }
-            }
-            false
-        } else {
-            for slot in self.hidden_pids.iter() {
-                let _ = slot.compare_exchange(pid, 0, Ordering::AcqRel, Ordering::Acquire);
-            }
-            true
-        }
+        u32_table_update(&self.hidden_pids, pid, hide)
     }
 
     /// Clears all protected PID slots.
@@ -784,11 +813,7 @@ impl SveRuntimeExt {
 
     /// Returns whether `pid` is currently protected (`pid == 0` is always `false`).
     pub fn is_hidden_pid(&self, pid: u32) -> bool {
-        pid != 0
-            && self
-                .hidden_pids
-                .iter()
-                .any(|slot| slot.load(Ordering::Acquire) == pid)
+        u32_table_contains(&self.hidden_pids, pid)
     }
 
     /// Returns the number of active protected PID entries.
@@ -801,6 +826,66 @@ impl SveRuntimeExt {
 }
 
 impl Default for SveRuntimeExt {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Overflow UID tables for SVE `TABLE_TREE` and `TABLE_VIEW`, placed at page 2
+/// (`scratch_rva + 8192`). Combined with `State`'s primary 16-slot arrays, total capacity
+/// expands to 144 UIDs per table on kernels with >= 9 KiB scratch.
+#[repr(C, align(8))]
+pub struct SveUidExtTable {
+    /// Overflow `tree.deny` UIDs (0 = free slot).
+    pub tree_denied_uids: [AtomicU32; SVE_UID_EXT_SLOTS],
+    /// Overflow `view.uids` UIDs (0 = free slot).
+    pub emulated_uids: [AtomicU32; SVE_UID_EXT_SLOTS],
+}
+
+impl SveUidExtTable {
+    /// Size of the overflow UID table block in bytes (1024 B).
+    pub const SIZE: usize = core::mem::size_of::<Self>();
+
+    /// Empty overflow UID table.
+    pub const fn new() -> Self {
+        Self {
+            tree_denied_uids: [const { AtomicU32::new(0) }; SVE_UID_EXT_SLOTS],
+            emulated_uids: [const { AtomicU32::new(0) }; SVE_UID_EXT_SLOTS],
+        }
+    }
+
+    /// Whether `uid` is present in the overflow `tree.deny` table.
+    pub fn is_tree_denied(&self, uid: u32) -> bool {
+        u32_table_contains(&self.tree_denied_uids, uid)
+    }
+
+    /// Adds or removes `uid` in the overflow `tree.deny` table.
+    pub fn set_tree_denied(&self, uid: u32, denied: bool) -> bool {
+        u32_table_update(&self.tree_denied_uids, uid, denied)
+    }
+
+    /// Whether `uid` is present in the overflow `view.uids` table.
+    pub fn is_emulated_uid(&self, uid: u32) -> bool {
+        u32_table_contains(&self.emulated_uids, uid)
+    }
+
+    /// Adds or removes `uid` in the overflow `view.uids` table.
+    pub fn set_view_uid(&self, uid: u32, on: bool) -> bool {
+        u32_table_update(&self.emulated_uids, uid, on)
+    }
+
+    /// Clears every entry in both overflow tables.
+    pub fn clear_all(&self) {
+        for s in self.tree_denied_uids.iter() {
+            s.store(0, Ordering::Release);
+        }
+        for s in self.emulated_uids.iter() {
+            s.store(0, Ordering::Release);
+        }
+    }
+}
+
+impl Default for SveUidExtTable {
     fn default() -> Self {
         Self::new()
     }
@@ -872,6 +957,20 @@ impl KgslTable {
             && arr
                 .get(id as usize)
                 .is_some_and(|s| s.load(Ordering::Acquire) == tgid)
+    }
+
+    /// Returns the recorded owner `tgid` for context or timeline `id`, or `0` if untracked.
+    pub fn owner_of(&self, is_tl: bool, id: u32) -> u32 {
+        let arr = if is_tl {
+            &self.tl_owner
+        } else {
+            &self.ctx_owner
+        };
+        if id == 0 || (id as usize) >= KGSL_OWNER_SLOTS {
+            return 0;
+        }
+        arr.get(id as usize)
+            .map_or(0, |s| s.load(Ordering::Acquire))
     }
 
     /// Records `tgid` as owner of context `id`.
@@ -1182,35 +1281,14 @@ impl State {
     /// Returns false when the table is full: the emulation then merely stops being observable, it never
     /// widens what the subject may do.
     pub fn mark_emulated_uid(&self, uid: u32) -> bool {
-        if uid == 0 || self.is_emulated_uid(uid) {
-            return uid != 0;
-        }
-        for slot in self.emulated_uids.iter() {
-            if slot
-                .compare_exchange(0, uid, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                return true;
-            }
-        }
-        false
+        u32_table_update(&self.emulated_uids, uid, true)
     }
 
     /// Adds or removes a subject in the controlled-view table.
     ///
     /// Returns false when a new subject cannot be recorded because the table is full.
     pub fn set_view_uid(&self, uid: u32, on: bool) -> bool {
-        if uid == 0 {
-            return false;
-        }
-        let ok = if on {
-            self.mark_emulated_uid(uid)
-        } else {
-            for slot in self.emulated_uids.iter() {
-                let _ = slot.compare_exchange(uid, 0, Ordering::AcqRel, Ordering::Acquire);
-            }
-            true
-        };
+        let ok = u32_table_update(&self.emulated_uids, uid, on);
         if ok {
             self.mark_view_applied();
         }
@@ -1219,11 +1297,7 @@ impl State {
 
     /// Whether uid is currently recorded as an emulation subject.
     pub fn is_emulated_uid(&self, uid: u32) -> bool {
-        uid != 0
-            && self
-                .emulated_uids
-                .iter()
-                .any(|s| s.load(Ordering::Acquire) == uid)
+        u32_table_contains(&self.emulated_uids, uid)
     }
 
     /// Records the runtime kernel image base.
@@ -1238,38 +1312,9 @@ impl State {
 
     /// Grants or revokes su-channel authorization for a UID.
     ///
-    /// `uid == 0` is always rejected (returns `false`). On grant, returns `true` if already
-    /// allowlisted, otherwise CASes `0 -> uid` into the first free slot; on revoke, CASes all
-    /// matching slots `uid -> 0` and returns `true` (idempotent even if absent).
+    /// `uid == 0` is always rejected (returns `false`).
     pub fn set_policy_uid(&self, uid: u32, allowed: bool) -> bool {
-        if uid == 0 {
-            return false;
-        }
-        let ok = if allowed {
-            let mut done = false;
-            for s in self.allowed_uids.iter() {
-                if s.load(Ordering::Acquire) == uid {
-                    done = true;
-                    break;
-                }
-            }
-            if !done {
-                for s in self.allowed_uids.iter() {
-                    if s.compare_exchange(0, uid, Ordering::AcqRel, Ordering::Acquire)
-                        .is_ok()
-                    {
-                        done = true;
-                        break;
-                    }
-                }
-            }
-            done
-        } else {
-            for s in self.allowed_uids.iter() {
-                let _ = s.compare_exchange(uid, 0, Ordering::AcqRel, Ordering::Acquire);
-            }
-            true
-        };
+        let ok = u32_table_update(&self.allowed_uids, uid, allowed);
         if ok {
             // An explicit runtime write is itself an authoritative statement about this table:
             // it must close the lazy-replay gate, or the next su would read the derived file and
@@ -1281,51 +1326,17 @@ impl State {
 
     /// Returns whether a UID is authorized to use the su channel (`uid == 0` is always `false`).
     pub fn is_uid_allowed(&self, uid: u32) -> bool {
-        uid != 0
-            && self
-                .allowed_uids
-                .iter()
-                .any(|s| s.load(Ordering::Acquire) == uid)
+        u32_table_contains(&self.allowed_uids, uid)
     }
 
     /// Whether uid is currently denied the real management tree.
-    ///
-    /// Decoupled from the su allowlist: an identity that is convenient for running su (a shell) is not
-    /// automatically handed the module list, so a detector running there reads nothing.
     pub fn is_tree_denied(&self, uid: u32) -> bool {
-        uid != 0
-            && self
-                .tree_denied_uids
-                .iter()
-                .any(|s| s.load(Ordering::Acquire) == uid)
+        u32_table_contains(&self.tree_denied_uids, uid)
     }
 
     /// Adds or removes uid in the tree-deny table; false when a new entry cannot be recorded.
     pub fn set_tree_denied(&self, uid: u32, denied: bool) -> bool {
-        if uid == 0 {
-            return false;
-        }
-        let ok = if denied {
-            let mut done = false;
-            for s in self.tree_denied_uids.iter() {
-                if s.compare_exchange(0, uid, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-                {
-                    done = true;
-                    break;
-                }
-                if s.load(Ordering::Acquire) == uid {
-                    done = true;
-                    break;
-                }
-            }
-            done
-        } else {
-            for s in self.tree_denied_uids.iter() {
-                let _ = s.compare_exchange(uid, 0, Ordering::AcqRel, Ordering::Acquire);
-            }
-            true
-        };
+        let ok = u32_table_update(&self.tree_denied_uids, uid, denied);
         if ok {
             self.mark_tree_applied();
         }
@@ -2117,15 +2128,25 @@ mod tests {
         // Zero tgid never owns.
         tb.set_ctx_owner(5, 0);
         assert!(!tb.is_ctx_owned_by(5, 0));
+        assert_eq!(tb.owner_of(false, 5), 0);
+        tb.set_ctx_owner(9, 2222);
+        assert_eq!(tb.owner_of(false, 9), 2222);
+        assert_eq!(tb.owner_of(false, 0), 0);
+        assert_eq!(tb.owner_of(false, KGSL_OWNER_SLOTS as u32), 0);
+        tb.set_tl_owner(11, 3333);
+        assert_eq!(tb.owner_of(true, 11), 3333);
     }
 
     #[test]
     fn sve_runtime_ext_features_and_hidden_pids() {
-        const { assert!(SveRuntimeExt::SIZE <= 256) };
+        const { assert!(SveRuntimeExt::SIZE == 240) };
+        const { assert!(FileOps::SIZE == 0x160) };
         let ext = SveRuntimeExt::new();
         assert_eq!(ext.feat_flags(), 0);
+        assert!(!ext.ext_applied());
         assert!(!ext.has_feat(SVE_FEAT_KGSL));
         ext.set_feat_flags(SVE_FEAT_KGSL | SVE_FEAT_PID_CLOCK | 0xFFFF_0000);
+        assert!(ext.ext_applied());
         assert_eq!(ext.feat_flags(), SVE_FEAT_KGSL | SVE_FEAT_PID_CLOCK);
         assert!(ext.has_feat(SVE_FEAT_KGSL));
         assert!(ext.has_feat(SVE_FEAT_PID_CLOCK));
@@ -2145,6 +2166,30 @@ mod tests {
         ext.clear_hidden_pids();
         assert_eq!(ext.hidden_pid_count(), 0);
         assert!(!ext.is_hidden_pid(5678));
+    }
+
+    #[test]
+    fn sve_uid_ext_table_supports_128_slots_and_clears() {
+        const { assert!(SveUidExtTable::SIZE == 1024) };
+        let ext = SveUidExtTable::new();
+        assert!(!ext.set_tree_denied(0, true));
+        assert!(!ext.set_view_uid(0, true));
+        for i in 0..SVE_UID_EXT_SLOTS as u32 {
+            assert!(ext.set_tree_denied(10_000 + i, true));
+            assert!(ext.set_view_uid(20_000 + i, true));
+        }
+        assert!(!ext.set_tree_denied(99_999, true));
+        assert!(!ext.set_view_uid(99_999, true));
+        assert!(ext.is_tree_denied(10_000));
+        assert!(ext.is_tree_denied(10_000 + SVE_UID_EXT_SLOTS as u32 - 1));
+        assert!(ext.is_emulated_uid(20_000));
+        assert!(ext.set_tree_denied(10_000, false));
+        assert!(!ext.is_tree_denied(10_000));
+        assert!(ext.set_tree_denied(99_999, true));
+        assert!(ext.is_tree_denied(99_999));
+        ext.clear_all();
+        assert!(!ext.is_tree_denied(99_999));
+        assert!(!ext.is_emulated_uid(20_000));
     }
 
     #[test]

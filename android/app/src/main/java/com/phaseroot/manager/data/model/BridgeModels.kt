@@ -337,6 +337,7 @@ data class SveStatus(
     val pidClockIsolation: Boolean = true,
     val oemBinderGuard: Boolean = false,
     val hiddenPidCount: Int = 0,
+    val tableCapacity: Int = 16,
     val staleArtifacts: Int = 0,
     val uids: List<Int> = emptyList(),
     val runtimeUids: List<Int> = emptyList(),
