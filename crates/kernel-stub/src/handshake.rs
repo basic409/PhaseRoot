@@ -1000,21 +1000,17 @@ pub(crate) unsafe fn state_table_set(
     }
     let ext = unsafe { crate::locate_sve_uid_ext(kernel_base) };
     let ok = if on {
-        if unsafe { state_table_contains(state, kernel_base, table, uid) } {
-            true
-        } else if (table == 2 && state.set_view_uid(uid, true))
+        let already = unsafe { state_table_contains(state, kernel_base, table, uid) };
+        already
+            || (table == 2 && state.set_view_uid(uid, true))
             || (table != 2 && state.set_tree_denied(uid, true))
-        {
-            true
-        } else {
-            ext.is_some_and(|e| {
+            || ext.is_some_and(|e| {
                 if table == 2 {
                     e.set_view_uid(uid, true)
                 } else {
                     e.set_tree_denied(uid, true)
                 }
             })
-        }
     } else {
         if table == 2 {
             let _ = state.set_view_uid(uid, false);
@@ -1484,6 +1480,107 @@ pub(crate) unsafe fn cstr_starts_with(ptr: u64, prefix: &[u8]) -> bool {
 #[cfg(target_arch = "aarch64")]
 const ROOT_TREE_PREFIX: &[u8] = b"/data/adb";
 
+/// Calls kernel `file_path(filp, buf, buflen)` and returns the resolved NUL-free slice.
+#[cfg(target_arch = "aarch64")]
+#[inline(never)]
+unsafe fn file_path_into(
+    kernel_base: u64,
+    saved_x18: u64,
+    filp: u64,
+    buf: &mut [u8],
+) -> Option<&[u8]> {
+    let file_path_va = crate::fast_sym_va(SymSlot::FilePath, kernel_base)?;
+    extern "C" {
+        fn call_kernel(target: u64, saved_x18: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> i64;
+    }
+    let start = buf.as_mut_ptr() as u64;
+    let ret =
+        unsafe { call_kernel(file_path_va, saved_x18, filp, start, buf.len() as u64, 0) } as u64;
+    if ret < start || ret >= start + buf.len() as u64 {
+        return None;
+    }
+    let tail = buf.get((ret - start) as usize..)?;
+    let len = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
+    tail.get(..len)
+}
+
+/// Resolves a relative path against a live `dirfd` (`>= 0`) for unprivileged userspace tasks.
+///
+/// Always pairs `fget_raw` with `fput` on every exit path.
+#[cfg(target_arch = "aarch64")]
+#[inline(never)]
+unsafe fn resolve_dirfd_path(
+    dfd: i32,
+    rel_ptr: u64,
+    saved_x18: u64,
+    out: &mut [u8; crate::pathrules::MAX_NORM_PATH],
+) -> Option<crate::pathrules::Normalized> {
+    if dfd < 0 || current_uid().is_none_or(|u| u == 0) || current_mm().is_none_or(|m| m == 0) {
+        return None;
+    }
+    let kb = stub_kernel_base_from(crate::fast_stub_rva())?;
+    let fget_raw = crate::fast_sym_va(SymSlot::FgetRaw, kb)?;
+    let fput = crate::fast_sym_va(SymSlot::Fput, kb)?;
+    extern "C" {
+        fn call_kernel(target: u64, saved_x18: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> i64;
+    }
+    let filp = unsafe { call_kernel(fget_raw, saved_x18, dfd as u32 as u64, 0, 0, 0) } as u64;
+    if !is_valid_kernel_ptr(filp) {
+        return None;
+    }
+    let mut dir_buf = [0u8; 256];
+    let mut joined = [0u8; crate::pathrules::MAX_NORM_PATH];
+    let ok = unsafe { file_path_into(kb, saved_x18, filp, &mut dir_buf) }.is_some_and(|dir| {
+        let mut pos = dir.len();
+        if pos + 2 >= joined.len() {
+            return false;
+        }
+        if let Some(dst) = joined.get_mut(..pos) {
+            dst.copy_from_slice(dir);
+        }
+        if pos > 0 && dir.last() != Some(&b'/') {
+            if let Some(s) = joined.get_mut(pos) {
+                *s = b'/';
+                pos += 1;
+            }
+        }
+        let mut k = 0usize;
+        while let Some(d) = joined.get_mut(pos) {
+            if pos + 1 >= crate::pathrules::MAX_NORM_PATH {
+                break;
+            }
+            let b = unsafe { core::ptr::read_volatile((rel_ptr as *const u8).add(k)) };
+            *d = b;
+            if b == 0 {
+                return true;
+            }
+            pos += 1;
+            k += 1;
+        }
+        false
+    });
+    let _ = unsafe { call_kernel(fput, saved_x18, filp, 0, 0, 0) };
+    ok.then(|| unsafe { crate::pathrules::normalize_path_into(joined.as_ptr() as u64, out) })
+}
+
+/// Normalizes `name_ptr`, resolving against `dfd` first when relative and `dfd >= 0`.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn normalize_filename_into(
+    dfd: u64,
+    name_ptr: u64,
+    saved_x18: u64,
+    out: &mut [u8; crate::pathrules::MAX_NORM_PATH],
+) -> crate::pathrules::Normalized {
+    let first = unsafe { core::ptr::read_volatile(name_ptr as *const u8) };
+    if first != b'/' && (dfd as i32) >= 0 {
+        if let Some(n) = unsafe { resolve_dirfd_path(dfd as i32, name_ptr, saved_x18, out) } {
+            return n;
+        }
+    }
+    unsafe { crate::pathrules::normalize_path_into(name_ptr, out) }
+}
+
 /// Shared admission check for emulated-UID `/data/adb` lookups/opens.
 ///
 /// Kept out of [`check_su_access`] and [`apply_su_access`] so the normal hook stack frames never
@@ -1492,6 +1589,7 @@ const ROOT_TREE_PREFIX: &[u8] = b"/data/adb";
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn apply_emulated_tree_access(
+    dfd: u64,
     filename: u64,
     kernel_base: u64,
     saved_x18: u64,
@@ -1516,7 +1614,7 @@ unsafe fn apply_emulated_tree_access(
         };
     }
     let mut norm = [0u8; crate::pathrules::MAX_NORM_PATH];
-    let normalized = unsafe { crate::pathrules::normalize_path_into(name_ptr, &mut norm) };
+    let normalized = unsafe { normalize_filename_into(dfd, name_ptr, saved_x18, &mut norm) };
     let norm_text = normalized.text(&norm);
     if normalized.truncated {
         return HookOutcome {
@@ -1629,7 +1727,7 @@ enum SuAccess {
 /// Unified `struct filename *` inspection and caller UID authorization check (shared by lookup/open).
 #[cfg(target_arch = "aarch64")]
 #[inline(never)]
-unsafe fn check_su_access(filename_ptr: u64, writable: bool, saved_x18: u64) -> SuAccess {
+unsafe fn check_su_access(dfd: u64, filename_ptr: u64, writable: bool, saved_x18: u64) -> SuAccess {
     if !is_valid_kernel_ptr(filename_ptr) {
         return SuAccess::PassThrough;
     }
@@ -1639,7 +1737,7 @@ unsafe fn check_su_access(filename_ptr: u64, writable: bool, saved_x18: u64) -> 
         return SuAccess::PassThrough;
     }
     let mut norm = [0u8; crate::pathrules::MAX_NORM_PATH];
-    let normalized = unsafe { crate::pathrules::normalize_path_into(name_ptr, &mut norm) };
+    let normalized = unsafe { normalize_filename_into(dfd, name_ptr, saved_x18, &mut norm) };
     let norm_text = normalized.text(&norm);
     let stripped = crate::pathrules::strip_proc_root(norm_text);
     let tmp_kind = if normalized.truncated {
@@ -1727,14 +1825,14 @@ unsafe fn check_su_access(filename_ptr: u64, writable: bool, saved_x18: u64) -> 
 
     if !is_target && !is_backing && tree_tail.is_some() {
         let Some(uid) = current_uid() else {
-            return SuAccess::Deny;
+            return SuAccess::DenyAccess;
         };
         // Root (including init) always sees `/data/adb`, even before State is initialized.
         if uid == 0 {
             return SuAccess::PassThrough;
         }
         let Some((state, kernel_base)) = (unsafe { crate::locate_live_state() }) else {
-            return SuAccess::Deny;
+            return SuAccess::DenyAccess;
         };
         if state.is_uid_allowed(uid)
             && state.tree_applied()
@@ -1744,7 +1842,13 @@ unsafe fn check_su_access(filename_ptr: u64, writable: bool, saved_x18: u64) -> 
             return SuAccess::PassThrough;
         }
         if !unsafe { state_table_contains(state, kernel_base, 2, uid) } {
-            return SuAccess::Deny;
+            // Preserve stock `0700 root:root` semantics for `/data/adb`: exact stat/access on
+            // the directory itself passes through to stock VFS (returning EACCES/0 consistently
+            // for both abs and dirfd), while any child lookup returns EACCES matching stock.
+            if tree_tail == Some(norm_text.len()) && uid >= 10000 {
+                return SuAccess::PassThrough;
+            }
+            return SuAccess::DenyAccess;
         }
         return SuAccess::EmulateTree(kernel_base);
     }
@@ -2167,7 +2271,7 @@ unsafe fn apply_su_access(
     a4: u64,
     is_open: bool,
 ) -> HookOutcome {
-    let decision = unsafe { check_su_access(filename, writable, saved_x18) };
+    let decision = unsafe { check_su_access(a0, filename, writable, saved_x18) };
     let (kernel_base, backing) = match decision {
         SuAccess::PassThrough => {
             return HookOutcome {
@@ -2192,7 +2296,7 @@ unsafe fn apply_su_access(
         SuAccess::EmulateTree(base) => {
             return unsafe {
                 apply_emulated_tree_access(
-                    filename, base, saved_x18, orig_va, a0, a2, a3, a4, is_open,
+                    a0, filename, base, saved_x18, orig_va, a0, a2, a3, a4, is_open,
                 )
             };
         }
@@ -2373,12 +2477,12 @@ unsafe fn copy_u32_user(kernel_base: u64, saved_x18: u64, user_ptr: u64) -> Opti
 ///
 /// # Safety
 ///
-/// Called only by `__stub_vfs_ioctl` at EL1 with `regs` (`struct pt_regs *`), `cmd`, `arg`,
+/// Called only by `__stub_vfs_ioctl` at EL1 with `filp` (`struct file *`), `cmd`, `arg`,
 /// `saved_x18`, and `orig_va` (`__orig_vfs_ioctl`).
 #[cfg(target_arch = "aarch64")]
 #[no_mangle]
 pub unsafe extern "C" fn rust_vfs_ioctl(
-    regs: u64,
+    filp: u64,
     cmd: u64,
     arg: u64,
     saved_x18: u64,
@@ -2388,6 +2492,9 @@ pub unsafe extern "C" fn rust_vfs_ioctl(
         handled: 0,
         value: 0,
     };
+    if !is_valid_kernel_ptr(filp) {
+        return pass;
+    }
     let kind = match cmd as u32 {
         0xC008_0913 => 1u8, // DRAWCTXT_CREATE
         0xC010_0958 => 2u8, // TIMELINE_CREATE
@@ -2406,6 +2513,14 @@ pub unsafe extern "C" fn rust_vfs_ioctl(
         return pass;
     };
     if !ext.has_feat(protocol::SVE_FEAT_KGSL) {
+        return pass;
+    }
+    let mut path_buf = [0u8; 64];
+    let Some(path) = (unsafe { file_path_into(kernel_base, saved_x18, filp, &mut path_buf) })
+    else {
+        return pass;
+    };
+    if !path.starts_with(b"/dev/kgsl") {
         return pass;
     }
     let (scratch_rva, scratch_size) = crate::fast_scratch();
@@ -2427,7 +2542,7 @@ pub unsafe extern "C" fn rust_vfs_ioctl(
     }
     match kind {
         1 | 2 => {
-            let ret = unsafe { call_kernel(orig_va, saved_x18, regs, 0, 0, 0) };
+            let ret = unsafe { call_kernel(orig_va, saved_x18, filp, cmd, arg, 0) };
             if ret == 0 && arg != 0 {
                 let is_tl = kind == 2;
                 let off = if is_tl { 8u64 } else { 4u64 };
@@ -2444,7 +2559,7 @@ pub unsafe extern "C" fn rust_vfs_ioctl(
         }
         3 | 4 => {
             let id = unsafe { copy_u32_user(kernel_base, saved_x18, arg) };
-            let ret = unsafe { call_kernel(orig_va, saved_x18, regs, 0, 0, 0) };
+            let ret = unsafe { call_kernel(orig_va, saved_x18, filp, cmd, arg, 0) };
             if ret == 0 {
                 if let Some(id) = id {
                     table.clear_owner(kind == 4, id, tgid);

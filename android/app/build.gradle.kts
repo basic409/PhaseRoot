@@ -13,11 +13,14 @@ android {
     buildToolsVersion = "35.0.0"
 
     defaultConfig {
-        applicationId = "com.phaseroot.manager"
+        applicationId = providers.gradleProperty("phaseroot.applicationId")
+            .orNull
+            ?.takeIf { it.isNotBlank() }
+            ?: "com.phaseroot.manager"
         minSdk = 31
         targetSdk = 35
-        versionCode = 19
-        versionName = "0.3.0-beta5"
+        versionCode = 20
+        versionName = "0.3.0-beta6"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

@@ -146,7 +146,7 @@ pub fn parse_appops_mode(text: &str) -> Option<String> {
 /// reports `default` until the user grants it, so treating it as a failure would report a false alarm on
 /// an app that never held the permission.
 pub fn is_denied(mode: &str) -> bool {
-    matches!(mode, "deny" | "default")
+    matches!(mode, "ignore" | "deny" | "default")
 }
 
 /// One verification item: what was attempted and whether the read-back agrees.
@@ -328,14 +328,39 @@ pub fn apply_with_policy(
     }
     let mut items = Vec::new();
     if policy.appops {
+        let snap_orig_ops: std::collections::BTreeMap<(String, String), String> =
+            std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|s| {
+                    verify_and_extract_snapshot_lines(&s).ok().map(|lines| {
+                        let mut m = std::collections::BTreeMap::new();
+                        for line in lines {
+                            if let Some(rest) = line.strip_prefix("op=") {
+                                let mut parts = rest.split_whitespace();
+                                if let (Some(p), Some(o), Some(mode)) =
+                                    (parts.next(), parts.next(), parts.next())
+                                {
+                                    m.insert((p.to_string(), o.to_string()), mode.to_string());
+                                }
+                            }
+                        }
+                        m
+                    })
+                })
+                .unwrap_or_default();
         for pkg in &packages {
             for op in DENIED_OPS {
-                // Leave ops that are already at native `default` / `deny` / `ignore` untouched so
-                // SVE-on does not stamp an explicit 6-op package deny override detectable via
-                // `cmd appops get` / `AppOpsManager.unsafeCheckOpNoThrow`.
+                // Leave ops that are already at native `default` / `ignore` untouched so
+                // SVE-on does not stamp an explicit override. Normalize legacy `deny`
+                // (`MODE_ERRORED`) back to `ignore` (`MODE_IGNORED`) only when our own
+                // snapshot recorded `allow` as the original baseline.
                 let current = tools.appops_mode(pkg, op);
                 if let Ok(ref mode) = current {
-                    if matches!(mode.as_str(), "default" | "deny" | "ignore") {
+                    let is_legacy_stamp = mode == "deny"
+                        && snap_orig_ops
+                            .get(&(pkg.clone(), op.to_string()))
+                            .is_some_and(|orig| orig == "allow");
+                    if !is_legacy_stamp && matches!(mode.as_str(), "default" | "ignore" | "deny") {
                         items.push(Item {
                             name: format!("appops {pkg} {op}"),
                             ok: true,
@@ -344,7 +369,7 @@ pub fn apply_with_policy(
                         continue;
                     }
                 }
-                let applied = tools.set_appops(pkg, op, "deny");
+                let applied = tools.set_appops(pkg, op, "ignore");
                 let observed = tools.appops_mode(pkg, op);
                 let ok = applied.is_ok() && observed.as_deref().is_ok_and(is_denied);
                 items.push(Item {
@@ -675,13 +700,37 @@ pub fn drift_count_with(
     state_dir: &str,
 ) -> Result<usize, String> {
     let policy = PrivacyPolicy::from_state_dir(state_dir);
+    let snap_orig_ops: std::collections::BTreeMap<(String, String), String> =
+        std::fs::read_to_string(backup_path(state_dir, uid))
+            .ok()
+            .and_then(|s| {
+                verify_and_extract_snapshot_lines(&s).ok().map(|lines| {
+                    let mut m = std::collections::BTreeMap::new();
+                    for line in lines {
+                        if let Some(rest) = line.strip_prefix("op=") {
+                            let mut parts = rest.split_whitespace();
+                            if let (Some(p), Some(o), Some(mode)) =
+                                (parts.next(), parts.next(), parts.next())
+                            {
+                                m.insert((p.to_string(), o.to_string()), mode.to_string());
+                            }
+                        }
+                    }
+                    m
+                })
+            })
+            .unwrap_or_default();
     let packages = tools.packages_for_uid(uid)?;
     let mut drift = 0usize;
     if policy.appops {
         for pkg in &packages {
             for op in DENIED_OPS {
                 let mode = tools.appops_mode(pkg, op)?;
-                if !is_denied(&mode) {
+                let legacy_deny = mode == "deny"
+                    && snap_orig_ops
+                        .get(&(pkg.clone(), op.to_string()))
+                        .is_some_and(|orig| orig == "allow");
+                if !is_denied(&mode) || legacy_deny {
                     drift += 1;
                 }
             }
@@ -1044,8 +1093,8 @@ mod tests {
         assert!(
             calls
                 .iter()
-                .any(|(_, op, m)| *op == "MANAGE_EXTERNAL_STORAGE" && m == "deny"),
-            "explicitly allowed ops must still be denied"
+                .any(|(_, op, m)| *op == "MANAGE_EXTERNAL_STORAGE" && m == "ignore"),
+            "explicitly allowed ops must be set to ignore (MODE_IGNORED)"
         );
         let deleted = tools.deleted_settings.borrow();
         assert!(

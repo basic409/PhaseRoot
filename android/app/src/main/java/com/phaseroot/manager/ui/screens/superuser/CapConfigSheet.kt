@@ -4,6 +4,7 @@ package com.phaseroot.manager.ui.screens.superuser
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
@@ -176,6 +177,9 @@ fun CapConfigContent(
     Column(
         modifier = bodyModifier
             .verticalScroll(scrollState)
+            .then(
+                if (reducedMotion) Modifier else Modifier.animateContentSize(MotionSpecs.SheetContentSpring),
+            )
             .then(modifier),
     ) {
             Row(
@@ -280,10 +284,10 @@ fun CapConfigContent(
                         color = colors.textPrimary,
                     )
                     val sveHint = when {
-                        isBusy -> "正在更新 SVE..."
-                        allowed -> "已授予 Root 的应用不适用 SVE"
-                        !sveGlobalEnabled -> "全局 SVE 未开启，点右侧一键开启并启用"
-                        else -> "为该应用启用独立视图与跨应用隐私隔离"
+                        isBusy -> "同步中…"
+                        allowed -> "已授权 Root 时不适用"
+                        !sveGlobalEnabled -> "点右侧一键开启 SVE"
+                        else -> "独立视图与隐私隔离"
                     }
                     Crossfade(
                         targetState = sveHint,

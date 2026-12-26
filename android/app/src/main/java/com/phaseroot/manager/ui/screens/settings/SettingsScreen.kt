@@ -35,6 +35,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ChevronRight
@@ -327,25 +328,41 @@ fun SettingsScreen(
                                         )
                                         Surface(
                                             shape = RoundedCornerShape(999.dp),
-                                            color = colors.surface2,
+                                            color = if (state.sveStatus.enabled) colors.primary.copy(alpha = 0.14f) else colors.surface2,
                                             border = null,
                                         ) {
-                                            Text(
-                                                text = "实验性",
-                                                style = PhaseRootMonoStyle,
-                                                color = colors.textSecondary,
-                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                                            )
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                            ) {
+                                                val dotColor by animateColorAsState(
+                                                    targetValue = if (state.sveStatus.enabled) colors.primary else colors.statusMuted,
+                                                    animationSpec = tween(if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else 200),
+                                                    label = "settings_sve_dot",
+                                                )
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(5.dp)
+                                                        .clip(CircleShape)
+                                                        .background(dotColor),
+                                                )
+                                                Text(
+                                                    text = "EL1",
+                                                    style = PhaseRootMonoStyle,
+                                                    color = if (state.sveStatus.enabled) colors.primary else colors.textSecondary,
+                                                )
+                                            }
                                         }
                                     }
                                     Spacer(modifier = Modifier.height(2.dp))
                                     val tableLabel = if (state.sveStatus.decoySu) "TABLE_VIEW" else "TABLE_TREE"
                                     val statusText = when {
-                                        state.isSveBusy -> "正在同步 SVE 状态..."
+                                        state.isSveBusy -> "同步中…"
                                         state.sveStatus.enabled && state.sveStatus.runtimeUids.size != state.sveStatus.uids.size ->
-                                            "已启用 · $tableLabel · 内核 ${state.sveStatus.runtimeUids.size}/${state.sveStatus.uids.size}"
-                                        state.sveStatus.enabled -> "已启用 · $tableLabel · 生效 UID ${state.sveStatus.runtimeUids.size}"
-                                        else -> "未启用 · 配置内核与框架层隔离项"
+                                            "已启用 · $tableLabel · ${state.sveStatus.runtimeUids.size}/${state.sveStatus.uids.size}"
+                                        state.sveStatus.enabled -> "已启用 · $tableLabel · UID ${state.sveStatus.runtimeUids.size}"
+                                        else -> "未启用 · EL1 钩子与框架隔离"
                                     }
                                     val statusColor by animateColorAsState(
                                         targetValue = if (state.sveStatus.enabled) MaterialTheme.colorScheme.primary else colors.textSecondary,

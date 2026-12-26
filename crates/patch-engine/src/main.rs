@@ -1268,7 +1268,7 @@ fn cmd_patch(args: &[String]) -> CmdResult {
     }
 
     // (2) Auxiliary hooks: hijack after `entry::judge` verification and populate stock replay trampolines.
-    // All three SVE runtime extensions (`__arm64_sys_ioctl`, `__arm64_sys_clock_gettime`,
+    // All three SVE runtime extensions (`vfs_ioctl`, `__arm64_sys_clock_gettime`/`getres`,
     // `binder_transaction`) use zero-stack assembly fast-paths and are runtime feature-gated via
     // `SveRuntimeExt` (exact 32-bit KGSL cmd + SVE-only, protected-PID clock consistency, and
     // Parcel UTF-16 OEM descriptor verification).
@@ -1284,7 +1284,7 @@ fn cmd_patch(args: &[String]) -> CmdResult {
             hook_offs.orig_do_filp_open,
         ),
         (
-            "__arm64_sys_ioctl",
+            "vfs_ioctl",
             hook_offs.stub_vfs_ioctl,
             hook_offs.orig_vfs_ioctl,
         ),
@@ -1292,6 +1292,11 @@ fn cmd_patch(args: &[String]) -> CmdResult {
             "__arm64_sys_clock_gettime",
             hook_offs.stub_clock_gettime,
             hook_offs.orig_clock_gettime,
+        ),
+        (
+            "__arm64_sys_clock_getres",
+            hook_offs.stub_clock_getres,
+            hook_offs.orig_clock_getres,
         ),
         (
             "slow_avc_audit",

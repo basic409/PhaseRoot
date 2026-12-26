@@ -621,6 +621,10 @@ pub struct HookElfOffsets {
     pub stub_clock_gettime: usize,
     /// `__orig_clock_gettime` offset (stock resume trampoline; 0 when absent).
     pub orig_clock_gettime: usize,
+    /// `__stub_clock_getres` offset (protected-PID CPU clock consistency; 0 when absent).
+    pub stub_clock_getres: usize,
+    /// `__orig_clock_getres` offset (stock resume trampoline; 0 when absent).
+    pub orig_clock_getres: usize,
     /// `__stub_init_module` offset (module blacklist hook; 0 when absent).
     pub stub_init_module: usize,
     /// `__orig_init_module` offset (stock resume trampoline; 0 when absent).
@@ -690,6 +694,8 @@ pub fn find_hook_symbols(elf_path: &Path) -> Result<HookElfOffsets, BlobError> {
     let mut orig_vfs_ioctl = None;
     let mut stub_clock_gettime = None;
     let mut orig_clock_gettime = None;
+    let mut stub_clock_getres = None;
+    let mut orig_clock_getres = None;
     let mut orig_slow_avc_audit = None;
     let mut stub_init_module = None;
     let mut orig_init_module = None;
@@ -736,6 +742,8 @@ pub fn find_hook_symbols(elf_path: &Path) -> Result<HookElfOffsets, BlobError> {
                             "__orig_vfs_ioctl" => orig_vfs_ioctl = Some(st_value),
                             "__stub_clock_gettime" => stub_clock_gettime = Some(st_value),
                             "__orig_clock_gettime" => orig_clock_gettime = Some(st_value),
+                            "__stub_clock_getres" => stub_clock_getres = Some(st_value),
+                            "__orig_clock_getres" => orig_clock_getres = Some(st_value),
                             "__stub_slow_avc_audit" => stub_slow_avc_audit = Some(st_value),
                             "__orig_slow_avc_audit" => orig_slow_avc_audit = Some(st_value),
                             "__stub_init_module" => stub_init_module = Some(st_value),
@@ -788,6 +796,8 @@ pub fn find_hook_symbols(elf_path: &Path) -> Result<HookElfOffsets, BlobError> {
         orig_vfs_ioctl: orig_vfs_ioctl.unwrap_or(0),
         stub_clock_gettime: stub_clock_gettime.unwrap_or(0),
         orig_clock_gettime: orig_clock_gettime.unwrap_or(0),
+        stub_clock_getres: stub_clock_getres.unwrap_or(0),
+        orig_clock_getres: orig_clock_getres.unwrap_or(0),
         stub_init_module: stub_init_module.unwrap_or(0),
         orig_init_module: orig_init_module.unwrap_or(0),
         stub_finit_module: stub_finit_module.unwrap_or(0),

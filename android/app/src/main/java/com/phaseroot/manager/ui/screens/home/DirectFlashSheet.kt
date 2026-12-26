@@ -10,6 +10,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
@@ -83,6 +84,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.phaseroot.manager.data.bridge.KeyDerivation
 import com.phaseroot.manager.ui.components.PhaseRootMark
+import com.phaseroot.manager.ui.components.StaggeredEntrance
 import com.phaseroot.manager.ui.components.pressScale
 import com.phaseroot.manager.ui.motion.LocalReducedMotion
 import com.phaseroot.manager.ui.motion.MotionSpecs
@@ -200,17 +202,21 @@ fun DirectFlashSheet(
                 .fillMaxWidth()
                 .background(ambientWash)
                 .verticalScroll(rememberScrollState())
+                .then(
+                    if (reducedMotion) Modifier else Modifier.animateContentSize(MotionSpecs.SheetContentSpring),
+                )
                 .padding(horizontal = 20.dp)
                 .navigationBarsPadding()
                 .padding(bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             // A. Precision Header
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
+            StaggeredEntrance(index = 0, animate = !reducedMotion) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
                 Surface(
                     shape = RoundedCornerShape(12.dp),
                     color = accent.copy(alpha = 0.14f),
@@ -268,7 +274,9 @@ fun DirectFlashSheet(
                     shape = CircleShape,
                     color = colors.surface2,
                     border = BorderStroke(1.dp, colors.outlineSubtle),
-                    modifier = Modifier.size(36.dp),
+                    modifier = Modifier
+                        .size(36.dp)
+                        .pressScale(enabled = !state.isProbingBootSlot && !state.isDirectFlashing),
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         if (state.isProbingBootSlot) {
@@ -287,6 +295,7 @@ fun DirectFlashSheet(
                         }
                     }
                 }
+            }
             }
 
             // B. Visual Partition Topology Card

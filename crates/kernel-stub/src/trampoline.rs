@@ -500,8 +500,88 @@ __orig_cfi_slowpath:
     .inst  0x14000000                  // b .
     .size  __orig_cfi_slowpath, . - __orig_cfi_slowpath
 
-    // `filename_lookup` entry hook: fast-path checks `struct filename->name` prefix;
-    // otherwise falls through to the stock replay trampoline.
+    // Shared register-only path pre-filter for `filename_lookup` and `do_filp_open`.
+    // Inputs: `x9` = `filename->name`, `w0` = `dfd`, `x11` = return address (`ret x11`, BTI-safe).
+    // Output: `w14` = 1 to enter Rust, 0 to pass straight through to `__orig_*`.
+    // Preserves `x0..x5` and `x30`.
+.Lpath_prefilter:
+    ldrb   w10, [x9]
+    cbz    w10, .Lpf_no
+    cmp    w10, #0x2f                  // '/'
+    b.eq   .Lpf_abs
+    // Relative path with a real dirfd (`dfd >= 0`) and leading digit -> likely `/proc/<pid>`
+    tbz    w0, #31, .Lpf_chk_digit
+    b      .Lpf_rel
+.Lpf_chk_digit:
+    sub    w12, w10, #0x30             // '0'
+    cmp    w12, #9
+    b.ls   .Lpf_yes
+.Lpf_rel:
+    ldrb   w12, [x9, #1]
+    cbz    w12, .Lpf_no
+    orr    w10, w10, w12, lsl #8
+    adr    x12, .Lpf_rel_tbl
+.Lpf_rel_loop:
+    ldrh   w13, [x12], #2
+    cbz    w13, .Lpf_no
+    cmp    w10, w13
+    b.eq   .Lpf_yes
+    b      .Lpf_rel_loop
+.Lpf_rel_tbl:
+    .byte '.', '/', '.', '.', '.', 'm', '.', 'p'
+    .byte 'a', 'd', 's', 'u', 's', 'y', 's', 'b'
+    .byte 'g', 'p', 'k', 'g', 'k', 'e', 'p', 'e'
+    .byte 'p', 'r', 'u', 's', 'm', 'i', 'm', 'e'
+    .byte 'd', 'a', 'd', 'e', 'v', 'e', 'o', 'd'
+    .short 0
+    .p2align 2
+.Lpf_abs:
+    mov    x10, x9
+    mov    w13, #4096
+.Lpf_skip_slash:
+    ldrb   w14, [x10], #1
+    cmp    w14, #0x2f
+    b.ne   .Lpf_slash_done
+    subs   w13, w13, #1
+    b.ne   .Lpf_skip_slash
+    b      .Lpf_yes
+.Lpf_slash_done:
+    cbz    w14, .Lpf_no
+    cmp    w14, #0x70                  // 'p' /product, /proc
+    b.eq   .Lpf_yes
+    cmp    w14, #0x64                  // 'd' /data, /debug_ramdisk
+    b.eq   .Lpf_yes
+    cmp    w14, #0x73                  // 's' /system, /sbin, /sys
+    b.eq   .Lpf_yes
+    cmp    w14, #0x76                  // 'v' /vendor
+    b.eq   .Lpf_yes
+    cmp    w14, #0x6f                  // 'o' /odm
+    b.eq   .Lpf_yes
+    cmp    w14, #0x6d                  // 'm' /metadata
+    b.eq   .Lpf_yes
+    cmp    w14, #0x2e                  // '.' /./ or /../
+    b.eq   .Lpf_yes
+    mov    w12, w14
+.Lpf_scan:
+    ldrb   w14, [x10], #1
+    cbz    w14, .Lpf_no
+    cmp    w14, #0x2e
+    b.ne   .Lpf_not_dot
+    cmp    w12, #0x2e
+    b.eq   .Lpf_yes
+.Lpf_not_dot:
+    subs   w13, w13, #1
+    b.eq   .Lpf_yes
+    mov    w12, w14
+    b      .Lpf_scan
+.Lpf_yes:
+    mov    w14, #1
+    ret    x11
+.Lpf_no:
+    mov    w14, #0
+    ret    x11
+
+    // `filename_lookup` entry hook: delegates path admission to `.Lpath_prefilter`.
     .globl __stub_filename_lookup
     .type  __stub_filename_lookup,%function
     .p2align 4
@@ -512,51 +592,10 @@ __stub_filename_lookup:
     b.hs   __orig_filename_lookup
     ldr    x9, [x1]
     tbz    x9, #63, __orig_filename_lookup
-    ldrb   w11, [x9]
-    cmp    w11, #0x2f                  // '/'
-    b.ne   __orig_filename_lookup
-    // Fast-path pre-filter for entering Rust: skip any number of leading '/', admit every
-    // protected prefix ('p'/'d'/'s'/'v'/'o'/'.'), and scan other absolute paths for `..`
-    // (capped at 4096 bytes). Any path with `..` can alias a protected path via normalization.
-    mov    x10, x9
-    mov    w13, #4096
-.Lfn_skip_slash:
-    ldrb   w11, [x10], #1
-    cmp    w11, #0x2f                  // consecutive '/'
-    b.ne   .Lfn_slash_done
-    subs   w13, w13, #1
-    b.ne   .Lfn_skip_slash
-    b      1f
-.Lfn_slash_done:
-    cbz    w11, __orig_filename_lookup
-    cmp    w11, #0x70                  // 'p' /product/bin/su
-    b.eq   1f
-    cmp    w11, #0x64                  // 'd' /data/...
-    b.eq   1f
-    cmp    w11, #0x73                  // 's' /system/...
-    b.eq   1f
-    cmp    w11, #0x76                  // 'v' /vendor/bin/su
-    b.eq   1f
-    cmp    w11, #0x6f                  // 'o' /odm/bin/su
-    b.eq   1f
-    cmp    w11, #0x6d                  // 'm' /metadata/vendor-helper
-    b.eq   1f
-    cmp    w11, #0x2e                  // '.' /./ or /../
-    b.eq   1f
-    mov    w12, w11                    // prime previous byte
-.Lfn_scan:
-    ldrb   w11, [x10], #1
-    cbz    w11, __orig_filename_lookup
-    cmp    w11, #0x2e                  // '.'
-    b.ne   .Lfn_not_dot
-    cmp    w12, #0x2e                  // previous byte also '.', i.e. ".."
-    b.eq   1f
-.Lfn_not_dot:
-    subs   w13, w13, #1
-    b.eq   1f
-    mov    w12, w11
-    b      .Lfn_scan
-1:
+    adr    x11, .Lfn_pf_ret
+    b      .Lpath_prefilter
+.Lfn_pf_ret:
+    cbz    w14, __orig_filename_lookup
 
     mrs    x16, daif
     msr    daifset, #2
@@ -586,7 +625,7 @@ __stub_filename_lookup:
     b      __orig_filename_lookup
     .size  __stub_filename_lookup, . - __stub_filename_lookup
 
-    // `do_filp_open` entry hook: same fast-path pre-filter as `__stub_filename_lookup`
+    // `do_filp_open` entry hook: delegates path admission to `.Lpath_prefilter`.
     .globl __stub_do_filp_open
     .type  __stub_do_filp_open,%function
     .p2align 4
@@ -597,98 +636,10 @@ __stub_do_filp_open:
     b.hs   __orig_do_filp_open
     ldr    x9, [x1]
     tbz    x9, #63, __orig_do_filp_open
-    ldrb   w11, [x9]
-    cmp    w11, #0x2f                  // '/'
-    b.eq   .Lfo_abs
-    cbz    w11, __orig_do_filp_open
-    // Relative-path pre-filter for keystore write guard:
-    // admit 'persistent*'/'perboot*' ('pe'), 'user_*' ('us'), 'keystore/...' ('ke'),
-    // 'misc/keystore/...' ('mi'), and './', '../', '.masterkey' ('.' followed by '/', '.', 'm').
-    cmp    w11, #0x70                  // 'p'
-    b.ne   .Lfo_rel_u
-    ldrb   w11, [x9, #1]
-    cbz    w11, __orig_do_filp_open
-    cmp    w11, #0x65                  // 'e'
-    b.eq   1f
-    b      __orig_do_filp_open
-.Lfo_rel_u:
-    cmp    w11, #0x75                  // 'u'
-    b.ne   .Lfo_rel_k
-    ldrb   w11, [x9, #1]
-    cbz    w11, __orig_do_filp_open
-    cmp    w11, #0x73                  // 's'
-    b.eq   1f
-    b      __orig_do_filp_open
-.Lfo_rel_k:
-    cmp    w11, #0x6b                  // 'k'
-    b.ne   .Lfo_rel_m
-    ldrb   w11, [x9, #1]
-    cbz    w11, __orig_do_filp_open
-    cmp    w11, #0x65                  // 'e'
-    b.eq   1f
-    b      __orig_do_filp_open
-.Lfo_rel_m:
-    cmp    w11, #0x6d                  // 'm'
-    b.ne   .Lfo_rel_dot
-    ldrb   w11, [x9, #1]
-    cbz    w11, __orig_do_filp_open
-    cmp    w11, #0x69                  // 'i'
-    b.eq   1f
-    b      __orig_do_filp_open
-.Lfo_rel_dot:
-    cmp    w11, #0x2e                  // '.'
-    b.ne   __orig_do_filp_open
-    ldrb   w11, [x9, #1]
-    cbz    w11, __orig_do_filp_open
-    cmp    w11, #0x2f                  // '/' -> './'
-    b.eq   1f
-    cmp    w11, #0x2e                  // '.' -> '../'
-    b.eq   1f
-    cmp    w11, #0x6d                  // 'm' -> '.masterkey'
-    b.eq   1f
-    b      __orig_do_filp_open
-.Lfo_abs:
-    // Same as `__stub_filename_lookup`: skip repeated '/', admit protected prefixes or '.',
-    // and scan remaining bytes (<= 4096) for `..` before falling through to stock.
-    mov    x10, x9
-    mov    w13, #4096
-.Lfo_skip_slash:
-    ldrb   w11, [x10], #1
-    cmp    w11, #0x2f                  // consecutive '/'
-    b.ne   .Lfo_slash_done
-    subs   w13, w13, #1
-    b.ne   .Lfo_skip_slash
-    b      1f
-.Lfo_slash_done:
-    cbz    w11, __orig_do_filp_open
-    cmp    w11, #0x70                  // 'p' /product/bin/su
-    b.eq   1f
-    cmp    w11, #0x64                  // 'd' /data/...
-    b.eq   1f
-    cmp    w11, #0x73                  // 's' /system/...
-    b.eq   1f
-    cmp    w11, #0x76                  // 'v' /vendor/bin/su
-    b.eq   1f
-    cmp    w11, #0x6f                  // 'o' /odm/bin/su
-    b.eq   1f
-    cmp    w11, #0x6d                  // 'm' /metadata/vendor-helper
-    b.eq   1f
-    cmp    w11, #0x2e                  // '.' /./ or /../
-    b.eq   1f
-    mov    w12, w11                    // prime previous byte
-.Lfo_scan:
-    ldrb   w11, [x10], #1
-    cbz    w11, __orig_do_filp_open
-    cmp    w11, #0x2e                  // '.'
-    b.ne   .Lfo_not_dot
-    cmp    w12, #0x2e                  // previous byte also '.', i.e. ".."
-    b.eq   1f
-.Lfo_not_dot:
-    subs   w13, w13, #1
-    b.eq   1f
-    mov    w12, w11
-    b      .Lfo_scan
-1:
+    adr    x11, .Lfo_pf_ret
+    b      .Lpath_prefilter
+.Lfo_pf_ret:
+    cbz    w14, __orig_do_filp_open
 
     mrs    x16, daif
     msr    daifset, #2
@@ -783,19 +734,19 @@ __orig_do_filp_open:
     .inst  0x14000000                  // b .
     .size  __orig_do_filp_open, . - __orig_do_filp_open
 
-    // `__arm64_sys_ioctl` entry hook: fast-path filters `_IOC_TYPE(cmd) == 0x09` AND the exact
-    // 12 KGSL ioctl numbers participating in ownership/perfcounter isolation; everything else
-    // (including GPU render/submit hot paths and other drivers) tail-calls stock with zero stack cost.
+    // `vfs_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)` entry hook:
+    // runs after `fdget()`, so invalid fds (`ioctl(-1, ...)`) return native `-EBADF (9)`.
+    // Fast-path filters `_IOC_TYPE(cmd) == 0x09` AND the exact 12 KGSL ioctl numbers;
+    // everything else tail-calls stock with zero stack cost.
     .globl __stub_vfs_ioctl
     .type  __stub_vfs_ioctl,%function
     .p2align 4
 __stub_vfs_ioctl:
     .inst  0xd503245f                  // bti c
-    ldr    w9, [x0, #8]                // regs->regs[1] (cmd)
-    ubfx   w10, w9, #8, #8             // _IOC_TYPE(cmd)
+    ubfx   w10, w1, #8, #8             // _IOC_TYPE(cmd)
     cmp    w10, #0x09                  // KGSL_IOC_TYPE == 0x09
     b.ne   __orig_vfs_ioctl
-    and    w10, w9, #0xff              // _IOC_NR(cmd)
+    and    w10, w1, #0xff              // _IOC_NR(cmd)
     sub    w11, w10, #0x38             // 0x38..=0x3b
     cmp    w11, #3
     b.ls   .Lvio_hit
@@ -827,11 +778,10 @@ __stub_vfs_ioctl:
     stp    x16, x18, [sp, #-16]!
     stp    x0, x1, [sp, #-16]!
     stp    x2, x3, [sp, #-16]!
-    ldr    w1, [x0, #8]                // cmd
-    ldr    x2, [x0, #16]               // arg
+    mov    w1, w1                      // zero-extend cmd
     mov    x3, x18                     // saved_x18
     adr    x4, __orig_vfs_ioctl
-    bl     rust_vfs_ioctl
+    bl     rust_vfs_ioctl              // (filp, cmd, arg, saved_x18, orig_va)
     cbz    x0, .Lvio_orig
     mov    x0, x1
     add    sp, sp, #32
@@ -858,43 +808,58 @@ __orig_vfs_ioctl:
     .inst  0x14000000                  // b .
     .size  __orig_vfs_ioctl, . - __orig_vfs_ioctl
 
-    // `__arm64_sys_clock_gettime` entry hook: skips all positive clocks (REALTIME/MONOTONIC/BOOTTIME),
-    // FD clocks, and self-process/thread CPU clocks (`pid == 0`) with zero stack frame.
-    // Only dynamic cross-PID/TID CPU clocks (`pid > 0`) enter Rust to enforce `/proc/<pid>` consistency.
+    // `__arm64_sys_clock_gettime` and `__arm64_sys_clock_getres` entry hooks:
+    // skip all positive clocks, FD clocks, and self-process/thread CPU clocks (`pid == 0`)
+    // with zero stack frame. Dynamic cross-PID/TID CPU clocks enter Rust so both syscalls
+    // stay consistent with `/proc/<pid>` hiding. Uses `ret x11` (BTI-exempt).
     .globl __stub_clock_gettime
     .type  __stub_clock_gettime,%function
     .p2align 4
 __stub_clock_gettime:
     .inst  0xd503245f                  // bti c
+    adr    x11, __orig_clock_gettime
+    b      .Lclk_common
+    .size  __stub_clock_gettime, . - __stub_clock_gettime
+
+    .globl __stub_clock_getres
+    .type  __stub_clock_getres,%function
+    .p2align 4
+__stub_clock_getres:
+    .inst  0xd503245f                  // bti c
+    adr    x11, __orig_clock_getres
+.Lclk_common:
     ldr    x9, [x0]                    // regs->regs[0] = clockid_t
-    tbz    w9, #31, __orig_clock_gettime
+    tbz    w9, #31, .Lclk_pass
     and    w10, w9, #3
     cmp    w10, #3                     // FD clock -> pass through
-    b.eq   __orig_clock_gettime
+    b.eq   .Lclk_pass
     mvn    w10, w9                     // ~which_clock
     lsr    w10, w10, #3                // target pid/tid
-    cbz    w10, __orig_clock_gettime   // pid == 0 (self) -> pass through
+    cbz    w10, .Lclk_pass             // pid == 0 (self) -> pass through
     mrs    x16, daif
     msr    daifset, #2
     stp    x29, x30, [sp, #-16]!
     mov    x29, sp
     stp    x16, x18, [sp, #-16]!
     stp    x0, x1, [sp, #-16]!
+    stp    x11, xzr, [sp, #-16]!
     mov    w0, w10
     bl     rust_clock_gettime
     cbnz   x0, .Lclk_deny
+    ldp    x11, xzr, [sp], #16
     ldp    x0, x1, [sp], #16
     ldp    x16, x18, [sp], #16
     ldp    x29, x30, [sp], #16
     msr    daif, x16
-    b      __orig_clock_gettime
+.Lclk_pass:
+    ret    x11
 .Lclk_deny:
-    add    sp, sp, #16
+    add    sp, sp, #32
     ldp    x16, x18, [sp], #16
     ldp    x29, x30, [sp], #16
     msr    daif, x16
     ret
-    .size  __stub_clock_gettime, . - __stub_clock_gettime
+    .size  __stub_clock_getres, . - __stub_clock_getres
 
     .globl __orig_clock_gettime
     .type  __orig_clock_gettime,%function
@@ -905,6 +870,16 @@ __orig_clock_gettime:
     .inst  0xd503201f                  // nop
     .inst  0x14000000                  // b .
     .size  __orig_clock_gettime, . - __orig_clock_gettime
+
+    .globl __orig_clock_getres
+    .type  __orig_clock_getres,%function
+    .p2align 4
+__orig_clock_getres:
+    .inst  0xd503245f                  // bti c
+    .inst  0xd503201f                  // nop
+    .inst  0xd503201f                  // nop
+    .inst  0x14000000                  // b .
+    .size  __orig_clock_getres, . - __orig_clock_getres
 
     // `binder_transaction` entry hook: fast-path skips replies, servicemanager (`handle == 0`),
     // and all codes outside [19, 48, 58, 67, 128]; Rust verifies OEM Parcel UTF-16 interface descriptor.

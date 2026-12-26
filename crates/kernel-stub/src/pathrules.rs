@@ -319,36 +319,31 @@ pub(crate) fn strip_proc_root(norm: &[u8]) -> &[u8] {
     text
 }
 
-#[cfg(any(target_arch = "aarch64", test))]
-#[inline(never)]
-fn matches_nul_list(s: &[u8], list: &[u8]) -> bool {
-    let mut start = 0usize;
-    let mut i = 0usize;
-    while let Some(&b) = list.get(i) {
-        if b == 0 {
-            if let Some(entry) = list.get(start..i) {
-                if s == entry {
-                    return true;
-                }
-            }
-            start = i + 1;
-        }
-        i += 1;
-    }
-    list.get(start..)
-        .is_some_and(|tail| !tail.is_empty() && s == tail)
-}
-
 /// Whether a normalized path targets any standard `su` entry path (including `/proc/<pid>/root` aliases).
 ///
-/// Uses a flat NUL-separated byte table so `.rodata` holds no relocatable pointers.
+/// Uses compile-time 32-bit FNV-1a hashes so `.rodata` holds no plaintext paths or relocatable pointers.
 #[cfg(any(target_arch = "aarch64", test))]
 #[inline(never)]
 pub(crate) fn is_su_target_path(norm: &[u8]) -> bool {
-    matches_nul_list(
-        strip_proc_root(norm),
-        b"/product/bin/su\0/system/bin/su\0/system/xbin/su\0/system/sbin/su\0/system_ext/bin/su\0/vendor/bin/su\0/vendor/xbin/su\0/odm/bin/su\0/sbin/su\0/su/bin/su\0/debug_ramdisk/su",
-    )
+    const SU_PATH_HASHES: [u32; 16] = [
+        fnv1a_32(b"/product/bin/su"),
+        fnv1a_32(b"/system/bin/su"),
+        fnv1a_32(b"/system/xbin/su"),
+        fnv1a_32(b"/system/sbin/su"),
+        fnv1a_32(b"/system_ext/bin/su"),
+        fnv1a_32(b"/vendor/bin/su"),
+        fnv1a_32(b"/vendor/xbin/su"),
+        fnv1a_32(b"/odm/bin/su"),
+        fnv1a_32(b"/sbin/su"),
+        fnv1a_32(b"/su/bin/su"),
+        fnv1a_32(b"/debug_ramdisk/su"),
+        fnv1a_32(b"/system/product/bin/su"),
+        fnv1a_32(b"/system/vendor/bin/su"),
+        fnv1a_32(b"/system/vendor/xbin/su"),
+        fnv1a_32(b"/system/odm/bin/su"),
+        fnv1a_32(b"/system/system_ext/bin/su"),
+    ];
+    SU_PATH_HASHES.contains(&fnv1a_32(strip_proc_root(norm)))
 }
 
 /// Classifies a `/data/local/tmp/...` path (already passed through `strip_proc_root`):
@@ -513,9 +508,18 @@ pub(crate) fn parse_proc_pid_path(norm: &[u8]) -> Option<u32> {
     (digits > 0 && pid > 0).then_some(pid)
 }
 
-/// Returns whether a raw Android Binder Parcel header carries an OEM vendor extension interface
-/// descriptor (Oplus/OnePlus/Realme, Nubia/RedMagic, Lenovo ZUI) while leaving standard AOSP
-/// interfaces (`IActivityManager`, `IWindowManager`, etc.) untouched.
+const fn fnv1a_32(mut bytes: &[u8]) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    while let Some((&b, rest)) = bytes.split_first() {
+        h ^= b as u32;
+        h = h.wrapping_mul(0x0100_0193);
+        bytes = rest;
+    }
+    h
+}
+
+/// Returns whether a raw Android Binder Parcel header carries one of the exact OEM vendor
+/// extension AIDL interface descriptors (matched by 32-bit FNV-1a hash, zero plaintext strings).
 #[cfg(any(target_arch = "aarch64", test))]
 #[inline(never)]
 pub(crate) fn parcel_has_oem_vendor_descriptor(buf: &[u8]) -> bool {
@@ -545,13 +549,11 @@ pub(crate) fn parcel_has_oem_vendor_descriptor(buf: &[u8]) -> bool {
             _ => return false,
         }
     };
-    if !(8..=128).contains(&char_len) {
+    if !(8..=64).contains(&char_len) {
         return false;
     }
-    let mut ascii = [0u8; 32];
-    let mut n = 0usize;
-    let take = (char_len as usize).min(ascii.len());
-    for i in 0..take {
+    let mut h: u32 = 0x811c_9dc5;
+    for i in 0..(char_len as usize) {
         let off = str_off + i * 2;
         let (Some(&lo), Some(&hi)) = (buf.get(off), buf.get(off + 1)) else {
             return false;
@@ -559,28 +561,22 @@ pub(crate) fn parcel_has_oem_vendor_descriptor(buf: &[u8]) -> bool {
         if hi != 0 {
             return false;
         }
-        if let Some(slot) = ascii.get_mut(i) {
-            *slot = lo;
-            n += 1;
-        }
+        h ^= u32::from(lo);
+        h = h.wrapping_mul(0x0100_0193);
     }
-    let s = ascii.get(..n).unwrap_or_default();
-    let list = b"android.app.IOplus\0android.view.IOplus\0com.oplus.\0cn.nubia.\0com.nubia.\0com.zui.\0android.app.IZui\0miui.security.\0vivo.app.security\0com.vivo.framework.security";
-    let mut start = 0usize;
-    let mut i = 0usize;
-    while let Some(&b) = list.get(i) {
-        if b == 0 {
-            if let Some(prefix) = list.get(start..i) {
-                if s.starts_with(prefix) {
-                    return true;
-                }
-            }
-            start = i + 1;
-        }
-        i += 1;
-    }
-    list.get(start..)
-        .is_some_and(|tail| !tail.is_empty() && s.starts_with(tail))
+    const OEM_DESCRIPTOR_HASHES: [u32; 10] = [
+        fnv1a_32(b"android.app.IOplusActivityManager"),
+        fnv1a_32(b"android.app.IOplusActivityTaskManager"),
+        fnv1a_32(b"android.view.IOplusWindowManager"),
+        fnv1a_32(b"com.oplus.app.IOplusAppSwitchObserver"),
+        fnv1a_32(b"com.oplus.os.IOplusScreenStatusListener"),
+        fnv1a_32(b"com.oplus.screenshot.IOplusLongshotController"),
+        fnv1a_32(b"cn.nubia.game.IGameModeService"),
+        fnv1a_32(b"com.zui.safecenter.ISafeCenterService"),
+        fnv1a_32(b"miui.security.ISecurityManager"),
+        fnv1a_32(b"vivo.app.security.ISecurityManager"),
+    ];
+    OEM_DESCRIPTOR_HASHES.contains(&h)
 }
 
 #[cfg(any(target_arch = "aarch64", test))]
@@ -844,6 +840,11 @@ mod tests {
             "/proc/1234/root/vendor/bin//su",
             "/vendor/xbin/su",
             "/system_ext/bin/su",
+            "/system/product/bin/su",
+            "/system/vendor/bin/su",
+            "/system/vendor/xbin/su",
+            "/system/odm/bin/su",
+            "/system/system_ext/bin/su",
             "/sbin/su",
             "/debug_ramdisk/su",
         ] {
@@ -950,25 +951,28 @@ mod tests {
             p
         };
         assert!(parcel_has_oem_vendor_descriptor(&build_parcel(
+            "android.app.IOplusActivityManager"
+        )));
+        assert!(parcel_has_oem_vendor_descriptor(&build_parcel(
             "android.app.IOplusActivityTaskManager"
         )));
         assert!(parcel_has_oem_vendor_descriptor(&build_parcel(
-            "com.oplus.atlas.IAtlasService"
+            "com.oplus.screenshot.IOplusLongshotController"
         )));
         assert!(parcel_has_oem_vendor_descriptor(&build_parcel(
-            "cn.nubia.game.IGameHelper"
+            "cn.nubia.game.IGameModeService"
         )));
         assert!(parcel_has_oem_vendor_descriptor(&build_parcel(
-            "com.zui.safecenter.ISafeService"
+            "com.zui.safecenter.ISafeCenterService"
         )));
         assert!(parcel_has_oem_vendor_descriptor(&build_parcel(
-            "miui.security.ISecurityService"
+            "miui.security.ISecurityManager"
         )));
         assert!(parcel_has_oem_vendor_descriptor(&build_parcel(
-            "vivo.app.security.ISecurityService"
+            "vivo.app.security.ISecurityManager"
         )));
-        assert!(parcel_has_oem_vendor_descriptor(&build_parcel(
-            "com.vivo.framework.security.ISec"
+        assert!(!parcel_has_oem_vendor_descriptor(&build_parcel(
+            "com.oplus.phaseprobe.Canary"
         )));
         assert!(!parcel_has_oem_vendor_descriptor(&build_parcel(
             "android.app.IActivityManager"

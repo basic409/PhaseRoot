@@ -2,12 +2,18 @@
 package com.phaseroot.manager.ui.screens.settings
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -49,6 +55,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.style.TextOverflow
@@ -91,6 +98,11 @@ fun SveSettingsScreen(
     val reducedMotion = LocalReducedMotion.current
     val bottomSpace = if (isExpandedWidth) 28.dp else 108.dp
     var pendingRiskPrompt by remember { mutableStateOf<SveRiskPrompt?>(null) }
+    val sectionAlpha by animateFloatAsState(
+        targetValue = if (status.enabled) 1f else 0.72f,
+        animationSpec = tween(if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else 220),
+        label = "sve_section_alpha",
+    )
 
     BackHandler(onBack = onBack)
 
@@ -142,15 +154,31 @@ fun SveSettingsScreen(
                 )
                 Surface(
                     shape = RoundedCornerShape(999.dp),
-                    color = colors.surface2,
+                    color = if (status.enabled) colors.primary.copy(alpha = 0.14f) else colors.surface2,
                     border = null,
                 ) {
-                    Text(
-                        text = "实验性",
-                        style = PhaseRootMonoStyle,
-                        color = colors.textSecondary,
-                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
-                    )
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        val dotColor by animateColorAsState(
+                            targetValue = if (status.enabled) colors.primary else colors.statusMuted,
+                            animationSpec = tween(if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else 200),
+                            label = "sve_header_dot",
+                        )
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(dotColor),
+                        )
+                        Text(
+                            text = "EL1",
+                            style = PhaseRootMonoStyle,
+                            color = if (status.enabled) colors.primary else colors.textSecondary,
+                        )
+                    }
                 }
             }
         }
@@ -170,7 +198,7 @@ fun SveSettingsScreen(
                     SveSectionCard(title = "运行状态") {
                         SveToggleRow(
                             title = "启用 SVE",
-                            subtitle = "按 UID 启用内核态与框架层隔离策略，目标应用在「授权」页配置。",
+                            subtitle = "按 UID 启用 EL1 钩子与框架隔离",
                             checked = status.enabled,
                             isBusy = isBusy,
                             onCheckedChange = { want ->
@@ -181,31 +209,32 @@ fun SveSettingsScreen(
                                 }
                             },
                         )
-                        Spacer(modifier = Modifier.height(10.dp))
+                        Spacer(modifier = Modifier.height(12.dp))
                         val modeLabel = if (status.decoySu) "TABLE_VIEW" else "TABLE_TREE"
-                        val statusText = when {
-                            isBusy -> "正在同步 SVE 运行时状态..."
-                            status.enabled && status.runtimeUids.size != status.uids.size ->
-                                "已启用 · $modeLabel · 内核 ${status.runtimeUids.size}/${status.uids.size}（容量 ${status.tableCapacity}） · 残留 ${status.staleArtifacts}"
-                            status.enabled ->
-                                "已启用 · $modeLabel · 生效 UID ${status.runtimeUids.size}/${status.tableCapacity} · 残留 ${status.staleArtifacts}"
-                            else ->
-                                "未启用 · $modeLabel · 表容量 ${status.tableCapacity} · 残留 ${status.staleArtifacts}"
+                        val uidText = if (status.enabled && status.runtimeUids.size != status.uids.size) {
+                            "UID ${status.runtimeUids.size}/${status.uids.size}"
+                        } else {
+                            "UID ${status.runtimeUids.size}/${status.tableCapacity}"
                         }
-                        val statusColor by animateColorAsState(
-                            targetValue = if (status.enabled) colors.primary else colors.textSecondary,
-                            animationSpec = tween(if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else 180),
-                            label = "sve_sub_status_color",
-                        )
-                        Crossfade(
-                            targetState = statusText,
-                            animationSpec = tween(if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else 200),
-                            label = "sve_sub_status_text",
-                        ) { text ->
-                            Text(
-                                text = text,
-                                style = PhaseRootMonoStyle,
-                                color = statusColor,
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            SveMetricChip(
+                                text = if (isBusy) "同步中…" else modeLabel,
+                                active = status.enabled,
+                                modifier = Modifier.weight(1f),
+                            )
+                            SveMetricChip(
+                                text = uidText,
+                                active = status.enabled && status.runtimeUids.isNotEmpty(),
+                                modifier = Modifier.weight(1f),
+                            )
+                            SveMetricChip(
+                                text = "残留 ${status.staleArtifacts}",
+                                active = status.staleArtifacts > 0,
+                                isWarning = status.staleArtifacts > 0,
+                                modifier = Modifier.weight(0.85f),
                             )
                         }
                     }
@@ -214,41 +243,48 @@ fun SveSettingsScreen(
 
             item(key = "sve_kernel_isolation") {
                 StaggeredEntrance(index = 1, animate = true) {
-                    SveSectionCard(title = "内核态隔离 (EL1)") {
-                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text(
-                                text = "VFS 路径拦截（常驻）",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = colors.textPrimary,
-                            )
-                            Text(
-                                text = "拦截受隔离 UID 对管理树、内部临时文件及 /proc/<pid>/root 路径别名的访问。",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = colors.textSecondary,
-                            )
+                    SveSectionCard(
+                        title = "EL1 内核态",
+                        modifier = Modifier.graphicsLayer { alpha = sectionAlpha },
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "VFS 与 dirfd 拦截",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = colors.textPrimary,
+                                )
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = "归一化绝对路径、dirfd 相对路径与 /proc/*/root 别名",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.textSecondary,
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = colors.surface2,
+                                border = null,
+                            ) {
+                                Text(
+                                    text = "常驻",
+                                    style = PhaseRootMonoStyle,
+                                    color = colors.textSecondary,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                )
+                            }
                         }
                         Spacer(modifier = Modifier.height(12.dp))
                         HorizontalDivider(color = colors.outlineSubtle, thickness = 1.dp)
                         Spacer(modifier = Modifier.height(12.dp))
                         SveToggleRow(
-                            title = "TABLE_VIEW 兼容模式",
-                            subtitle = "启用独立虚拟视图表（默认关闭）；关闭时仅运行 TABLE_TREE 并清理历史视图文件。",
-                            checked = status.decoySu,
-                            isBusy = isBusy,
-                            onCheckedChange = { want ->
-                                if (want && !status.decoySu) {
-                                    pendingRiskPrompt = SveRiskPrompt.TABLE_VIEW
-                                } else {
-                                    onToggleDecoySu(want)
-                                }
-                            },
-                        )
-                        Spacer(modifier = Modifier.height(12.dp))
-                        HorizontalDivider(color = colors.outlineSubtle, thickness = 1.dp)
-                        Spacer(modifier = Modifier.height(12.dp))
-                        SveToggleRow(
-                            title = "KGSL ioctl / sysfs 隔离",
-                            subtitle = "按 32 位精确命令校验 DrawContext / Timeline 所有权与性能计数器访问，并限制 GPU sysfs 负载节点，旁路渲染提交热路径。",
+                            title = "KGSL 隔离",
+                            subtitle = "vfs_ioctl 精确命令校验与 sysfs 负载节点限制",
                             checked = status.kgslIsolation,
                             isBusy = isBusy,
                             onCheckedChange = onToggleKgslIsolation,
@@ -257,8 +293,8 @@ fun SveSettingsScreen(
                         HorizontalDivider(color = colors.outlineSubtle, thickness = 1.dp)
                         Spacer(modifier = Modifier.height(12.dp))
                         SveToggleRow(
-                            title = "PID 时钟与 procfs 一致性",
-                            subtitle = "对受保护进程同步拦截跨 PID 的 clock_gettime 与 /proc/<pid>（当前受保护 PID：${status.hiddenPidCount}），保持系统进程与自身线程时钟透传。",
+                            title = "PID 时钟一致",
+                            subtitle = "同步约束 /proc/<pid> 与 clock_gettime / getres（受保护 ${status.hiddenPidCount}）",
                             checked = status.pidClockIsolation,
                             isBusy = isBusy,
                             onCheckedChange = onTogglePidClockIsolation,
@@ -267,8 +303,8 @@ fun SveSettingsScreen(
                         HorizontalDivider(color = colors.outlineSubtle, thickness = 1.dp)
                         Spacer(modifier = Modifier.height(12.dp))
                         SveToggleRow(
-                            title = "OEM 私有 Binder 接口过滤",
-                            subtitle = "解析 Parcel UTF-16 接口描述符，仅过滤厂商私有扩展服务调用，透传标准 AOSP 系统服务（默认关闭）。",
+                            title = "OEM Binder 过滤",
+                            subtitle = "精准匹配厂商私有 AIDL 描述符，透传 AOSP 服务",
                             checked = status.oemBinderGuard,
                             isBusy = isBusy,
                             onCheckedChange = { want ->
@@ -279,16 +315,35 @@ fun SveSettingsScreen(
                                 }
                             },
                         )
+                        Spacer(modifier = Modifier.height(12.dp))
+                        HorizontalDivider(color = colors.outlineSubtle, thickness = 1.dp)
+                        Spacer(modifier = Modifier.height(12.dp))
+                        SveToggleRow(
+                            title = "TABLE_VIEW 视图表",
+                            subtitle = "暴露虚拟 su 与视图树；默认关闭以保持原生语义",
+                            checked = status.decoySu,
+                            isBusy = isBusy,
+                            onCheckedChange = { want ->
+                                if (want && !status.decoySu) {
+                                    pendingRiskPrompt = SveRiskPrompt.TABLE_VIEW
+                                } else {
+                                    onToggleDecoySu(want)
+                                }
+                            },
+                        )
                     }
                 }
             }
 
             item(key = "sve_framework_isolation") {
                 StaggeredEntrance(index = 2, animate = true) {
-                    SveSectionCard(title = "框架层约束") {
+                    SveSectionCard(
+                        title = "框架层",
+                        modifier = Modifier.graphicsLayer { alpha = sectionAlpha },
+                    ) {
                         SveToggleRow(
-                            title = "AppOps 策略收紧",
-                            subtitle = "仅对已授权敏感项写入 deny，保留原生 default / deny / ignore 状态，避免冗余策略覆写。",
+                            title = "AppOps 静默收紧",
+                            subtitle = "已授权项置为 ignore，不覆写原生 default / ignore",
                             checked = status.appopsConfinement,
                             isBusy = isBusy,
                             onCheckedChange = onToggleAppops,
@@ -297,8 +352,8 @@ fun SveSettingsScreen(
                         HorizontalDivider(color = colors.outlineSubtle, thickness = 1.dp)
                         Spacer(modifier = Modifier.height(12.dp))
                         SveToggleRow(
-                            title = "Secure Settings 组件清理",
-                            subtitle = "从无障碍与通知监听组件列表中剔除目标包名；列表为空时执行 delete 恢复原生 null。",
+                            title = "观察组件清理",
+                            subtitle = "从无障碍与通知监听移除目标，空值恢复 null",
                             checked = status.observationSettings,
                             isBusy = isBusy,
                             onCheckedChange = onToggleObservationSettings,
@@ -393,22 +448,21 @@ fun SveSettingsScreen(
     pendingRiskPrompt?.let { prompt ->
         val (title, body, onConfirm) = when (prompt) {
             SveRiskPrompt.MASTER -> Triple(
-                "启用实验性功能：SVE",
-                "SVE 处于实验性阶段，开启后可能产生以下风险：\n\n" +
-                    "• 不同 GKI 内核版本与 OEM 固件上的钩子行为可能存在差异，偶发导致目标应用异常、闪退或性能波动；\n" +
-                    "• AppOps 策略收紧与 Secure Settings 清理会改变受隔离应用的权限与组件状态，可能导致录屏、无障碍或存储功能受限；\n" +
-                    "• TABLE_VIEW 兼容模式与 OEM 私有 Binder 过滤会扩大拦截面，非必要建议保持关闭。\n\n" +
-                    "如遇异常可随时关闭总开关，或通过「同步内核表」「清理残留」恢复。",
+                "启用 SVE",
+                "• 不同 GKI/OEM 内核钩子行为可能存在差异，异常时可随时关闭恢复。\n" +
+                    "• AppOps 与组件清理将收紧目标应用权限，不影响未选中应用。",
                 { onToggleEnabled(true) },
             )
             SveRiskPrompt.TABLE_VIEW -> Triple(
-                "开启 TABLE_VIEW 兼容模式",
-                "开启后将在 /data/local/tmp 下释放 .pr_sve 与虚拟视图目录，增加本地文件系统表面；如无需旧视图兼容，建议保持关闭并使用默认 TABLE_TREE 模式。",
+                "开启 TABLE_VIEW",
+                "• 将释放 .pr_sve 与虚拟视图目录，增加本地可见文件表面。\n" +
+                    "• 无兼容需求建议保持关闭（默认 TABLE_TREE）。",
                 { onToggleDecoySu(true) },
             )
             SveRiskPrompt.OEM_BINDER -> Triple(
-                "开启 OEM 私有 Binder 接口过滤",
-                "该选项将在 binder_transaction 中按 Parcel 描述符过滤厂商私有扩展接口；在部分定制 ROM 版本上可能影响系统特性或引发目标应用 Binder 调用异常。",
+                "开启 OEM Binder 过滤",
+                "• 仅拦截白名单内厂商私有 AIDL 接口描述符，透传标准 AOSP 服务。\n" +
+                    "• 部分定制 ROM 依赖对应私有接口，异常时关闭即可。",
                 { onToggleOemBinderGuard(true) },
             )
         }
@@ -451,12 +505,76 @@ fun SveSettingsScreen(
 }
 
 @Composable
+private fun SveMetricChip(
+    text: String,
+    active: Boolean,
+    isWarning: Boolean = false,
+    modifier: Modifier = Modifier,
+) {
+    val colors = PhaseRootThemeTokens.colors
+    val reducedMotion = LocalReducedMotion.current
+    val bg by animateColorAsState(
+        targetValue = when {
+            isWarning -> colors.statusDegraded.copy(alpha = 0.14f)
+            active -> colors.primary.copy(alpha = 0.12f)
+            else -> colors.surface2
+        },
+        animationSpec = tween(if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else 200),
+        label = "sve_chip_bg",
+    )
+    val fg by animateColorAsState(
+        targetValue = when {
+            isWarning -> colors.statusDegraded
+            active -> colors.primary
+            else -> colors.textSecondary
+        },
+        animationSpec = tween(if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else 200),
+        label = "sve_chip_fg",
+    )
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(10.dp),
+        color = bg,
+        border = null,
+    ) {
+        Box(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            AnimatedContent(
+                targetState = text,
+                transitionSpec = {
+                    if (reducedMotion) {
+                        fadeIn(tween(MotionSpecs.REDUCED_FADE_MS)) togetherWith
+                            fadeOut(tween(MotionSpecs.REDUCED_FADE_MS))
+                    } else {
+                        (fadeIn(MotionSpecs.standardTween(160)) + scaleIn(MotionSpecs.standardTween(160), 0.94f)) togetherWith
+                            (fadeOut(MotionSpecs.fastExitTween(120)) + scaleOut(MotionSpecs.fastExitTween(120), 0.94f))
+                    }
+                },
+                label = "sve_chip_text",
+            ) { label ->
+                Text(
+                    text = label,
+                    style = PhaseRootMonoStyle,
+                    color = fg,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun SveSectionCard(
     title: String,
+    modifier: Modifier = Modifier,
     content: @Composable () -> Unit,
 ) {
     val colors = PhaseRootThemeTokens.colors
-    Column(modifier = Modifier.fillMaxWidth()) {
+    val reducedMotion = LocalReducedMotion.current
+    Column(modifier = modifier.fillMaxWidth()) {
         Text(
             text = title,
             style = MaterialTheme.typography.labelMedium,
@@ -468,7 +586,13 @@ private fun SveSectionCard(
             shape = RoundedCornerShape(18.dp),
             contentPadding = PaddingValues(16.dp),
         ) {
-            Column(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .then(
+                        if (reducedMotion) Modifier else Modifier.animateContentSize(MotionSpecs.SheetContentSpring),
+                    ),
+            ) {
                 content()
             }
         }

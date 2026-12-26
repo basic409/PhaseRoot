@@ -188,6 +188,9 @@ pub fn assemble(
         (SymSlot::ArchCopyToUser, "__arch_copy_to_user"),
         (SymSlot::ModuleBlacklist, "module_blacklist"),
         (SymSlot::InitTask, "init_task"),
+        (SymSlot::FilePath, "file_path"),
+        (SymSlot::FgetRaw, "fget_raw"),
+        (SymSlot::Fput, "fput"),
     ];
     for (slot, name) in SYM_NAMES {
         let v = resolve_core_symbol(ks, name).unwrap_or(0);
