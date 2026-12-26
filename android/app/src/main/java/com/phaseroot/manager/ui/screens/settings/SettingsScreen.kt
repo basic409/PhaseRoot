@@ -275,7 +275,7 @@ fun SettingsScreen(
                     )
                     Column(modifier = Modifier.fillMaxWidth()) {
                         Text(
-                            text = "隔离与视图",
+                            text = "SVE",
                             style = MaterialTheme.typography.labelMedium,
                             color = colors.textSecondary,
                             modifier = Modifier.padding(start = 4.dp, bottom = 8.dp),
@@ -317,18 +317,21 @@ fun SettingsScreen(
                                 }
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = "SVE 隔离设置",
+                                        text = "SVE 设置",
                                         style = MaterialTheme.typography.titleSmall,
                                         color = colors.textPrimary,
                                     )
                                     Spacer(modifier = Modifier.height(2.dp))
-                                    val modeText = if (state.sveStatus.decoySu) "仿真视图" else "隐私隔离"
                                     val statusText = when {
-                                        state.isSveBusy -> "正在切换 SVE..."
+                                        state.isSveBusy -> "正在同步 SVE..."
+                                        state.sveStatus.enabled && state.sveStatus.decoySu && state.sveStatus.runtimeUids.size != state.sveStatus.uids.size ->
+                                            "已启用 · Decoy SU · 内核 ${state.sveStatus.runtimeUids.size}/${state.sveStatus.uids.size}"
+                                        state.sveStatus.enabled && state.sveStatus.decoySu ->
+                                            "已启用 · Decoy SU · 生效 ${state.sveStatus.runtimeUids.size} 个应用"
                                         state.sveStatus.enabled && state.sveStatus.runtimeUids.size != state.sveStatus.uids.size ->
-                                            "已启用 · $modeText · 内核 ${state.sveStatus.runtimeUids.size}/${state.sveStatus.uids.size}"
-                                        state.sveStatus.enabled -> "已启用 · $modeText · 生效应用 ${state.sveStatus.runtimeUids.size} 个"
-                                        else -> "未启用 · 点击配置独立隔离策略"
+                                            "已启用 · 内核 ${state.sveStatus.runtimeUids.size}/${state.sveStatus.uids.size}"
+                                        state.sveStatus.enabled -> "已启用 · 生效 ${state.sveStatus.runtimeUids.size} 个应用"
+                                        else -> "未启用 · 点此配置 SVE 选项"
                                     }
                                     val statusColor by animateColorAsState(
                                         targetValue = if (state.sveStatus.enabled) MaterialTheme.colorScheme.primary else colors.textSecondary,
@@ -351,7 +354,7 @@ fun SettingsScreen(
                                 }
                                 Icon(
                                     imageVector = Icons.Rounded.ChevronRight,
-                                    contentDescription = "进入 SVE 隔离设置",
+                                    contentDescription = "进入 SVE 设置",
                                     tint = colors.textSecondary,
                                     modifier = Modifier.size(20.dp),
                                 )

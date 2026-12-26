@@ -118,7 +118,7 @@ fun SveSettingsScreen(
                 }
             }
             Text(
-                text = "SVE 隔离设置",
+                text = "SVE 设置",
                 style = MaterialTheme.typography.headlineSmall,
                 color = colors.textPrimary,
                 maxLines = 1,
@@ -138,22 +138,22 @@ fun SveSettingsScreen(
         ) {
             item(key = "sve_master") {
                 StaggeredEntrance(index = 0, animate = true) {
-                    SveSectionCard(title = "总控与状态") {
+                    SveSectionCard(title = "SVE 状态") {
                         SveToggleRow(
-                            title = "启用 SVE 隔离",
-                            subtitle = "Subject View Emulation，按 UID 为未授权应用提供独立隔离视图。",
+                            title = "启用 SVE",
+                            subtitle = "按 UID 对未授权 App 生效，可在「授权」页勾选目标应用。",
                             checked = status.enabled,
                             isBusy = isBusy,
                             onCheckedChange = onToggleEnabled,
                         )
                         Spacer(modifier = Modifier.height(10.dp))
-                        val modeLabel = if (status.decoySu) "仿真视图 (decoy_view)" else "隐私隔离 (privacy_confine)"
+                        val modeLabel = if (status.decoySu) "Decoy SU" else "默认模式"
                         val statusText = when {
-                            isBusy -> "正在应用 SVE 策略..."
+                            isBusy -> "正在同步 SVE 配置..."
                             status.enabled && status.runtimeUids.size != status.uids.size ->
                                 "已启用 · $modeLabel · 内核 ${status.runtimeUids.size}/${status.uids.size} · 残留 ${status.staleArtifacts}"
                             status.enabled ->
-                                "已启用 · $modeLabel · 生效应用 ${status.runtimeUids.size} 个 · 残留 ${status.staleArtifacts}"
+                                "已启用 · $modeLabel · 生效 ${status.runtimeUids.size} 个应用 · 残留 ${status.staleArtifacts}"
                             else ->
                                 "未启用 · $modeLabel · 残留 ${status.staleArtifacts}"
                         }
@@ -179,15 +179,15 @@ fun SveSettingsScreen(
 
             item(key = "sve_kernel_isolation") {
                 StaggeredEntrance(index = 1, animate = true) {
-                    SveSectionCard(title = "内核与路径隔离") {
+                    SveSectionCard(title = "内核层") {
                         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(
-                                text = "管理树与路径别名隔离（常驻）",
+                                text = "VFS 路径拦截（常驻）",
                                 style = MaterialTheme.typography.titleSmall,
                                 color = colors.textPrimary,
                             )
                             Text(
-                                text = "内核态统一拦截 /data/adb、/data/local/tmp 内部产物及 /proc/.../root 路径别名。默认不修改 /proc PID 列表与 clock_gettime，避免跨接口语义不一致。",
+                                text = "内核态拦截 /data/adb、/data/local/tmp 内部文件及 /proc/.../root 路径别名。",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = colors.textSecondary,
                             )
@@ -196,8 +196,8 @@ fun SveSettingsScreen(
                         HorizontalDivider(color = colors.outlineSubtle, thickness = 1.dp)
                         Spacer(modifier = Modifier.height(12.dp))
                         SveToggleRow(
-                            title = "仿真入口模式（默认关闭）",
-                            subtitle = "关闭时不创建 .pr_sve 与视图目录，仅使用零文件残留的 TABLE_TREE 隔离；关闭后自动清理历史文件。",
+                            title = "Decoy SU 兼容模式",
+                            subtitle = "默认关闭，不创建 .pr_sve 与虚拟目录；关闭后自动清理历史文件。",
                             checked = status.decoySu,
                             isBusy = isBusy,
                             onCheckedChange = onToggleDecoySu,
@@ -206,8 +206,8 @@ fun SveSettingsScreen(
                         HorizontalDivider(color = colors.outlineSubtle, thickness = 1.dp)
                         Spacer(modifier = Modifier.height(12.dp))
                         SveToggleRow(
-                            title = "KGSL 跨进程 GPU 隔离",
-                            subtitle = "精确匹配 KGSL 32 位 ioctl 命令与 sysfs 负载节点，仅对受隔离应用拦截跨进程上下文/时间线探测与性能计数器，跳过渲染热路径避免驱动冲突。",
+                            title = "KGSL GPU 隔离",
+                            subtitle = "精确匹配 KGSL ioctl 与 sysfs 负载节点，拦住跨进程上下文/Timeline 探测和性能计数器读取，不碰渲染热路径。",
                             checked = status.kgslIsolation,
                             isBusy = isBusy,
                             onCheckedChange = onToggleKgslIsolation,
@@ -216,8 +216,8 @@ fun SveSettingsScreen(
                         HorizontalDivider(color = colors.outlineSubtle, thickness = 1.dp)
                         Spacer(modifier = Modifier.height(12.dp))
                         SveToggleRow(
-                            title = "进程 CPU 时钟与 /proc 一致隔离",
-                            subtitle = "对常驻守护与模块进程统一拦截跨 PID clock_gettime 与 /proc/<pid> 访问（当前受保护 PID：${status.hiddenPidCount}），不干预系统进程与自身线程时钟。",
+                            title = "PID CPU 时钟同步隐藏",
+                            subtitle = "对受保护进程同步拦截跨 PID 的 clock_gettime 与 /proc/<pid>（当前保护 ${status.hiddenPidCount} 个 PID），不影响系统进程和 App 自身线程。",
                             checked = status.pidClockIsolation,
                             isBusy = isBusy,
                             onCheckedChange = onTogglePidClockIsolation,
@@ -226,8 +226,8 @@ fun SveSettingsScreen(
                         HorizontalDivider(color = colors.outlineSubtle, thickness = 1.dp)
                         Spacer(modifier = Modifier.height(12.dp))
                         SveToggleRow(
-                            title = "定制 ROM 图形层 Binder 隔离（默认关闭）",
-                            subtitle = "基于 Parcel UTF-16 接口描述符校验，仅过滤欧加、努比亚与联想 ZUI 扩展接口，不拦截 AOSP 标准系统服务。",
+                            title = "OEM Binder 扩展过滤",
+                            subtitle = "按 Parcel 接口描述符过滤欧加 / 努比亚 / ZUI 私有扩展接口，不碰 AOSP 标准服务，默认关闭。",
                             checked = status.oemBinderGuard,
                             isBusy = isBusy,
                             onCheckedChange = onToggleOemBinderGuard,
@@ -238,10 +238,10 @@ fun SveSettingsScreen(
 
             item(key = "sve_framework_isolation") {
                 StaggeredEntrance(index = 2, animate = true) {
-                    SveSectionCard(title = "框架观测隔离") {
+                    SveSectionCard(title = "系统框架层") {
                         SveToggleRow(
-                            title = "AppOps 跨应用权限收紧",
-                            subtitle = "仅收紧已授权项，跳过原生 default/deny/ignore 状态，避免写入多余的覆盖记录。",
+                            title = "AppOps 权限收紧",
+                            subtitle = "只收紧已放行的敏感项，原生 default / deny / ignore 保持不动，不留多余覆盖记录。",
                             checked = status.appopsConfinement,
                             isBusy = isBusy,
                             onCheckedChange = onToggleAppops,
@@ -250,8 +250,8 @@ fun SveSettingsScreen(
                         HorizontalDivider(color = colors.outlineSubtle, thickness = 1.dp)
                         Spacer(modifier = Modifier.height(12.dp))
                         SveToggleRow(
-                            title = "辅助功能与通知监听清理",
-                            subtitle = "从安全设置列表中移除受隔离应用组件；列表清空时直接删除设置键恢复原生 null。",
+                            title = "无障碍与通知监听清理",
+                            subtitle = "把名单内的 App 从安全设置移除；列表清空时直接 delete 恢复原生 null。",
                             checked = status.observationSettings,
                             isBusy = isBusy,
                             onCheckedChange = onToggleObservationSettings,
@@ -262,7 +262,7 @@ fun SveSettingsScreen(
 
             item(key = "sve_maintenance") {
                 StaggeredEntrance(index = 3, animate = true) {
-                    SveSectionCard(title = "应用名单与维护") {
+                    SveSectionCard(title = "名单与维护") {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
@@ -270,13 +270,13 @@ fun SveSettingsScreen(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "隔离应用名单",
+                                    text = "SVE 名单",
                                     style = MaterialTheme.typography.titleSmall,
                                     color = colors.textPrimary,
                                 )
                                 Spacer(modifier = Modifier.height(2.dp))
                                 Text(
-                                    text = "已配置 ${status.uids.size} 个应用 · 内核生效 ${status.runtimeUids.size} 个",
+                                    text = "已配置 ${status.uids.size} 个 · 内核生效 ${status.runtimeUids.size} 个",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = colors.textSecondary,
                                 )
@@ -290,7 +290,7 @@ fun SveSettingsScreen(
                                     .height(36.dp)
                                     .pressScale(),
                             ) {
-                                Text("管理应用", style = MaterialTheme.typography.labelMedium)
+                                Text("去配置", style = MaterialTheme.typography.labelMedium)
                             }
                         }
                         Spacer(modifier = Modifier.height(12.dp))
@@ -311,7 +311,7 @@ fun SveSettingsScreen(
                                 border = BorderStroke(1.dp, colors.outlineSubtle),
                             ) {
                                 Text(
-                                    text = "对齐内核状态",
+                                    text = "同步内核状态",
                                     style = MaterialTheme.typography.labelMedium,
                                     maxLines = 1,
                                     softWrap = false,
@@ -329,7 +329,7 @@ fun SveSettingsScreen(
                                 border = BorderStroke(1.dp, colors.outlineSubtle),
                             ) {
                                 Text(
-                                    text = if (status.staleArtifacts > 0) "清理残留 (${status.staleArtifacts})" else "清理残留产物",
+                                    text = if (status.staleArtifacts > 0) "清理残留 (${status.staleArtifacts})" else "清理残留",
                                     style = MaterialTheme.typography.labelMedium,
                                     maxLines = 1,
                                     softWrap = false,

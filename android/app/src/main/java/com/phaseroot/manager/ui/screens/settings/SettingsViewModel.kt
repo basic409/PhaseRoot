@@ -229,7 +229,7 @@ class SettingsViewModel(
                     it.copy(
                         isSveBusy = false,
                         sveStatus = res.data,
-                        snackbarMessage = "SVE 策略已更新",
+                        snackbarMessage = "SVE 配置已更新",
                     )
                 }
                 is BridgeResult.Error -> _uiState.update {
@@ -252,9 +252,9 @@ class SettingsViewModel(
                         isSveBusy = false,
                         sveStatus = res.data,
                         snackbarMessage = if (res.data.staleArtifacts == 0) {
-                            "临时残留产物已清理完成"
+                            "残留文件已清理"
                         } else {
-                            "仍有 ${res.data.staleArtifacts} 项残留产物未清理"
+                            "仍有 ${res.data.staleArtifacts} 项残留未清理"
                         },
                     )
                 }
@@ -277,7 +277,7 @@ class SettingsViewModel(
                     it.copy(
                         isSveBusy = false,
                         sveStatus = res.data,
-                        snackbarMessage = "内核生效 ${res.data.runtimeUids.size} / 已配置 ${res.data.uids.size} 个应用",
+                        snackbarMessage = "内核状态已同步（生效 ${res.data.runtimeUids.size}/${res.data.uids.size}）",
                     )
                 }
                 is BridgeResult.Error -> _uiState.update {
