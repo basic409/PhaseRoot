@@ -508,6 +508,7 @@ pub(crate) fn parse_proc_pid_path(norm: &[u8]) -> Option<u32> {
     (digits > 0 && pid > 0).then_some(pid)
 }
 
+#[cfg(any(target_arch = "aarch64", test))]
 const fn fnv1a_32(mut bytes: &[u8]) -> u32 {
     let mut h: u32 = 0x811c_9dc5;
     while let Some((&b, rest)) = bytes.split_first() {
