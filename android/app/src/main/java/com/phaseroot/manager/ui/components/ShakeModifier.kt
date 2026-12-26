@@ -60,7 +60,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithCache
-import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -459,22 +458,14 @@ fun PhaseRootInputField(
             modifier = Modifier.padding(start = 2.dp, bottom = 6.dp),
         )
 
+        val borderWidth = if (isFocused || errorText != null) 1.5.dp else 1.dp
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(min = 44.dp)
                 .clip(InputFieldShape)
-                .background(if (colors.isDark) colors.surface2 else colors.surface1)
-                .drawWithContent {
-                    drawContent()
-                    val strokePx = (if (isFocused || errorText != null) 1.5.dp else 1.dp).toPx()
-                    val r = 8.dp.toPx()
-                    drawRoundRect(
-                        color = borderColorState.value,
-                        cornerRadius = CornerRadius(r, r),
-                        style = Stroke(width = strokePx),
-                    )
-                }
+                .background(if (colors.isDark) colors.surface2 else colors.surface1, InputFieldShape)
+                .border(borderWidth, borderColorState.value, InputFieldShape)
                 .padding(start = 14.dp, end = if (trailingContent != null) 4.dp else 14.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -541,22 +532,14 @@ fun PhaseRootSearchBar(
         label = "search_border_color",
     )
 
+    val borderWidth = if (isFocused) 1.5.dp else 1.dp
     Row(
         modifier = modifier
             .fillMaxWidth()
             .height(42.dp)
             .clip(SearchBarShape)
-            .background(colors.surface1)
-            .drawWithContent {
-                drawContent()
-                val strokePx = (if (isFocused) 1.5.dp else 1.dp).toPx()
-                val r = 8.dp.toPx()
-                drawRoundRect(
-                    color = borderColorState.value,
-                    cornerRadius = CornerRadius(r, r),
-                    style = Stroke(width = strokePx),
-                )
-            }
+            .background(colors.surface1, SearchBarShape)
+            .border(borderWidth, borderColorState.value, SearchBarShape)
             .padding(start = 14.dp, end = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {

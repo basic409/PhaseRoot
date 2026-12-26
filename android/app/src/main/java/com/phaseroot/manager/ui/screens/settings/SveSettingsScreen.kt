@@ -30,6 +30,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -37,9 +39,12 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -57,6 +62,12 @@ import com.phaseroot.manager.ui.motion.LocalReducedMotion
 import com.phaseroot.manager.ui.motion.MotionSpecs
 import com.phaseroot.manager.ui.theme.PhaseRootMonoStyle
 import com.phaseroot.manager.ui.theme.PhaseRootThemeTokens
+
+private enum class SveRiskPrompt {
+    MASTER,
+    TABLE_VIEW,
+    OEM_BINDER,
+}
 
 @Composable
 fun SveSettingsScreen(
@@ -79,6 +90,7 @@ fun SveSettingsScreen(
     val colors = PhaseRootThemeTokens.colors
     val reducedMotion = LocalReducedMotion.current
     val bottomSpace = if (isExpandedWidth) 28.dp else 108.dp
+    var pendingRiskPrompt by remember { mutableStateOf<SveRiskPrompt?>(null) }
 
     BackHandler(onBack = onBack)
 
@@ -117,13 +129,30 @@ fun SveSettingsScreen(
                     )
                 }
             }
-            Text(
-                text = "SVE 配置",
-                style = MaterialTheme.typography.headlineSmall,
-                color = colors.textPrimary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = "SVE 配置",
+                    style = MaterialTheme.typography.headlineSmall,
+                    color = colors.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = colors.surface2,
+                    border = null,
+                ) {
+                    Text(
+                        text = "实验性",
+                        style = PhaseRootMonoStyle,
+                        color = colors.textSecondary,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                    )
+                }
+            }
         }
 
         LazyColumn(
@@ -144,7 +173,13 @@ fun SveSettingsScreen(
                             subtitle = "按 UID 启用内核态与框架层隔离策略，目标应用在「授权」页配置。",
                             checked = status.enabled,
                             isBusy = isBusy,
-                            onCheckedChange = onToggleEnabled,
+                            onCheckedChange = { want ->
+                                if (want && !status.enabled) {
+                                    pendingRiskPrompt = SveRiskPrompt.MASTER
+                                } else {
+                                    onToggleEnabled(want)
+                                }
+                            },
                         )
                         Spacer(modifier = Modifier.height(10.dp))
                         val modeLabel = if (status.decoySu) "TABLE_VIEW" else "TABLE_TREE"
@@ -200,7 +235,13 @@ fun SveSettingsScreen(
                             subtitle = "启用独立虚拟视图表（默认关闭）；关闭时仅运行 TABLE_TREE 并清理历史视图文件。",
                             checked = status.decoySu,
                             isBusy = isBusy,
-                            onCheckedChange = onToggleDecoySu,
+                            onCheckedChange = { want ->
+                                if (want && !status.decoySu) {
+                                    pendingRiskPrompt = SveRiskPrompt.TABLE_VIEW
+                                } else {
+                                    onToggleDecoySu(want)
+                                }
+                            },
                         )
                         Spacer(modifier = Modifier.height(12.dp))
                         HorizontalDivider(color = colors.outlineSubtle, thickness = 1.dp)
@@ -230,7 +271,13 @@ fun SveSettingsScreen(
                             subtitle = "解析 Parcel UTF-16 接口描述符，仅过滤厂商私有扩展服务调用，透传标准 AOSP 系统服务（默认关闭）。",
                             checked = status.oemBinderGuard,
                             isBusy = isBusy,
-                            onCheckedChange = onToggleOemBinderGuard,
+                            onCheckedChange = { want ->
+                                if (want && !status.oemBinderGuard) {
+                                    pendingRiskPrompt = SveRiskPrompt.OEM_BINDER
+                                } else {
+                                    onToggleOemBinderGuard(want)
+                                }
+                            },
                         )
                     }
                 }
@@ -341,6 +388,65 @@ fun SveSettingsScreen(
                 }
             }
         }
+    }
+
+    pendingRiskPrompt?.let { prompt ->
+        val (title, body, onConfirm) = when (prompt) {
+            SveRiskPrompt.MASTER -> Triple(
+                "启用实验性功能：SVE",
+                "SVE 处于实验性阶段，开启后可能产生以下风险：\n\n" +
+                    "• 不同 GKI 内核版本与 OEM 固件上的钩子行为可能存在差异，偶发导致目标应用异常、闪退或性能波动；\n" +
+                    "• AppOps 策略收紧与 Secure Settings 清理会改变受隔离应用的权限与组件状态，可能导致录屏、无障碍或存储功能受限；\n" +
+                    "• TABLE_VIEW 兼容模式与 OEM 私有 Binder 过滤会扩大拦截面，非必要建议保持关闭。\n\n" +
+                    "如遇异常可随时关闭总开关，或通过「同步内核表」「清理残留」恢复。",
+                { onToggleEnabled(true) },
+            )
+            SveRiskPrompt.TABLE_VIEW -> Triple(
+                "开启 TABLE_VIEW 兼容模式",
+                "开启后将在 /data/local/tmp 下释放 .pr_sve 与虚拟视图目录，增加本地文件系统表面；如无需旧视图兼容，建议保持关闭并使用默认 TABLE_TREE 模式。",
+                { onToggleDecoySu(true) },
+            )
+            SveRiskPrompt.OEM_BINDER -> Triple(
+                "开启 OEM 私有 Binder 接口过滤",
+                "该选项将在 binder_transaction 中按 Parcel 描述符过滤厂商私有扩展接口；在部分定制 ROM 版本上可能影响系统特性或引发目标应用 Binder 调用异常。",
+                { onToggleOemBinderGuard(true) },
+            )
+        }
+        AlertDialog(
+            onDismissRequest = { pendingRiskPrompt = null },
+            containerColor = colors.surface1,
+            titleContentColor = colors.textPrimary,
+            textContentColor = colors.textSecondary,
+            shape = RoundedCornerShape(18.dp),
+            title = {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleMedium,
+                )
+            },
+            text = {
+                Text(
+                    text = body,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingRiskPrompt = null }) {
+                    Text("取消", color = colors.textSecondary)
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingRiskPrompt = null
+                        onConfirm()
+                    },
+                    shape = RoundedCornerShape(10.dp),
+                ) {
+                    Text("确认开启")
+                }
+            },
+        )
     }
 }
 

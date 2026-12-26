@@ -275,7 +275,7 @@ fun SettingsScreen(
                     )
                     Column(modifier = Modifier.fillMaxWidth()) {
                         Text(
-                            text = "SVE",
+                            text = "实验性功能",
                             style = MaterialTheme.typography.labelMedium,
                             color = colors.textSecondary,
                             modifier = Modifier.padding(start = 4.dp, bottom = 8.dp),
@@ -316,11 +316,28 @@ fun SettingsScreen(
                                     }
                                 }
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = "SVE 配置",
-                                        style = MaterialTheme.typography.titleSmall,
-                                        color = colors.textPrimary,
-                                    )
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Text(
+                                            text = "SVE 配置",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            color = colors.textPrimary,
+                                        )
+                                        Surface(
+                                            shape = RoundedCornerShape(999.dp),
+                                            color = colors.surface2,
+                                            border = null,
+                                        ) {
+                                            Text(
+                                                text = "实验性",
+                                                style = PhaseRootMonoStyle,
+                                                color = colors.textSecondary,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                            )
+                                        }
+                                    }
                                     Spacer(modifier = Modifier.height(2.dp))
                                     val tableLabel = if (state.sveStatus.decoySu) "TABLE_VIEW" else "TABLE_TREE"
                                     val statusText = when {
