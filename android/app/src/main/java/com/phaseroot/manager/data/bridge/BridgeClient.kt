@@ -108,6 +108,9 @@ interface PhaseRootBridge {
         appopsConfinement: Boolean? = null,
         observationSettings: Boolean? = null,
         decoySu: Boolean? = null,
+        kgslIsolation: Boolean? = null,
+        pidClockIsolation: Boolean? = null,
+        oemBinderGuard: Boolean? = null,
     ): BridgeResult<com.phaseroot.manager.data.model.SveStatus> =
         BridgeResult.Error("EUNSUPPORTED", "当前连接不支持 SVE 策略配置")
 

@@ -620,12 +620,121 @@ pub const AVC_ALLOW_SLOTS: usize = 16;
 /// Number of KGSL GPU context/timeline ownership slots (context IDs 1..=200, timelines 1..=255).
 pub const KGSL_OWNER_SLOTS: usize = 512;
 
+/// Runtime SVE kernel extension feature flag: KGSL exact-cmd + sysfs telemetry isolation.
+pub const SVE_FEAT_KGSL: u32 = 1 << 0;
+/// Runtime SVE kernel extension feature flag: protected-PID `clock_gettime` + `/proc/<pid>` consistency.
+pub const SVE_FEAT_PID_CLOCK: u32 = 1 << 1;
+/// Runtime SVE kernel extension feature flag: descriptor-verified OEM Binder extension guard.
+pub const SVE_FEAT_OEM_BINDER: u32 = 1 << 2;
+/// Bitmask of all known runtime SVE kernel extension feature flags.
+pub const SVE_FEAT_KNOWN_MASK: u32 = SVE_FEAT_KGSL | SVE_FEAT_PID_CLOCK | SVE_FEAT_OEM_BINDER;
+
+/// Capacity of the protected-PID table inside [`SveRuntimeExt`].
+pub const HIDDEN_PID_SLOTS: usize = 32;
+
+/// Compact runtime state for SVE kernel extensions, placed at page-0 tail (`scratch_rva + 3840`)
+/// between [`crate::modblock::ModBlockState`] and page 1 ([`KgslTable`]).
+#[repr(C, align(8))]
+pub struct SveRuntimeExt {
+    /// Bitmask of enabled `SVE_FEAT_*` features (`0` = all disabled).
+    pub feat_flags: AtomicU32,
+    /// Alignment padding.
+    pub pad: AtomicU32,
+    /// Protected PIDs hidden consistently from `/proc/<pid>` and cross-PID `clock_gettime` (`0` = free).
+    pub hidden_pids: [AtomicU32; HIDDEN_PID_SLOTS],
+}
+
+impl SveRuntimeExt {
+    /// Size of this extension block in bytes.
+    pub const SIZE: usize = core::mem::size_of::<Self>();
+
+    /// Empty default extension block.
+    pub const fn new() -> Self {
+        Self {
+            feat_flags: AtomicU32::new(0),
+            pad: AtomicU32::new(0),
+            hidden_pids: [const { AtomicU32::new(0) }; HIDDEN_PID_SLOTS],
+        }
+    }
+
+    /// Replaces the enabled feature bitmask (masked to [`SVE_FEAT_KNOWN_MASK`]).
+    pub fn set_feat_flags(&self, flags: u32) {
+        self.feat_flags
+            .store(flags & SVE_FEAT_KNOWN_MASK, Ordering::Release);
+    }
+
+    /// Returns the currently enabled feature bitmask.
+    pub fn feat_flags(&self) -> u32 {
+        self.feat_flags.load(Ordering::Acquire) & SVE_FEAT_KNOWN_MASK
+    }
+
+    /// Returns whether a feature bit is currently enabled.
+    pub fn has_feat(&self, bit: u32) -> bool {
+        (self.feat_flags.load(Ordering::Acquire) & bit) != 0
+    }
+
+    /// Adds or removes a protected PID (`pid == 0` is always rejected).
+    pub fn set_hidden_pid(&self, pid: u32, hide: bool) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        if hide {
+            if self.is_hidden_pid(pid) {
+                return true;
+            }
+            for slot in self.hidden_pids.iter() {
+                if slot
+                    .compare_exchange(0, pid, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    return true;
+                }
+            }
+            false
+        } else {
+            for slot in self.hidden_pids.iter() {
+                let _ = slot.compare_exchange(pid, 0, Ordering::AcqRel, Ordering::Acquire);
+            }
+            true
+        }
+    }
+
+    /// Clears all protected PID slots.
+    pub fn clear_hidden_pids(&self) {
+        for slot in self.hidden_pids.iter() {
+            slot.store(0, Ordering::Release);
+        }
+    }
+
+    /// Returns whether `pid` is currently protected (`pid == 0` is always `false`).
+    pub fn is_hidden_pid(&self, pid: u32) -> bool {
+        pid != 0
+            && self
+                .hidden_pids
+                .iter()
+                .any(|slot| slot.load(Ordering::Acquire) == pid)
+    }
+
+    /// Returns the number of active protected PID entries.
+    pub fn hidden_pid_count(&self) -> usize {
+        self.hidden_pids
+            .iter()
+            .filter(|slot| slot.load(Ordering::Acquire) != 0)
+            .count()
+    }
+}
+
+impl Default for SveRuntimeExt {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Cross-process KGSL GPU ownership table (stored at `scratch_rva + 4096`, outside `State`).
 ///
 /// Each entry records the owning process `tgid` for a KGSL draw context or timeline id
 /// (`0` = unowned/free). Tracking and enforcement close the cross-process slot-probing vector
 /// where unprivileged callers check every context slot 1..=200 to observe parasitic overlays.
-#[allow(dead_code)]
 #[repr(C)]
 pub struct KgslTable {
     /// `drawctxt_id -> owner tgid` (0 = unowned).
@@ -634,7 +743,6 @@ pub struct KgslTable {
     pub tl_owner: [AtomicU32; KGSL_OWNER_SLOTS],
 }
 
-#[allow(dead_code)]
 impl KgslTable {
     /// Size of the ownership table in bytes.
     pub const SIZE: usize = core::mem::size_of::<Self>();
@@ -1922,5 +2030,33 @@ mod tests {
         // Zero tgid never owns.
         tb.set_ctx_owner(5, 0);
         assert!(!tb.is_ctx_owned_by(5, 0));
+    }
+
+    #[test]
+    fn sve_runtime_ext_features_and_hidden_pids() {
+        const { assert!(SveRuntimeExt::SIZE <= 256) };
+        let ext = SveRuntimeExt::new();
+        assert_eq!(ext.feat_flags(), 0);
+        assert!(!ext.has_feat(SVE_FEAT_KGSL));
+        ext.set_feat_flags(SVE_FEAT_KGSL | SVE_FEAT_PID_CLOCK | 0xFFFF_0000);
+        assert_eq!(ext.feat_flags(), SVE_FEAT_KGSL | SVE_FEAT_PID_CLOCK);
+        assert!(ext.has_feat(SVE_FEAT_KGSL));
+        assert!(ext.has_feat(SVE_FEAT_PID_CLOCK));
+        assert!(!ext.has_feat(SVE_FEAT_OEM_BINDER));
+
+        assert!(!ext.set_hidden_pid(0, true));
+        assert!(!ext.is_hidden_pid(0));
+        assert!(ext.set_hidden_pid(1234, true));
+        assert!(ext.set_hidden_pid(1234, true));
+        assert!(ext.is_hidden_pid(1234));
+        assert_eq!(ext.hidden_pid_count(), 1);
+        assert!(ext.set_hidden_pid(5678, true));
+        assert_eq!(ext.hidden_pid_count(), 2);
+        assert!(ext.set_hidden_pid(1234, false));
+        assert!(!ext.is_hidden_pid(1234));
+        assert!(ext.is_hidden_pid(5678));
+        ext.clear_hidden_pids();
+        assert_eq!(ext.hidden_pid_count(), 0);
+        assert!(!ext.is_hidden_pid(5678));
     }
 }

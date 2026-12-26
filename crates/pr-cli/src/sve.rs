@@ -62,11 +62,22 @@ pub const SVE_ENABLED_FILE: &str = "sve.enabled";
 /// Fine-grained SVE configuration file inside the state directory.
 pub const SVE_CONFIG_FILE: &str = "sve.conf";
 
+/// Manual protected-PID list file inside the state directory.
+pub const SVE_HIDE_PIDS_FILE: &str = "sve.hide.pids";
+
+/// Kernel feature bitmask values (mirrored with `kernel-stub::protocol::SVE_FEAT_*`).
+pub const FEAT_KGSL: u32 = 1 << 0;
+pub const FEAT_PID_CLOCK: u32 = 1 << 1;
+pub const FEAT_OEM_BINDER: u32 = 1 << 2;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SveConfig {
     pub appops_confinement: bool,
     pub observation_settings: bool,
     pub decoy_su: bool,
+    pub kgsl_isolation: bool,
+    pub pid_clock_isolation: bool,
+    pub oem_binder_guard: bool,
 }
 
 impl Default for SveConfig {
@@ -75,7 +86,29 @@ impl Default for SveConfig {
             appops_confinement: true,
             observation_settings: true,
             decoy_su: false,
+            kgsl_isolation: true,
+            pid_clock_isolation: true,
+            oem_binder_guard: false,
         }
+    }
+}
+
+impl SveConfig {
+    pub fn kernel_feature_flags(&self, enabled: bool) -> u32 {
+        if !enabled {
+            return 0;
+        }
+        let mut flags = 0u32;
+        if self.kgsl_isolation {
+            flags |= FEAT_KGSL;
+        }
+        if self.pid_clock_isolation {
+            flags |= FEAT_PID_CLOCK;
+        }
+        if self.oem_binder_guard {
+            flags |= FEAT_OEM_BINDER;
+        }
+        flags
     }
 }
 
@@ -107,6 +140,9 @@ pub fn load_config(state_dir: &Path) -> SveConfig {
             "appops_confinement" => cfg.appops_confinement = b,
             "observation_settings" => cfg.observation_settings = b,
             "decoy_su" => cfg.decoy_su = b,
+            "kgsl_isolation" => cfg.kgsl_isolation = b,
+            "pid_clock_isolation" => cfg.pid_clock_isolation = b,
+            "oem_binder_guard" => cfg.oem_binder_guard = b,
             _ => {}
         }
     }
@@ -117,12 +153,98 @@ pub fn save_config(state_dir: &Path, cfg: &SveConfig) -> Result<(), String> {
     std::fs::create_dir_all(state_dir)
         .map_err(|e| format!("mkdir {}: {e}", state_dir.display()))?;
     let body = format!(
-        "appops_confinement={}\nobservation_settings={}\ndecoy_su={}\n",
+        "appops_confinement={}\nobservation_settings={}\ndecoy_su={}\nkgsl_isolation={}\npid_clock_isolation={}\noem_binder_guard={}\n",
         u8::from(cfg.appops_confinement),
         u8::from(cfg.observation_settings),
         u8::from(cfg.decoy_su),
+        u8::from(cfg.kgsl_isolation),
+        u8::from(cfg.pid_clock_isolation),
+        u8::from(cfg.oem_binder_guard),
     );
     crate::safe_fs::write_private_atomic(&state_dir.join(SVE_CONFIG_FILE), body.as_bytes())
+}
+
+pub fn load_manual_hide_pids(state_dir: &Path) -> Vec<u32> {
+    let Ok(text) = std::fs::read_to_string(state_dir.join(SVE_HIDE_PIDS_FILE)) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Ok(pid) = trimmed.parse::<u32>() {
+            if pid > 1 && !out.contains(&pid) {
+                out.push(pid);
+            }
+        }
+    }
+    out.truncate(32);
+    out
+}
+
+pub fn save_manual_hide_pids(state_dir: &Path, pids: &[u32]) -> Result<(), String> {
+    std::fs::create_dir_all(state_dir)
+        .map_err(|e| format!("mkdir {}: {e}", state_dir.display()))?;
+    let mut body = String::new();
+    for &pid in pids.iter().take(32) {
+        if pid > 1 {
+            body.push_str(&format!("{pid}\n"));
+        }
+    }
+    crate::safe_fs::write_private_atomic(&state_dir.join(SVE_HIDE_PIDS_FILE), body.as_bytes())
+}
+
+fn read_pid_file(path: &Path) -> Option<u32> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let pid = raw.trim().parse::<u32>().ok()?;
+    (pid > 1).then_some(pid)
+}
+
+fn push_live_pid(out: &mut Vec<u32>, pid: u32) {
+    if pid <= 1 || out.contains(&pid) || out.len() >= 32 {
+        return;
+    }
+    #[cfg(unix)]
+    if !Path::new(&format!("/proc/{pid}")).exists() {
+        return;
+    }
+    out.push(pid);
+}
+
+pub fn collect_protected_pids(state_dir: &Path) -> Vec<u32> {
+    let mut out = Vec::new();
+    for rel in ["daemon.pid", "run/daemon.pid"] {
+        if let Some(pid) = read_pid_file(&state_dir.join(rel)) {
+            push_live_pid(&mut out, pid);
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(state_dir.join("run")) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|s| s.to_str()) == Some("pid") {
+                if let Some(pid) = read_pid_file(&p) {
+                    push_live_pid(&mut out, pid);
+                }
+            }
+        }
+    }
+    if let Ok(mods) = std::fs::read_dir(state_dir.join("modules")) {
+        for m in mods.flatten() {
+            if let Ok(run_entries) = std::fs::read_dir(m.path().join("run")) {
+                for entry in run_entries.flatten() {
+                    let p = entry.path();
+                    if p.extension().and_then(|s| s.to_str()) == Some("pid") {
+                        if let Some(pid) = read_pid_file(&p) {
+                            push_live_pid(&mut out, pid);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for pid in load_manual_hide_pids(state_dir) {
+        push_live_pid(&mut out, pid);
+    }
+    out
 }
 
 pub fn stale_artifacts(decoy_su: bool) -> Vec<&'static str> {
@@ -2960,14 +3082,28 @@ mod tests {
         assert!(def.appops_confinement);
         assert!(def.observation_settings);
         assert!(!def.decoy_su);
+        assert!(def.kgsl_isolation);
+        assert!(def.pid_clock_isolation);
+        assert!(!def.oem_binder_guard);
+        assert_eq!(def.kernel_feature_flags(false), 0);
+        assert_eq!(def.kernel_feature_flags(true), FEAT_KGSL | FEAT_PID_CLOCK);
 
         let updated = SveConfig {
             appops_confinement: false,
             observation_settings: true,
             decoy_su: true,
+            kgsl_isolation: false,
+            pid_clock_isolation: true,
+            oem_binder_guard: true,
         };
         save_config(&dir, &updated).expect("save config");
         assert_eq!(load_config(&dir), updated);
+        assert_eq!(
+            updated.kernel_feature_flags(true),
+            FEAT_PID_CLOCK | FEAT_OEM_BINDER
+        );
+        save_manual_hide_pids(&dir, &[1234, 0, 1, 5678, 1234]).expect("save hide pids");
+        assert_eq!(load_manual_hide_pids(&dir), vec![1234, 5678]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

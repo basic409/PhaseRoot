@@ -445,6 +445,107 @@ pub(crate) fn is_decoy_runtime_dir(norm: &[u8]) -> bool {
             .is_some_and(|r| r.first() == Some(&b'/'))
 }
 
+/// Whether a normalized path points to KGSL GPU utilization/clock sysfs telemetry nodes.
+#[cfg(any(target_arch = "aarch64", test))]
+#[inline(never)]
+pub(crate) fn is_kgsl_sysfs_telemetry_path(norm: &[u8]) -> bool {
+    let p = strip_proc_root(norm);
+    p.starts_with(b"/sys/")
+        && (p.ends_with(b"/kgsl-3d0/gpubusy")
+            || p.ends_with(b"/kgsl-3d0/gpu_busy_percentage")
+            || p.ends_with(b"/kgsl-3d0/gpuclk"))
+}
+
+/// Parses a numeric `/proc/<pid>` or `/proc/<pid>/...` path after stripping `/proc/.../root`.
+#[cfg(any(target_arch = "aarch64", test))]
+#[inline(never)]
+pub(crate) fn parse_proc_pid_path(norm: &[u8]) -> Option<u32> {
+    let rest = strip_proc_root(norm).strip_prefix(b"/proc/")?;
+    let mut pid: u32 = 0;
+    let mut digits = 0usize;
+    for &b in rest {
+        if b.is_ascii_digit() {
+            pid = pid.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
+            digits += 1;
+        } else if b == b'/' {
+            break;
+        } else {
+            return None;
+        }
+    }
+    (digits > 0 && pid > 0).then_some(pid)
+}
+
+/// Returns whether a raw Android Binder Parcel header carries an OEM vendor extension interface
+/// descriptor (Oplus/OnePlus/Realme, Nubia/RedMagic, Lenovo ZUI) while leaving standard AOSP
+/// interfaces (`IActivityManager`, `IWindowManager`, etc.) untouched.
+#[cfg(any(target_arch = "aarch64", test))]
+#[inline(never)]
+pub(crate) fn parcel_has_oem_vendor_descriptor(buf: &[u8]) -> bool {
+    let rd_u32 = |off: usize| -> Option<u32> {
+        let s = buf.get(off..off + 4)?;
+        Some(u32::from_le_bytes([
+            *s.first()?,
+            *s.get(1)?,
+            *s.get(2)?,
+            *s.get(3)?,
+        ]))
+    };
+    let Some(hdr2) = rd_u32(8) else {
+        return false;
+    };
+    // Android 11+ interface header includes `"SYSH"` (0x53595348 LE) at +8, then char_len at +12.
+    let (char_len, str_off) = if hdr2 == 0x5359_5348 {
+        match rd_u32(12) {
+            Some(len) => (len, 16usize),
+            None => return false,
+        }
+    } else if (8..=128).contains(&hdr2) {
+        (hdr2, 12usize)
+    } else {
+        match rd_u32(12) {
+            Some(len) if (8..=128).contains(&len) => (len, 16usize),
+            _ => return false,
+        }
+    };
+    if !(8..=128).contains(&char_len) {
+        return false;
+    }
+    let mut ascii = [0u8; 32];
+    let mut n = 0usize;
+    let take = (char_len as usize).min(ascii.len());
+    for i in 0..take {
+        let off = str_off + i * 2;
+        let (Some(&lo), Some(&hi)) = (buf.get(off), buf.get(off + 1)) else {
+            return false;
+        };
+        if hi != 0 {
+            return false;
+        }
+        if let Some(slot) = ascii.get_mut(i) {
+            *slot = lo;
+            n += 1;
+        }
+    }
+    let s = ascii.get(..n).unwrap_or_default();
+    let list = b"android.app.IOplus\0android.view.IOplus\0com.oplus.\0cn.nubia.\0com.nubia.\0com.zui.\0android.app.IZui";
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while let Some(&b) = list.get(i) {
+        if b == 0 {
+            if let Some(prefix) = list.get(start..i) {
+                if s.starts_with(prefix) {
+                    return true;
+                }
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    list.get(start..)
+        .is_some_and(|tail| !tail.is_empty() && s.starts_with(tail))
+}
+
 #[cfg(any(target_arch = "aarch64", test))]
 #[allow(dead_code)]
 /// Pure decision for the /proc rule: the directory itself, or another pid, is someone else state.
@@ -749,5 +850,66 @@ mod tests {
         assert!(!super::is_decoy_runtime_dir(&norm_of(
             "/data/local/tmp/.pr_sve_shim2"
         )));
+    }
+
+    #[test]
+    fn kgsl_sysfs_proc_pid_and_oem_binder_descriptor_match_precisely() {
+        use super::{
+            is_kgsl_sysfs_telemetry_path, parcel_has_oem_vendor_descriptor, parse_proc_pid_path,
+        };
+        assert!(is_kgsl_sysfs_telemetry_path(&norm_of(
+            "/sys/class/kgsl/kgsl-3d0/gpubusy"
+        )));
+        assert!(is_kgsl_sysfs_telemetry_path(&norm_of(
+            "/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage"
+        )));
+        assert!(is_kgsl_sysfs_telemetry_path(&norm_of(
+            "/sys/devices/platform/soc/3d00000.qcom,kgsl-3d0/kgsl/kgsl-3d0/gpuclk"
+        )));
+        assert!(!is_kgsl_sysfs_telemetry_path(&norm_of(
+            "/sys/class/kgsl/kgsl-3d0/name"
+        )));
+
+        assert_eq!(parse_proc_pid_path(&norm_of("/proc/1234")), Some(1234));
+        assert_eq!(parse_proc_pid_path(&norm_of("/proc/5678/stat")), Some(5678));
+        assert_eq!(
+            parse_proc_pid_path(&norm_of("/proc/self/root/proc/42/cmdline")),
+            Some(42)
+        );
+        assert_eq!(parse_proc_pid_path(&norm_of("/proc/self/status")), None);
+        assert_eq!(parse_proc_pid_path(&norm_of("/proc/version")), None);
+        assert_eq!(parse_proc_pid_path(&norm_of("/proc/0/stat")), None);
+
+        let build_parcel = |desc: &str| -> Vec<u8> {
+            let mut p = Vec::new();
+            p.extend_from_slice(&0u32.to_le_bytes()); // strict mode
+            p.extend_from_slice(&0u32.to_le_bytes()); // worksource
+            p.extend_from_slice(&0x5359_5348u32.to_le_bytes()); // "SYSH"
+            p.extend_from_slice(&(desc.len() as u32).to_le_bytes());
+            for b in desc.bytes() {
+                p.extend_from_slice(&(b as u16).to_le_bytes());
+            }
+            p.extend_from_slice(&0u16.to_le_bytes());
+            p
+        };
+        assert!(parcel_has_oem_vendor_descriptor(&build_parcel(
+            "android.app.IOplusActivityTaskManager"
+        )));
+        assert!(parcel_has_oem_vendor_descriptor(&build_parcel(
+            "com.oplus.atlas.IAtlasService"
+        )));
+        assert!(parcel_has_oem_vendor_descriptor(&build_parcel(
+            "cn.nubia.game.IGameHelper"
+        )));
+        assert!(parcel_has_oem_vendor_descriptor(&build_parcel(
+            "com.zui.safecenter.ISafeService"
+        )));
+        assert!(!parcel_has_oem_vendor_descriptor(&build_parcel(
+            "android.app.IActivityManager"
+        )));
+        assert!(!parcel_has_oem_vendor_descriptor(&build_parcel(
+            "android.view.IWindowManager"
+        )));
+        assert!(!parcel_has_oem_vendor_descriptor(&[0u8; 8]));
     }
 }

@@ -460,6 +460,54 @@ impl PhaseRootSession {
             other => Err(other),
         }
     }
+
+    pub fn set_hide_pid(&self, pid: u32, hide: bool) -> Result<(), isize> {
+        let op = u64::from(hide);
+        let arg = (op << 32) | (pid as u64);
+        let r = self.dispatch_raw(StubIoctl::SetHideTarget as u32, arg);
+        if r == 0 {
+            Ok(())
+        } else {
+            Err(r)
+        }
+    }
+
+    pub fn clear_hidden_pids(&self) -> Result<(), isize> {
+        let r = self.dispatch_raw(StubIoctl::SetHideTarget as u32, 0);
+        if r == 0 {
+            Ok(())
+        } else {
+            Err(r)
+        }
+    }
+
+    pub fn set_sve_features(&self, flags: u32) -> Result<(), isize> {
+        let arg = (2u64 << 32) | (flags as u64);
+        let r = self.dispatch_raw(StubIoctl::SetHideTarget as u32, arg);
+        if r == 0 {
+            Ok(())
+        } else {
+            Err(r)
+        }
+    }
+
+    pub fn query_sve_features(&self) -> Result<u32, isize> {
+        let r = self.dispatch_raw(StubIoctl::SetHideTarget as u32, 3u64 << 32);
+        if r >= 0 {
+            Ok(r as u32)
+        } else {
+            Err(r)
+        }
+    }
+
+    pub fn query_hidden_pid_count(&self) -> Result<usize, isize> {
+        let r = self.dispatch_raw(StubIoctl::SetHideTarget as u32, 4u64 << 32);
+        if r >= 0 {
+            Ok(r as usize)
+        } else {
+            Err(r)
+        }
+    }
 }
 
 pub fn phase_su_elevate(secrets: &Secrets) -> Result<(), isize> {

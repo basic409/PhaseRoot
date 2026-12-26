@@ -355,6 +355,48 @@ impl Cpu {
                 continue;
             }
 
+            // AND Wd, Wn, #imm (32-bit logical immediate; supports contiguous masks with immr == 0)
+            if (insn & 0xFF80_0000) == 0x1200_0000 {
+                let immr = (insn >> 16) & 0x3F;
+                let imms = (insn >> 10) & 0x3F;
+                let rn = (insn >> 5) & 0x1F;
+                let rd = insn & 0x1F;
+                if immr == 0 && imms < 32 {
+                    let mask = if imms == 31 {
+                        u32::MAX
+                    } else {
+                        (1u32 << (imms + 1)) - 1
+                    };
+                    let lhs = self.reg(rn) as u32;
+                    self.set_reg(rd, u64::from(lhs & mask));
+                    self.pc = next_pc;
+                    continue;
+                }
+            }
+
+            // ORN Wd, Wn, Wm (covers MVN Wd, Wm when Rn == 31)
+            if (insn & 0xFFE0_FC00) == 0x2A20_0000 {
+                let rm = (insn >> 16) & 0x1F;
+                let rn = (insn >> 5) & 0x1F;
+                let rd = insn & 0x1F;
+                let lhs = if rn == 31 { 0 } else { self.reg(rn) as u32 };
+                let rhs = if rm == 31 { 0 } else { self.reg(rm) as u32 };
+                self.set_reg(rd, u64::from(lhs | !rhs));
+                self.pc = next_pc;
+                continue;
+            }
+
+            // UBFM Wd, Wn, #immr, #31 (covers LSR Wd, Wn, #immr)
+            if (insn & 0xFFC0_0000) == 0x5300_0000 && ((insn >> 10) & 0x3F) == 31 {
+                let immr = (insn >> 16) & 0x3F;
+                let rn = (insn >> 5) & 0x1F;
+                let rd = insn & 0x1F;
+                let val = (self.reg(rn) as u32).wrapping_shr(immr);
+                self.set_reg(rd, u64::from(val));
+                self.pc = next_pc;
+                continue;
+            }
+
             // LDRB Wt, [Xn, #uimm12]
             if (insn & 0xFFC0_0000) == 0x3940_0000 {
                 let imm12 = ((insn >> 10) & 0xFFF) as u64;
@@ -1385,4 +1427,67 @@ fn stub_do_filp_open_fast_miss_and_handled_paths() {
     assert_eq!(cpu.x[0], (-2i64) as u64);
     assert_eq!(cpu.sp, STACK_TOP);
     assert_eq!(cpu.x[18], 0x1818_CCCC);
+}
+
+#[test]
+fn stub_clock_gettime_fast_miss_and_pid_dispatch() {
+    let Some((mut blob, syms)) = load_stub_and_syms() else {
+        return;
+    };
+    let _orig_va = prepare_orig_trampoline(&mut blob, &syms, "__orig_clock_gettime");
+    let rust_body = syms["rust_clock_gettime"];
+
+    // 1. Positive clock (CLOCK_MONOTONIC = 1), self CPU clock (-2), and FD clock (-5) fast-miss.
+    for clock_id in [1u64, (-2i32) as u64, (-5i32) as u64] {
+        let mut cpu = Cpu::new(&blob);
+        let regs_va = MEM_BASE + 0x18500;
+        cpu.wr64(regs_va, clock_id);
+        cpu.x[0] = regs_va;
+        cpu.x[30] = ORIG_X30;
+        cpu.pc = syms["__stub_clock_gettime"];
+        let exit_pc = cpu.step_until_exit(|_, target| {
+            panic!("clock_id=0x{clock_id:x} must fast-miss, got call 0x{target:x}")
+        });
+        assert_eq!(exit_pc, RESUME_PC);
+        assert_eq!(cpu.sp, STACK_TOP - 0x130);
+    }
+
+    // 2. Dynamic cross-PID CPU clock: denied (-EINVAL).
+    let pid_clock = (((!1234u32) << 3) | 2) as u64;
+    let mut cpu = Cpu::new(&blob);
+    let regs_va = MEM_BASE + 0x18500;
+    cpu.wr64(regs_va, pid_clock);
+    cpu.x[0] = regs_va;
+    cpu.x[18] = 0x1818_DDDD;
+    cpu.x[29] = STACK_TOP + 0x80;
+    cpu.x[30] = ORIG_X30;
+    cpu.pc = syms["__stub_clock_gettime"];
+    let exit_pc = cpu.step_until_exit(|c, target| {
+        assert_eq!(target, rust_body);
+        assert_eq!(c.x[0] as u32, 1234);
+        c.x[0] = (-22i64) as u64;
+    });
+    assert_eq!(exit_pc, ORIG_X30);
+    assert_eq!(cpu.x[0], (-22i64) as u64);
+    assert_eq!(cpu.sp, STACK_TOP);
+    assert_eq!(cpu.x[18], 0x1818_DDDD);
+    assert_eq!(cpu.daif, 0);
+
+    // 3. Dynamic cross-PID CPU clock: allowed (0) -> tail-calls __orig_clock_gettime.
+    let mut cpu = Cpu::new(&blob);
+    cpu.wr64(regs_va, pid_clock);
+    cpu.x[0] = regs_va;
+    cpu.x[18] = 0x1818_EEEE;
+    cpu.x[29] = STACK_TOP + 0x80;
+    cpu.x[30] = ORIG_X30;
+    cpu.pc = syms["__stub_clock_gettime"];
+    let exit_pc = cpu.step_until_exit(|c, target| {
+        assert_eq!(target, rust_body);
+        assert_eq!(c.x[0] as u32, 1234);
+        c.x[0] = 0;
+    });
+    assert_eq!(exit_pc, RESUME_PC);
+    assert_eq!(cpu.x[0], regs_va);
+    assert_eq!(cpu.x[18], 0x1818_EEEE);
+    assert_eq!(cpu.daif, 0);
 }

@@ -87,26 +87,35 @@ pub const CFG_STUB_RVA_AT: usize = core::mem::offset_of!(PatchConfig, reserved) 
 ///
 /// Must only be called at EL1 with a valid `SP_EL1` and sufficient stack space (>= 512 B).
 #[cfg(target_arch = "aarch64")]
+#[inline(never)]
 pub unsafe fn config_snapshot() -> Option<PatchConfig> {
-    let src = &raw const __patch_config as *const u8;
-    let mut raw = [0u8; shared_abi::config::SIZE];
-    // Word-at-a-time volatile copy: the block is `repr(C, align(8))` and its size is a multiple of
-    // 8, so this is 64 loads instead of 512 for the same guarantee. Every byte is still read through
-    // `read_volatile`, which is what stops LLVM from constant-folding the block into the placeholder
-    // values it was compiled with (see the doc comment above).
-    let (words, tail) = raw.as_chunks_mut::<8>();
-    for (i, word) in words.iter_mut().enumerate() {
-        // SAFETY: `__patch_config` is a crate static valid for `SIZE` bytes and 8-byte aligned;
-        // `i * 8 + 8 <= SIZE` because `words` is the 8-byte prefix of `raw`.
-        let value = unsafe { core::ptr::read_volatile(src.add(i * 8).cast::<u64>()) };
-        *word = value.to_ne_bytes();
+    use shared_abi::config::{MAGIC, SIZE, VERSION};
+    const BODY_START: usize = 12;
+    let src = &raw const __patch_config as *const u64;
+    let mut cfg = core::mem::MaybeUninit::<PatchConfig>::uninit();
+    let dst = cfg.as_mut_ptr() as *mut u64;
+    let words = SIZE / 8;
+    let mut i = 0usize;
+    while i < words {
+        // SAFETY: `__patch_config` is 8-byte aligned and `SIZE` is a multiple of 8.
+        let value = unsafe { core::ptr::read_volatile(src.add(i)) };
+        unsafe { dst.add(i).write(value) };
+        i += 1;
     }
-    let tail_at = words.len() * 8;
-    for (i, byte) in tail.iter_mut().enumerate() {
-        // SAFETY: same static; the tail starts at `tail_at` and ends at `SIZE`.
-        *byte = unsafe { core::ptr::read_volatile(src.add(tail_at + i)) };
+    // SAFETY: all `SIZE` bytes of `PatchConfig` (`#[repr(C, align(8))]`, no padding gaps) are initialized.
+    let raw = unsafe { core::slice::from_raw_parts(cfg.as_ptr() as *const u8, SIZE) };
+    let cfg = unsafe { cfg.assume_init() };
+    let body = raw.get(BODY_START..SIZE)?;
+    if cfg.magic != MAGIC
+        || cfg.version != VERSION
+        || cfg.size as usize != SIZE
+        || shared_abi::crc32::crc32_ieee(body) != cfg.crc32
+        || cfg.fast_fail_key == 0
+        || cfg.verify_key == [0; 32]
+    {
+        return None;
     }
-    PatchConfig::from_runtime_bytes(&raw)
+    Some(cfg)
 }
 
 /// Reads one little-endian 8-byte field of the inline config block.
@@ -279,55 +288,50 @@ pub unsafe extern "C" fn stub_hit(
     }
 }
 
-/// Locate the `State` instance in the writable scratch region, initializing it if needed.
-///
-/// Returns `None` (fail-closed) if `scratch_rva` is unconfigured or misaligned. Recovers
-/// `kernel_base = resume_pc - hook.resume_rva`.
-#[cfg(target_arch = "aarch64")]
-fn scratch_state(cfg: &PatchConfig, resume_pc: u64) -> Option<u64> {
-    // Verify `scratch_rva` is configured, page-aligned and large enough to hold `State`.
-    //
-    // `0` means unconfigured and must be rejected *before* the alignment test: zero is a multiple of
-    // 4096, and taking it would place the state at the kernel image base and zero 3 KiB of it.
-    let scratch = cfg.scratch();
-    if scratch.scratch_rva == 0 || !scratch.scratch_rva.is_multiple_of(4096) {
-        return None;
-    }
-    if scratch.scratch_size < protocol::State::SIZE as u64 {
-        return None;
-    }
-    let rva = scratch.scratch_rva;
-    // Canonical base: the payload's own placement (`__stub_slot - stub_rva`). The earlier
-    // resume-derived base (`resume_pc - resume_rva`) is only a fallback: the boot-time replay
-    // cannot know the entry's resume_pc, and if the two derivations disagreed the replay would
-    // write a *different* State than the handshake reads.
-    let hook = cfg.hook();
-    let base = match handshake::stub_kernel_base(cfg) {
-        Some(b) => b,
-        None => {
-            if hook.resume_rva == 0 || resume_pc < hook.resume_rva {
-                return None;
-            }
-            resume_pc - hook.resume_rva
-        }
-    };
-    let ptr = base.checked_add(rva)?;
+/// Byte offset of [`protocol::SveRuntimeExt`] inside writable scratch region page 0 tail.
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+pub(crate) const SVE_EXT_OFFSET: u64 = 3840;
 
-    // Once initialized: verify magic, kernel_base, live fops, and non-rolled-back CNTVCT.
+/// Byte offset of [`protocol::KgslTable`] inside writable scratch region (page 1).
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+pub(crate) const KGSL_TABLE_OFFSET: u64 = 4096;
+
+const _: () = assert!(
+    modblock::MOD_BLOCK_OFFSET + core::mem::size_of::<modblock::ModBlockState>() as u64
+        <= SVE_EXT_OFFSET
+        && SVE_EXT_OFFSET + protocol::SveRuntimeExt::SIZE as u64 <= KGSL_TABLE_OFFSET
+);
+
+/// Shared `State` initializer/locator used by both `scratch_state` and `boottrigger::replay_state`.
+#[cfg(target_arch = "aarch64")]
+pub(crate) unsafe fn init_or_get_state(
+    cfg: &PatchConfig,
+    kernel_base: u64,
+) -> Option<&'static protocol::State> {
+    let scratch = cfg.scratch();
+    if scratch.scratch_rva == 0
+        || !scratch.scratch_rva.is_multiple_of(4096)
+        || scratch.scratch_size < protocol::State::SIZE as u64
+    {
+        return None;
+    }
+    let ptr = kernel_base.checked_add(scratch.scratch_rva)?;
+    // SAFETY: `ptr` is page-aligned inside the permanently reserved writable tail region.
     unsafe {
         let st = ptr as *mut protocol::State;
         let now = handshake::read_cntvct();
         let stale = !(*st).is_initialized(cfg.fast_fail_key)
-            || (*st).kernel_base() != base
+            || (*st).kernel_base() != kernel_base
             || !handshake::fops_matches_live(cfg, &*st)
             || now
                 < (*st)
                     .boot_cntvct
                     .load(core::sync::atomic::Ordering::Acquire);
         if stale {
-            let lock_tag: u32 =
-                ((cfg.fast_fail_key as u32) ^ ((cfg.fast_fail_key >> 32) as u32) ^ (base as u32))
-                    | 1;
+            let lock_tag: u32 = ((cfg.fast_fail_key as u32)
+                ^ ((cfg.fast_fail_key >> 32) as u32)
+                ^ (kernel_base as u32))
+                | 1;
             let prev = (*st)
                 .init_lock
                 .swap(lock_tag, core::sync::atomic::Ordering::AcqRel);
@@ -335,17 +339,16 @@ fn scratch_state(cfg: &PatchConfig, resume_pc: u64) -> Option<u64> {
                 for _ in 0..10_000 {
                     core::hint::spin_loop();
                     if (*st).is_initialized(cfg.fast_fail_key)
-                        && (*st).kernel_base() == base
+                        && (*st).kernel_base() == kernel_base
                         && handshake::fops_matches_live(cfg, &*st)
                     {
-                        return Some(ptr);
+                        return Some(&*st);
                     }
                 }
                 return None;
             }
-            // Re-check stale after acquiring the SMP lock; another CPU may have finished.
             let still_stale = !(*st).is_initialized(cfg.fast_fail_key)
-                || (*st).kernel_base() != base
+                || (*st).kernel_base() != kernel_base
                 || !handshake::fops_matches_live(cfg, &*st)
                 || now
                     < (*st)
@@ -354,6 +357,20 @@ fn scratch_state(cfg: &PatchConfig, resume_pc: u64) -> Option<u64> {
             if still_stale {
                 (*st).magic.store(0, core::sync::atomic::Ordering::Release);
                 protocol::State::zero_except_init_lock(st);
+                if scratch.scratch_size >= SVE_EXT_OFFSET + protocol::SveRuntimeExt::SIZE as u64 {
+                    core::ptr::write_bytes(
+                        (ptr + SVE_EXT_OFFSET) as *mut protocol::SveRuntimeExt,
+                        0,
+                        1,
+                    );
+                }
+                if scratch.scratch_size >= KGSL_TABLE_OFFSET + protocol::KgslTable::SIZE as u64 {
+                    core::ptr::write_bytes(
+                        (ptr + KGSL_TABLE_OFFSET) as *mut protocol::KgslTable,
+                        0,
+                        1,
+                    );
+                }
                 (*st)
                     .nonce_seq
                     .store(1, core::sync::atomic::Ordering::Relaxed);
@@ -366,7 +383,7 @@ fn scratch_state(cfg: &PatchConfig, resume_pc: u64) -> Option<u64> {
                         .store(0, core::sync::atomic::Ordering::Release);
                     return None;
                 }
-                (*st).set_kernel_base(base);
+                (*st).set_kernel_base(kernel_base);
                 (*st)
                     .boot_cntvct
                     .store(now, core::sync::atomic::Ordering::Release);
@@ -376,8 +393,47 @@ fn scratch_state(cfg: &PatchConfig, resume_pc: u64) -> Option<u64> {
                 .init_lock
                 .store(0, core::sync::atomic::Ordering::Release);
         }
+        Some(&*st)
     }
-    Some(ptr)
+}
+
+/// Locate the `State` instance in the writable scratch region, initializing it if needed.
+///
+/// Returns `None` (fail-closed) if `scratch_rva` is unconfigured or misaligned. Recovers
+/// `kernel_base = resume_pc - hook.resume_rva`.
+#[cfg(target_arch = "aarch64")]
+fn scratch_state(cfg: &PatchConfig, resume_pc: u64) -> Option<u64> {
+    let hook = cfg.hook();
+    let base = match handshake::stub_kernel_base(cfg) {
+        Some(b) => b,
+        None => {
+            if hook.resume_rva == 0 || resume_pc < hook.resume_rva {
+                return None;
+            }
+            resume_pc - hook.resume_rva
+        }
+    };
+    let st = unsafe { init_or_get_state(cfg, base) }?;
+    Some(st as *const protocol::State as u64)
+}
+
+/// Locate [`protocol::SveRuntimeExt`] inside page 0 tail.
+#[cfg(target_arch = "aarch64")]
+pub(crate) unsafe fn locate_sve_ext(
+    cfg: &PatchConfig,
+    kernel_base: u64,
+) -> Option<&'static protocol::SveRuntimeExt> {
+    let scratch = cfg.scratch();
+    if scratch.scratch_rva == 0
+        || !scratch.scratch_rva.is_multiple_of(4096)
+        || scratch.scratch_size < SVE_EXT_OFFSET + protocol::SveRuntimeExt::SIZE as u64
+    {
+        return None;
+    }
+    let ext_ptr = kernel_base
+        .checked_add(scratch.scratch_rva)?
+        .checked_add(SVE_EXT_OFFSET)?;
+    Some(unsafe { &*(ext_ptr as *const protocol::SveRuntimeExt) })
 }
 
 /// Read-only state locator for auxiliary hooks: verifies `kernel_base` recovered from

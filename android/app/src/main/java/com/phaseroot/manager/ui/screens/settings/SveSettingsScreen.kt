@@ -68,6 +68,9 @@ fun SveSettingsScreen(
     onToggleAppops: (Boolean) -> Unit,
     onToggleObservationSettings: (Boolean) -> Unit,
     onToggleDecoySu: (Boolean) -> Unit,
+    onToggleKgslIsolation: (Boolean) -> Unit,
+    onTogglePidClockIsolation: (Boolean) -> Unit,
+    onToggleOemBinderGuard: (Boolean) -> Unit,
     onReconcile: () -> Unit,
     onPrune: () -> Unit,
     onManageApps: () -> Unit,
@@ -198,6 +201,36 @@ fun SveSettingsScreen(
                             checked = status.decoySu,
                             isBusy = isBusy,
                             onCheckedChange = onToggleDecoySu,
+                        )
+                        Spacer(modifier = Modifier.height(12.dp))
+                        HorizontalDivider(color = colors.outlineSubtle, thickness = 1.dp)
+                        Spacer(modifier = Modifier.height(12.dp))
+                        SveToggleRow(
+                            title = "KGSL 跨进程 GPU 隔离",
+                            subtitle = "精确匹配 KGSL 32 位 ioctl 命令与 sysfs 负载节点，仅对受隔离应用拦截跨进程上下文/时间线探测与性能计数器，跳过渲染热路径避免驱动冲突。",
+                            checked = status.kgslIsolation,
+                            isBusy = isBusy,
+                            onCheckedChange = onToggleKgslIsolation,
+                        )
+                        Spacer(modifier = Modifier.height(12.dp))
+                        HorizontalDivider(color = colors.outlineSubtle, thickness = 1.dp)
+                        Spacer(modifier = Modifier.height(12.dp))
+                        SveToggleRow(
+                            title = "进程 CPU 时钟与 /proc 一致隔离",
+                            subtitle = "对常驻守护与模块进程统一拦截跨 PID clock_gettime 与 /proc/<pid> 访问（当前受保护 PID：${status.hiddenPidCount}），不干预系统进程与自身线程时钟。",
+                            checked = status.pidClockIsolation,
+                            isBusy = isBusy,
+                            onCheckedChange = onTogglePidClockIsolation,
+                        )
+                        Spacer(modifier = Modifier.height(12.dp))
+                        HorizontalDivider(color = colors.outlineSubtle, thickness = 1.dp)
+                        Spacer(modifier = Modifier.height(12.dp))
+                        SveToggleRow(
+                            title = "定制 ROM 图形层 Binder 隔离（默认关闭）",
+                            subtitle = "基于 Parcel UTF-16 接口描述符校验，仅过滤欧加、努比亚与联想 ZUI 扩展接口，不拦截 AOSP 标准系统服务。",
+                            checked = status.oemBinderGuard,
+                            isBusy = isBusy,
+                            onCheckedChange = onToggleOemBinderGuard,
                         )
                     }
                 }

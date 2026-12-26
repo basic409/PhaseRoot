@@ -1817,6 +1817,9 @@ class DirectKernelBridgeClient(
         appopsConfinement: Boolean?,
         observationSettings: Boolean?,
         decoySu: Boolean?,
+        kgslIsolation: Boolean?,
+        pidClockIsolation: Boolean?,
+        oemBinderGuard: Boolean?,
     ): BridgeResult<com.phaseroot.manager.data.model.SveStatus> =
         withContext(prctlDispatcher) {
             val args = mutableListOf("sve", "config", "set", "--state", storageDir.absolutePath)
@@ -1825,6 +1828,15 @@ class DirectKernelBridgeClient(
             }
             if (observationSettings != null) {
                 args += listOf("--observation-settings", if (observationSettings) "on" else "off")
+            }
+            if (kgslIsolation != null) {
+                args += listOf("--kgsl-isolation", if (kgslIsolation) "on" else "off")
+            }
+            if (pidClockIsolation != null) {
+                args += listOf("--pid-clock-isolation", if (pidClockIsolation) "on" else "off")
+            }
+            if (oemBinderGuard != null) {
+                args += listOf("--oem-binder-guard", if (oemBinderGuard) "on" else "off")
             }
             if (decoySu != null) {
                 args += listOf("--decoy-su", if (decoySu) "on" else "off")
@@ -1912,6 +1924,10 @@ class DirectKernelBridgeClient(
             appopsConfinement = obj.optBoolean("appops_confinement", true),
             observationSettings = obj.optBoolean("observation_settings", true),
             decoySu = obj.optBoolean("decoy_su", false),
+            kgslIsolation = obj.optBoolean("kgsl_isolation", true),
+            pidClockIsolation = obj.optBoolean("pid_clock_isolation", true),
+            oemBinderGuard = obj.optBoolean("oem_binder_guard", false),
+            hiddenPidCount = obj.optInt("hidden_pid_count", 0),
             staleArtifacts = obj.optInt("stale_artifacts", 0),
             uids = intList("uids"),
             runtimeUids = intList("runtime_uids"),

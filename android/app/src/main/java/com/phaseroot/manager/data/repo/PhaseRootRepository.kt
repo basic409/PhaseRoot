@@ -158,10 +158,16 @@ class PhaseRootRepository(
         appopsConfinement: Boolean? = null,
         observationSettings: Boolean? = null,
         decoySu: Boolean? = null,
+        kgslIsolation: Boolean? = null,
+        pidClockIsolation: Boolean? = null,
+        oemBinderGuard: Boolean? = null,
     ): BridgeResult<SveStatus> = activeBridge().sveUpdateConfig(
         appopsConfinement = appopsConfinement,
         observationSettings = observationSettings,
         decoySu = decoySu,
+        kgslIsolation = kgslIsolation,
+        pidClockIsolation = pidClockIsolation,
+        oemBinderGuard = oemBinderGuard,
     ).also { res ->
         if (res is BridgeResult.Success) _sveStatus.value = res.data
     }

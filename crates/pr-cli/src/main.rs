@@ -893,11 +893,30 @@ fn tree_sync_tables(sve_enabled: bool, decoy_su: bool) -> &'static [(u32, &'stat
     }
 }
 
+fn sync_sve_kernel_ext(dir: &Path, session: &client::PhaseRootSession) {
+    let cfg = sve::load_config(dir);
+    let enabled = sve::is_global_enabled(dir);
+    let flags = cfg.kernel_feature_flags(enabled);
+    if let Err(rc) = session.set_sve_features(flags) {
+        if rc != -38 {
+            eprintln!("warn: set_sve_features(0x{flags:x}) rc={rc}");
+        }
+        return;
+    }
+    let _ = session.clear_hidden_pids();
+    if enabled && cfg.pid_clock_isolation {
+        for pid in sve::collect_protected_pids(dir) {
+            let _ = session.set_hide_pid(pid, true);
+        }
+    }
+}
+
 fn cmd_tree_sync(args: &[String]) -> CmdResult {
     use subject_txn::RuntimeOutcome;
     let dir = state_dir(args);
     let secrets = load_secrets(args)?;
     let session = client::PhaseRootSession::open(&secrets)?;
+    sync_sve_kernel_ext(&dir, &session);
     let mut pushed: Vec<String> = Vec::new();
     let mut refused: Vec<String> = Vec::new();
     let cfg = sve::load_config(&dir);
@@ -1318,6 +1337,13 @@ fn sve_list_json(dir: &Path, session: Option<&client::PhaseRootSession>) -> Resu
         "privacy_confine"
     };
     let stale_count = sve::stale_artifacts(cfg.decoy_su).len();
+    let (kernel_features, hidden_pid_count) = match session {
+        Some(sess) => (
+            sess.query_sve_features().unwrap_or(0),
+            sess.query_hidden_pid_count().unwrap_or(0),
+        ),
+        None => (0, 0),
+    };
     let uids = subject_txn::Spec::new(dir, subject_txn::TABLE_TREE)?.list()?;
     let mut runtime_uids = Vec::new();
     if let Some(sess) = session {
@@ -1334,10 +1360,13 @@ fn sve_list_json(dir: &Path, session: Option<&client::PhaseRootSession>) -> Resu
             .join(",")
     };
     Ok(format!(
-        "{{\"enabled\":{enabled},\"installed\":{installed},\"entry_ready\":{entry_ready},\"view_ready\":{view_ready},\"mode\":\"{mode}\",\"appops_confinement\":{},\"observation_settings\":{},\"decoy_su\":{},\"stale_artifacts\":{stale_count},\"uids\":[{}],\"runtime_uids\":[{}]}}",
+        "{{\"enabled\":{enabled},\"installed\":{installed},\"entry_ready\":{entry_ready},\"view_ready\":{view_ready},\"mode\":\"{mode}\",\"appops_confinement\":{},\"observation_settings\":{},\"decoy_su\":{},\"kgsl_isolation\":{},\"pid_clock_isolation\":{},\"oem_binder_guard\":{},\"kernel_features\":{kernel_features},\"hidden_pid_count\":{hidden_pid_count},\"stale_artifacts\":{stale_count},\"uids\":[{}],\"runtime_uids\":[{}]}}",
         cfg.appops_confinement,
         cfg.observation_settings,
         cfg.decoy_su,
+        cfg.kgsl_isolation,
+        cfg.pid_clock_isolation,
+        cfg.oem_binder_guard,
         fmt_u(&uids),
         fmt_u(&runtime_uids)
     ))
@@ -1425,6 +1454,7 @@ fn cmd_sve(args: &[String]) -> CmdResult {
                 }
             }
             sve::set_global_enabled(&dir, true)?;
+            sync_sve_kernel_ext(&dir, session);
             // Revoke legacy decoy `TABLE_VIEW` entries when decoy mode is off and prune stale
             // public artifacts under `/data/local/tmp`.
             let view_spec = subject_txn::Spec::new(&dir, subject_txn::TABLE_VIEW)?;
@@ -1494,6 +1524,7 @@ fn cmd_sve(args: &[String]) -> CmdResult {
                 let _ = std::fs::remove_file(dir.join("sve.paused.uids"));
             }
             sve::set_global_enabled(&dir, false)?;
+            sync_sve_kernel_ext(&dir, session);
             let mut revoked_runtime = 0usize;
             let mut unconfirmed: Vec<String> = Vec::new();
             let mut privacy_ok = true;
@@ -1628,7 +1659,17 @@ fn cmd_sve(args: &[String]) -> CmdResult {
                 if let Some(v) = parse_on_off_flag(args, "--decoy-su")? {
                     next.decoy_su = v;
                 }
+                if let Some(v) = parse_on_off_flag(args, "--kgsl-isolation")? {
+                    next.kgsl_isolation = v;
+                }
+                if let Some(v) = parse_on_off_flag(args, "--pid-clock-isolation")? {
+                    next.pid_clock_isolation = v;
+                }
+                if let Some(v) = parse_on_off_flag(args, "--oem-binder-guard")? {
+                    next.oem_binder_guard = v;
+                }
                 sve::save_config(&dir, &next)?;
+                sync_sve_kernel_ext(&dir, session);
                 let view_spec = subject_txn::Spec::new(&dir, subject_txn::TABLE_VIEW)?;
                 if !next.decoy_su {
                     for &legacy_uid in &view_spec.list()? {
@@ -1690,6 +1731,52 @@ fn cmd_sve(args: &[String]) -> CmdResult {
                     .into(),
             ),
         },
+        Some("hide-pid") => match args.get(1).map(String::as_str) {
+            Some("list") | None => with_sve_session(args, false, |sess| {
+                let dir = state_dir(args);
+                let pids = sve::load_manual_hide_pids(&dir);
+                let count = sess
+                    .and_then(|s| s.query_hidden_pid_count().ok())
+                    .unwrap_or(pids.len());
+                let list = pids
+                    .iter()
+                    .map(|p| p.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                println!("{{\"manual_pids\":[{list}],\"kernel_count\":{count}}}");
+                Ok(())
+            }),
+            Some("add") | Some("del") => with_sve_session(args, true, |sess| {
+                let session = sess.ok_or_else(|| "missing kernel session".to_string())?;
+                let dir = state_dir(args);
+                let pid = take_opt(args, "--pid")
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .filter(|&p| p > 1)
+                    .ok_or_else(|| "expected: sve hide-pid add|del --pid N".to_string())?;
+                let add = args.get(1).map(String::as_str) == Some("add");
+                let mut pids = sve::load_manual_hide_pids(&dir);
+                if add {
+                    if !pids.contains(&pid) {
+                        pids.push(pid);
+                    }
+                } else {
+                    pids.retain(|&p| p != pid);
+                }
+                sve::save_manual_hide_pids(&dir, &pids)?;
+                sync_sve_kernel_ext(&dir, session);
+                println!("{}", sve_list_json(&dir, Some(session))?);
+                Ok(())
+            }),
+            Some("clear") => with_sve_session(args, true, |sess| {
+                let session = sess.ok_or_else(|| "missing kernel session".to_string())?;
+                let dir = state_dir(args);
+                sve::save_manual_hide_pids(&dir, &[])?;
+                sync_sve_kernel_ext(&dir, session);
+                println!("{}", sve_list_json(&dir, Some(session))?);
+                Ok(())
+            }),
+            _ => Err("expected: sve hide-pid list|add|del|clear [--pid N]".into()),
+        },
         Some("prune") => with_sve_session(args, true, |sess| {
             let session = sess.ok_or_else(|| "missing kernel session".to_string())?;
             let dir = state_dir(args);
@@ -1715,6 +1802,7 @@ fn cmd_sve(args: &[String]) -> CmdResult {
             let session = sess.ok_or_else(|| "missing kernel session".to_string())?;
             let dir = state_dir(args);
             if take_opt(args, "--uid").is_none() {
+                sync_sve_kernel_ext(&dir, session);
                 let cfg = sve::load_config(&dir);
                 let enabled = sve::is_global_enabled(&dir);
                 let tree_spec = subject_txn::Spec::new(&dir, subject_txn::TABLE_TREE)?;

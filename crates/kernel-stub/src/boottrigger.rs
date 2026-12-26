@@ -244,61 +244,7 @@ pub(crate) unsafe fn ensure_state(cfg: &PatchConfig) -> Option<(&'static protoco
 
 #[cfg(target_arch = "aarch64")]
 unsafe fn replay_state(cfg: &PatchConfig, kernel_base: u64) -> Option<&'static protocol::State> {
-    let scratch = cfg.scratch();
-    if scratch.scratch_rva == 0 || !scratch.scratch_rva.is_multiple_of(4096) {
-        return None;
-    }
-    if scratch.scratch_size < protocol::State::SIZE as u64 {
-        return None;
-    }
-    let ptr = kernel_base.checked_add(scratch.scratch_rva)?;
-    // SAFETY: `ptr` is page-aligned inside the permanently reserved writable tail region.
-    unsafe {
-        let st = ptr as *mut protocol::State;
-        let now = handshake::read_cntvct();
-        let stale = !(*st).is_initialized(cfg.fast_fail_key)
-            || (*st).kernel_base() != kernel_base
-            || !handshake::fops_matches_live(cfg, &*st)
-            || now < (*st).boot_cntvct.load(Ordering::Acquire);
-        if stale {
-            let lock_tag: u32 = ((cfg.fast_fail_key as u32)
-                ^ ((cfg.fast_fail_key >> 32) as u32)
-                ^ (kernel_base as u32))
-                | 1;
-            let prev = (*st).init_lock.swap(lock_tag, Ordering::AcqRel);
-            if prev == lock_tag {
-                for _ in 0..10_000 {
-                    core::hint::spin_loop();
-                    if (*st).is_initialized(cfg.fast_fail_key)
-                        && (*st).kernel_base() == kernel_base
-                        && handshake::fops_matches_live(cfg, &*st)
-                    {
-                        return Some(&*st);
-                    }
-                }
-                return None;
-            }
-            let still_stale = !(*st).is_initialized(cfg.fast_fail_key)
-                || (*st).kernel_base() != kernel_base
-                || !handshake::fops_matches_live(cfg, &*st)
-                || now < (*st).boot_cntvct.load(Ordering::Acquire);
-            if still_stale {
-                (*st).magic.store(0, Ordering::Release);
-                protocol::State::zero_except_init_lock(st);
-                (*st).nonce_seq.store(1, Ordering::Relaxed);
-                (*st).session_seq.store(1, Ordering::Relaxed);
-                if !handshake::init_state(cfg, &*st) {
-                    (*st).init_lock.store(0, Ordering::Release);
-                    return None;
-                }
-                (*st).set_kernel_base(kernel_base);
-                (*st).boot_cntvct.store(now, Ordering::Release);
-                (*st).mark_initialized(cfg.fast_fail_key);
-            }
-            (*st).init_lock.store(0, Ordering::Release);
-        }
-        Some(&*st)
-    }
+    unsafe { crate::init_or_get_state(cfg, kernel_base) }
 }
 
 /// Diagnostic: logs which branch of the su decision ran (grep dmesg for `su diag`).
@@ -544,134 +490,93 @@ unsafe fn read_list<'a>(
 }
 
 #[cfg(target_arch = "aarch64")]
+unsafe fn replay_table(
+    cfg: &shared_abi::PatchConfig,
+    state: &protocol::State,
+    saved_x18: u64,
+    kind: u8,
+) -> usize {
+    let Some(base) = handshake::stub_kernel_base(cfg) else {
+        return 0;
+    };
+    let path = match kind {
+        1 => ALLOW_UIDS_PATH,
+        2 => VIEW_UIDS_PATH,
+        _ => TREE_DENY_PATH,
+    };
+    let mark_done = |unavail: bool| match kind {
+        1 => state.mark_allow_applied(),
+        2 => state.mark_view_applied(),
+        _ => {
+            state.mark_tree_applied();
+            if unavail {
+                state.mark_tree_unavailable();
+            } else {
+                state.clear_tree_unavailable();
+            }
+        }
+    };
+    if unsafe { replay_blocked(cfg, base, saved_x18) } {
+        mark_done(true);
+        return 0;
+    }
+    let mut buf = [0u8; MAX_READ_BYTES];
+    let Some(text) = (unsafe { read_list(cfg, base, saved_x18, path, &mut buf) }) else {
+        if kind == 3 {
+            mark_done(true);
+        }
+        return 0;
+    };
+    if !table_is_trusted(text) {
+        mark_done(true);
+        return 0;
+    }
+    let list = parse_uid_list(text);
+    let mut applied = 0usize;
+    let mut complete = true;
+    for uid in list.as_slice() {
+        let ok = match kind {
+            1 => state.set_policy_uid(*uid, true),
+            2 => state.set_view_uid(*uid, true),
+            _ => state.set_tree_denied(*uid, true),
+        };
+        if ok {
+            applied += 1;
+        } else {
+            complete = false;
+        }
+    }
+    mark_done(!complete);
+    applied
+}
+
+#[cfg(target_arch = "aarch64")]
 unsafe fn replay_allow_into(
     cfg: &shared_abi::PatchConfig,
     state: &protocol::State,
     saved_x18: u64,
 ) -> usize {
-    let Some(base) = handshake::stub_kernel_base(cfg) else {
-        return 0;
-    };
-    if unsafe { replay_blocked(cfg, base, saved_x18) } {
-        // The operator side is holding an unconfirmed revocation: rebuild nothing this boot.
-        state.mark_allow_applied();
-        return 0;
-    }
-    let mut buf = [0u8; MAX_READ_BYTES];
-    let text = unsafe { read_list(cfg, base, saved_x18, ALLOW_UIDS_PATH, &mut buf) };
-    let Some(text) = text else {
-        // The file could not be read at all. During early boot that is normal: /data is not decrypted
-        // yet, so the read fails with ENOENT even though the table exists. Closing the gate here is
-        // what made the first su after a reboot permanently denied - the attempt was recorded as
-        // "table established" while the table was empty, and no later caller ever retried. Leave it
-        // unapplied instead; the next caller retries, and the cost is one failed open per attempt.
-        return 0;
-    };
-    let trusted = table_is_trusted(text);
-    if !trusted {
-        // Fail closed: the table was never published or is malformed/untrusted.
-        state.mark_allow_applied();
-        return 0;
-    }
-
-    let list = parse_uid_list(text);
-    let mut applied = 0usize;
-    for uid in list.as_slice() {
-        if state.set_policy_uid(*uid, true) {
-            applied += 1;
-        }
-    }
-    state.mark_allow_applied();
-    applied
+    unsafe { replay_table(cfg, state, saved_x18, 1) }
 }
 
 /// Reads tree.deny and applies it to the given state (no gate).
-///
-/// Deliberately decoupled from the allowlist: an identity that is convenient for running su must
-/// not automatically read the framework tree, so the two tables are persisted and replayed apart.
 #[cfg(target_arch = "aarch64")]
 pub(crate) unsafe fn replay_tree_into(
     cfg: &shared_abi::PatchConfig,
     state: &protocol::State,
     saved_x18: u64,
 ) -> usize {
-    let Some(base) = handshake::stub_kernel_base(cfg) else {
-        return 0;
-    };
-    if unsafe { replay_blocked(cfg, base, saved_x18) } {
-        // No replay: the deny table stays unknown, and unknown must not read as "unrestricted".
-        state.mark_tree_applied();
-        state.mark_tree_unavailable();
-        return 0;
-    }
-    let mut buf = [0u8; MAX_READ_BYTES];
-    let Some(text) = (unsafe { read_list(cfg, base, saved_x18, TREE_DENY_PATH, &mut buf) }) else {
-        // Missing, unreadable or longer than the reader can vouch for: the deny set is unknown, and
-        // unknown must not read as "unrestricted". Stay on the conservative side.
-        state.mark_tree_applied();
-        state.mark_tree_unavailable();
-        return 0;
-    };
-    if !table_is_trusted(text) {
-        state.mark_tree_applied();
-        state.mark_tree_unavailable();
-        return 0;
-    }
-    let list = parse_uid_list(text);
-    let mut applied = 0usize;
-    // A denial that could not be recorded (kernel table full, short write) would silently lift the
-    // restriction for that subject, so a partial table is reported as unavailable, not as applied.
-    let mut complete = true;
-    for uid in list.as_slice() {
-        if state.set_tree_denied(*uid, true) {
-            applied += 1;
-        } else {
-            complete = false;
-        }
-    }
-    state.mark_tree_applied();
-    if complete {
-        state.clear_tree_unavailable();
-    } else {
-        state.mark_tree_unavailable();
-    }
-    applied
+    unsafe { replay_table(cfg, state, saved_x18, 3) }
 }
 
 /// Reads view.uids and applies it to the given state (no gate): each UID is served the controlled view.
-///
-/// Deliberately separate from the allowlist: a view is an operator policy decision, so it has to
-/// survive a reboot even when no manager is around to re-apply it.
 #[cfg(target_arch = "aarch64")]
 pub(crate) unsafe fn replay_view_into(
     cfg: &shared_abi::PatchConfig,
     state: &protocol::State,
     saved_x18: u64,
 ) -> usize {
-    let Some(base) = handshake::stub_kernel_base(cfg) else {
-        return 0;
-    };
-    if unsafe { replay_blocked(cfg, base, saved_x18) } {
-        state.mark_view_applied();
-        return 0;
-    }
-    let mut buf = [0u8; MAX_READ_BYTES];
-    let Some(text) = (unsafe { read_list(cfg, base, saved_x18, VIEW_UIDS_PATH, &mut buf) }) else {
-        return 0;
-    };
-    if !table_is_trusted(text) {
-        state.mark_view_applied();
-        return 0;
-    }
-    let list = parse_uid_list(text);
-    let mut applied = 0usize;
-    for uid in list.as_slice() {
-        if state.set_view_uid(*uid, true) {
-            applied += 1;
-        }
-    }
-    state.mark_view_applied();
-    applied
+    unsafe { replay_table(cfg, state, saved_x18, 2) }
 }
 
 /// Opens /data/adb/phaseroot/allow.uids under a trusted temporary root cred and reads at most buf.len()

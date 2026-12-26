@@ -617,6 +617,10 @@ pub struct HookElfOffsets {
     pub stub_vfs_ioctl: usize,
     /// `__orig_vfs_ioctl` offset (stock resume trampoline; 0 when absent).
     pub orig_vfs_ioctl: usize,
+    /// `__stub_clock_gettime` offset (protected-PID CPU clock consistency; 0 when absent).
+    pub stub_clock_gettime: usize,
+    /// `__orig_clock_gettime` offset (stock resume trampoline; 0 when absent).
+    pub orig_clock_gettime: usize,
     /// `__stub_init_module` offset (module blacklist hook; 0 when absent).
     pub stub_init_module: usize,
     /// `__orig_init_module` offset (stock resume trampoline; 0 when absent).
@@ -684,6 +688,8 @@ pub fn find_hook_symbols(elf_path: &Path) -> Result<HookElfOffsets, BlobError> {
     let mut orig_binder_transaction = None;
     let mut stub_vfs_ioctl = None;
     let mut orig_vfs_ioctl = None;
+    let mut stub_clock_gettime = None;
+    let mut orig_clock_gettime = None;
     let mut orig_slow_avc_audit = None;
     let mut stub_init_module = None;
     let mut orig_init_module = None;
@@ -728,6 +734,8 @@ pub fn find_hook_symbols(elf_path: &Path) -> Result<HookElfOffsets, BlobError> {
                             "__orig_binder_transaction" => orig_binder_transaction = Some(st_value),
                             "__stub_vfs_ioctl" => stub_vfs_ioctl = Some(st_value),
                             "__orig_vfs_ioctl" => orig_vfs_ioctl = Some(st_value),
+                            "__stub_clock_gettime" => stub_clock_gettime = Some(st_value),
+                            "__orig_clock_gettime" => orig_clock_gettime = Some(st_value),
                             "__stub_slow_avc_audit" => stub_slow_avc_audit = Some(st_value),
                             "__orig_slow_avc_audit" => orig_slow_avc_audit = Some(st_value),
                             "__stub_init_module" => stub_init_module = Some(st_value),
@@ -778,6 +786,8 @@ pub fn find_hook_symbols(elf_path: &Path) -> Result<HookElfOffsets, BlobError> {
         orig_binder_transaction: orig_binder_transaction.unwrap_or(0),
         stub_vfs_ioctl: stub_vfs_ioctl.unwrap_or(0),
         orig_vfs_ioctl: orig_vfs_ioctl.unwrap_or(0),
+        stub_clock_gettime: stub_clock_gettime.unwrap_or(0),
+        orig_clock_gettime: orig_clock_gettime.unwrap_or(0),
         stub_init_module: stub_init_module.unwrap_or(0),
         orig_init_module: orig_init_module.unwrap_or(0),
         stub_finit_module: stub_finit_module.unwrap_or(0),

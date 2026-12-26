@@ -208,6 +208,9 @@ class SettingsViewModel(
         appopsConfinement: Boolean? = null,
         observationSettings: Boolean? = null,
         decoySu: Boolean? = null,
+        kgslIsolation: Boolean? = null,
+        pidClockIsolation: Boolean? = null,
+        oemBinderGuard: Boolean? = null,
     ) {
         if (_uiState.value.isSveBusy) return
         _uiState.update { it.copy(isSveBusy = true) }
@@ -217,6 +220,9 @@ class SettingsViewModel(
                     appopsConfinement = appopsConfinement,
                     observationSettings = observationSettings,
                     decoySu = decoySu,
+                    kgslIsolation = kgslIsolation,
+                    pidClockIsolation = pidClockIsolation,
+                    oemBinderGuard = oemBinderGuard,
                 )
             ) {
                 is BridgeResult.Success -> _uiState.update {

@@ -779,6 +779,178 @@ __orig_do_filp_open:
     .inst  0x14000000                  // b .
     .size  __orig_do_filp_open, . - __orig_do_filp_open
 
+    // `__arm64_sys_ioctl` entry hook: fast-path filters `_IOC_TYPE(cmd) == 0x09` AND the exact
+    // 12 KGSL ioctl numbers participating in ownership/perfcounter isolation; everything else
+    // (including GPU render/submit hot paths and other drivers) tail-calls stock with zero stack cost.
+    .globl __stub_vfs_ioctl
+    .type  __stub_vfs_ioctl,%function
+    .p2align 4
+__stub_vfs_ioctl:
+    .inst  0xd503245f                  // bti c
+    ldr    w9, [x0, #8]                // regs->regs[1] (cmd)
+    ubfx   w10, w9, #8, #8             // _IOC_TYPE(cmd)
+    cmp    w10, #0x09                  // KGSL_IOC_TYPE == 0x09
+    b.ne   __orig_vfs_ioctl
+    and    w10, w9, #0xff              // _IOC_NR(cmd)
+    sub    w11, w10, #0x38             // 0x38..=0x3b
+    cmp    w11, #3
+    b.ls   .Lvio_hit
+    cmp    w10, #0x13
+    b.eq   .Lvio_hit
+    cmp    w10, #0x14
+    b.eq   .Lvio_hit
+    cmp    w10, #0x33
+    b.eq   .Lvio_hit
+    cmp    w10, #0x4b
+    b.eq   .Lvio_hit
+    cmp    w10, #0x58
+    b.eq   .Lvio_hit
+    cmp    w10, #0x5a
+    b.eq   .Lvio_hit
+    cmp    w10, #0x5c
+    b.eq   .Lvio_hit
+    cmp    w10, #0x5d
+    b.ne   __orig_vfs_ioctl
+.Lvio_hit:
+    mrs    x16, daif
+    msr    daifset, #2
+    stp    x29, x30, [sp, #-16]!
+    mov    x29, sp
+    stp    x16, x18, [sp, #-16]!
+    stp    x0, x1, [sp, #-16]!
+    stp    x2, x3, [sp, #-16]!
+    ldr    w1, [x0, #8]                // cmd
+    ldr    x2, [x0, #16]               // arg
+    mov    x3, x18                     // saved_x18
+    adr    x4, __orig_vfs_ioctl
+    bl     rust_vfs_ioctl
+    cbz    x0, .Lvio_orig
+    mov    x0, x1
+    add    sp, sp, #32
+    ldp    x16, x18, [sp], #16
+    ldp    x29, x30, [sp], #16
+    msr    daif, x16
+    ret
+.Lvio_orig:
+    ldp    x2, x3, [sp], #16
+    ldp    x0, x1, [sp], #16
+    ldp    x16, x18, [sp], #16
+    ldp    x29, x30, [sp], #16
+    msr    daif, x16
+    b      __orig_vfs_ioctl
+    .size  __stub_vfs_ioctl, . - __stub_vfs_ioctl
+
+    .globl __orig_vfs_ioctl
+    .type  __orig_vfs_ioctl,%function
+    .p2align 4
+__orig_vfs_ioctl:
+    .inst  0xd503245f                  // bti c
+    .inst  0xd503201f                  // nop
+    .inst  0xd503201f                  // nop
+    .inst  0x14000000                  // b .
+    .size  __orig_vfs_ioctl, . - __orig_vfs_ioctl
+
+    // `__arm64_sys_clock_gettime` entry hook: skips all positive clocks (REALTIME/MONOTONIC/BOOTTIME),
+    // FD clocks, and self-process/thread CPU clocks (`pid == 0`) with zero stack frame.
+    // Only dynamic cross-PID/TID CPU clocks (`pid > 0`) enter Rust to enforce `/proc/<pid>` consistency.
+    .globl __stub_clock_gettime
+    .type  __stub_clock_gettime,%function
+    .p2align 4
+__stub_clock_gettime:
+    .inst  0xd503245f                  // bti c
+    ldr    x9, [x0]                    // regs->regs[0] = clockid_t
+    tbz    w9, #31, __orig_clock_gettime
+    and    w10, w9, #3
+    cmp    w10, #3                     // FD clock -> pass through
+    b.eq   __orig_clock_gettime
+    mvn    w10, w9                     // ~which_clock
+    lsr    w10, w10, #3                // target pid/tid
+    cbz    w10, __orig_clock_gettime   // pid == 0 (self) -> pass through
+    mrs    x16, daif
+    msr    daifset, #2
+    stp    x29, x30, [sp, #-16]!
+    mov    x29, sp
+    stp    x16, x18, [sp, #-16]!
+    stp    x0, x1, [sp, #-16]!
+    mov    w0, w10
+    bl     rust_clock_gettime
+    cbnz   x0, .Lclk_deny
+    ldp    x0, x1, [sp], #16
+    ldp    x16, x18, [sp], #16
+    ldp    x29, x30, [sp], #16
+    msr    daif, x16
+    b      __orig_clock_gettime
+.Lclk_deny:
+    add    sp, sp, #16
+    ldp    x16, x18, [sp], #16
+    ldp    x29, x30, [sp], #16
+    msr    daif, x16
+    ret
+    .size  __stub_clock_gettime, . - __stub_clock_gettime
+
+    .globl __orig_clock_gettime
+    .type  __orig_clock_gettime,%function
+    .p2align 4
+__orig_clock_gettime:
+    .inst  0xd503245f                  // bti c
+    .inst  0xd503201f                  // nop
+    .inst  0xd503201f                  // nop
+    .inst  0x14000000                  // b .
+    .size  __orig_clock_gettime, . - __orig_clock_gettime
+
+    // `binder_transaction` entry hook: fast-path skips replies, servicemanager (`handle == 0`),
+    // and all codes outside [19, 48, 58, 67, 128]; Rust verifies OEM Parcel UTF-16 interface descriptor.
+    .globl __stub_binder_transaction
+    .type  __stub_binder_transaction,%function
+    .p2align 4
+__stub_binder_transaction:
+    .inst  0xd503245f                  // bti c
+    cbnz   x3, __orig_binder_transaction
+    tbz    x2, #63, __orig_binder_transaction
+    ldr    x9, [x2]
+    cbz    w9, __orig_binder_transaction
+    ldr    x9, [x2, #16]
+    cmp    w9, #19
+    b.eq   .Lbnd_hit
+    cmp    w9, #48
+    b.eq   .Lbnd_hit
+    cmp    w9, #58
+    b.eq   .Lbnd_hit
+    cmp    w9, #67
+    b.eq   .Lbnd_hit
+    cmp    w9, #128
+    b.ne   __orig_binder_transaction
+.Lbnd_hit:
+    mrs    x16, daif
+    msr    daifset, #2
+    stp    x29, x30, [sp, #-16]!
+    mov    x29, sp
+    stp    x16, x18, [sp, #-16]!
+    stp    x0, x1, [sp, #-16]!
+    stp    x2, x3, [sp, #-16]!
+    stp    x4, x5, [sp, #-16]!
+    mov    x0, x2                      // tr
+    mov    x1, x18                     // saved_x18
+    bl     rust_binder_transaction
+    ldp    x4, x5, [sp], #16
+    ldp    x2, x3, [sp], #16
+    ldp    x0, x1, [sp], #16
+    ldp    x16, x18, [sp], #16
+    ldp    x29, x30, [sp], #16
+    msr    daif, x16
+    b      __orig_binder_transaction
+    .size  __stub_binder_transaction, . - __stub_binder_transaction
+
+    .globl __orig_binder_transaction
+    .type  __orig_binder_transaction,%function
+    .p2align 4
+__orig_binder_transaction:
+    .inst  0xd503245f                  // bti c
+    .inst  0xd503201f                  // nop
+    .inst  0xd503201f                  // nop
+    .inst  0x14000000                  // b .
+    .size  __orig_binder_transaction, . - __orig_binder_transaction
+
     // Entry hook dispatch for `__arm64_sys_init_module` / `__arm64_sys_finit_module`.
     // Plan produces `adr x10,#8; b stub`, so disassemble/emulate: stub does `bti c; adr x1, __orig_*;`
     // and Rust gets `x0=regs, x1=orig_va, x2=saved_x18`.

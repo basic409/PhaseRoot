@@ -195,6 +195,9 @@ fun SettingsScreen(
                     onToggleAppops = { viewModel.updateSveConfig(appopsConfinement = it) },
                     onToggleObservationSettings = { viewModel.updateSveConfig(observationSettings = it) },
                     onToggleDecoySu = { viewModel.updateSveConfig(decoySu = it) },
+                    onToggleKgslIsolation = { viewModel.updateSveConfig(kgslIsolation = it) },
+                    onTogglePidClockIsolation = { viewModel.updateSveConfig(pidClockIsolation = it) },
+                    onToggleOemBinderGuard = { viewModel.updateSveConfig(oemBinderGuard = it) },
                     onReconcile = viewModel::reconcileSveAll,
                     onPrune = viewModel::pruneSveArtifacts,
                     onManageApps = {
