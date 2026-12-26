@@ -289,7 +289,6 @@ pub fn build_view_path_from_tail(
 /// followed by `/` or end-of-path, returning the underlying root-relative path.
 ///
 /// Leaves lookalikes such as `/proc/1/rootx/...` untouched.
-#[cfg(any(target_arch = "aarch64", test))]
 fn strip_one_proc_root(text: &[u8]) -> Option<&[u8]> {
     if let Some(after) = text.strip_prefix(b"/proc/self") {
         return strip_proc_root_suffix(after);

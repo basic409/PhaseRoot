@@ -882,14 +882,14 @@ where
 /// The kernel establishes a table from its derived file only on first use, and a subject that never
 /// touches the su path never triggers that replay - which is how an isolated application kept seeing
 /// /proc after a reboot while the file already listed it. This makes the establishment explicit at boot.
-fn tree_sync_tables(sve_enabled: bool) -> &'static [(u32, &'static str)] {
-    if sve_enabled {
-        &[
+fn tree_sync_tables(sve_enabled: bool, decoy_su: bool) -> &'static [(u32, &'static str)] {
+    match (sve_enabled, decoy_su) {
+        (false, _) => &[],
+        (true, false) => &[(subject_txn::TABLE_TREE, "tree_deny")],
+        (true, true) => &[
             (subject_txn::TABLE_TREE, "tree_deny"),
             (subject_txn::TABLE_VIEW, "view"),
-        ]
-    } else {
-        &[]
+        ],
     }
 }
 
@@ -900,7 +900,8 @@ fn cmd_tree_sync(args: &[String]) -> CmdResult {
     let session = client::PhaseRootSession::open(&secrets)?;
     let mut pushed: Vec<String> = Vec::new();
     let mut refused: Vec<String> = Vec::new();
-    let tables = tree_sync_tables(sve::is_global_enabled(&dir));
+    let cfg = sve::load_config(&dir);
+    let tables = tree_sync_tables(sve::is_global_enabled(&dir), cfg.decoy_su);
     for &(table, label) in tables {
         let spec = subject_txn::Spec::new(&dir, table)?;
         let Ok(list) = spec.list() else {
@@ -1307,9 +1308,16 @@ fn runtime_subject_table(
 }
 fn sve_list_json(dir: &Path, session: Option<&client::PhaseRootSession>) -> Result<String, String> {
     let enabled = sve::is_global_enabled(dir);
+    let cfg = sve::load_config(dir);
     let entry_ready = Path::new(sve::DEFAULT_SVE).is_file();
     let view_ready = Path::new(sve::DEFAULT_ROOT_TREE).is_dir();
     let installed = entry_ready && view_ready;
+    let mode = if cfg.decoy_su {
+        "decoy_view"
+    } else {
+        "privacy_confine"
+    };
+    let stale_count = sve::stale_artifacts(cfg.decoy_su).len();
     let uids = subject_txn::Spec::new(dir, subject_txn::TABLE_TREE)?.list()?;
     let mut runtime_uids = Vec::new();
     if let Some(sess) = session {
@@ -1326,10 +1334,26 @@ fn sve_list_json(dir: &Path, session: Option<&client::PhaseRootSession>) -> Resu
             .join(",")
     };
     Ok(format!(
-        "{{\"enabled\":{enabled},\"installed\":{installed},\"entry_ready\":{entry_ready},\"view_ready\":{view_ready},\"mode\":\"privacy_confine\",\"uids\":[{}],\"runtime_uids\":[{}]}}",
+        "{{\"enabled\":{enabled},\"installed\":{installed},\"entry_ready\":{entry_ready},\"view_ready\":{view_ready},\"mode\":\"{mode}\",\"appops_confinement\":{},\"observation_settings\":{},\"decoy_su\":{},\"stale_artifacts\":{stale_count},\"uids\":[{}],\"runtime_uids\":[{}]}}",
+        cfg.appops_confinement,
+        cfg.observation_settings,
+        cfg.decoy_su,
         fmt_u(&uids),
         fmt_u(&runtime_uids)
     ))
+}
+
+fn parse_on_off_flag(args: &[String], name: &str) -> Result<Option<bool>, String> {
+    let Some(raw) = take_opt(args, name) else {
+        return Ok(None);
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" => Ok(Some(true)),
+        "0" | "false" | "off" | "no" => Ok(Some(false)),
+        other => Err(format!(
+            "invalid value for {name}: {other} (expected on|off)"
+        )),
+    }
 }
 
 fn with_sve_session<F>(args: &[String], require_secrets: bool, f: F) -> CmdResult
@@ -1376,7 +1400,12 @@ fn cmd_sve(args: &[String]) -> CmdResult {
         Some("enable") => with_sve_session(args, true, |sess| {
             let session = sess.ok_or_else(|| "missing kernel session".to_string())?;
             let dir = state_dir(args);
-            let decoy_su = has_flag(args, "--decoy-su");
+            let cfg = sve::load_config(&dir);
+            let decoy_su = has_flag(args, "--decoy-su") || cfg.decoy_su;
+            let priv_policy = privacy::PrivacyPolicy {
+                appops: cfg.appops_confinement,
+                observation_settings: cfg.observation_settings,
+            };
             if decoy_su {
                 let entry_ready = Path::new(sve::DEFAULT_SVE).is_file();
                 let view_ready = Path::new(sve::DEFAULT_ROOT_TREE).is_dir();
@@ -1396,25 +1425,16 @@ fn cmd_sve(args: &[String]) -> CmdResult {
                 }
             }
             sve::set_global_enabled(&dir, true)?;
-            // Revoke any legacy decoy `TABLE_VIEW` entries (exposing fake su/ksu/magisk triggers detectors)
-            // and replay `TABLE_TREE` (zero-leak privacy confinement) instead.
+            // Revoke legacy decoy `TABLE_VIEW` entries when decoy mode is off and prune stale
+            // public artifacts under `/data/local/tmp`.
             let view_spec = subject_txn::Spec::new(&dir, subject_txn::TABLE_VIEW)?;
-            for &legacy_uid in &view_spec.list()? {
-                let _ = subject_txn::commit(&view_spec, legacy_uid, false, || {
-                    runtime_subject_table(session, subject_txn::TABLE_VIEW, legacy_uid, false)
-                });
-            }
-            // Default TABLE_TREE mode does not serve `.pr_sve` / `.pr_sve_view`; clean up stale
-            // public artifacts under `/data/local/tmp` so enabling SVE does not leak ELF/fake trees.
-            if !decoy_su && view_spec.list()?.is_empty() {
-                for stale in [
-                    sve::DEFAULT_SVE,
-                    "/data/local/tmp/.pr_sve.bak",
-                    "/data/local/tmp/.pr_sve.log",
-                ] {
-                    let _ = std::fs::remove_file(stale);
+            if !decoy_su {
+                for &legacy_uid in &view_spec.list()? {
+                    let _ = subject_txn::commit(&view_spec, legacy_uid, false, || {
+                        runtime_subject_table(session, subject_txn::TABLE_VIEW, legacy_uid, false)
+                    });
                 }
-                let _ = std::fs::remove_dir_all(sve::DEFAULT_ROOT_TREE);
+                let _ = sve::prune_stale_artifacts(false);
             }
             let tree_spec = subject_txn::Spec::new(&dir, subject_txn::TABLE_TREE)?;
             let paused_path = dir.join("sve.paused.uids");
@@ -1437,7 +1457,8 @@ fn cmd_sve(args: &[String]) -> CmdResult {
                     runtime_subject_table(session, subject_txn::TABLE_TREE, uid, true)
                 });
                 if uid >= 10000 {
-                    if let Err(e) = privacy::apply(uid, &dir.to_string_lossy()) {
+                    if let Err(e) = privacy::apply_policy(uid, &dir.to_string_lossy(), priv_policy)
+                    {
                         privacy_ok = false;
                         privacy_error = Some(format!("uid {uid}: {e}"));
                         eprintln!("warn: sve enable privacy apply failed for uid {uid}: {e}");
@@ -1534,7 +1555,12 @@ fn cmd_sve(args: &[String]) -> CmdResult {
             }
             let uid = parse_uid_flag(args)
                 .map_err(|e| format!("{e}（expected: sve feed|clean --uid N）"))?;
-            let decoy_su = has_flag(args, "--decoy-su");
+            let cfg = sve::load_config(&dir);
+            let decoy_su = has_flag(args, "--decoy-su") || cfg.decoy_su;
+            let priv_policy = privacy::PrivacyPolicy {
+                appops: cfg.appops_confinement,
+                observation_settings: cfg.observation_settings,
+            };
             let view_spec = subject_txn::Spec::new(&dir, subject_txn::TABLE_VIEW)?;
             let tree_spec = subject_txn::Spec::new(&dir, subject_txn::TABLE_TREE)?;
             let out = if decoy_su {
@@ -1558,7 +1584,7 @@ fn cmd_sve(args: &[String]) -> CmdResult {
             let mut privacy_error: Option<String> = None;
             if uid >= 10000 {
                 let res = if on {
-                    privacy::apply(uid, &dir.to_string_lossy())
+                    privacy::apply_policy(uid, &dir.to_string_lossy(), priv_policy)
                 } else {
                     privacy::revert(uid, &dir.to_string_lossy())
                 };
@@ -1583,11 +1609,144 @@ fn cmd_sve(args: &[String]) -> CmdResult {
             }
             Ok(())
         }),
+        Some("config") => match args.get(1).map(String::as_str) {
+            Some("get") | None => with_sve_session(args, false, |sess| {
+                println!("{}", sve_list_json(&state_dir(args), sess)?);
+                Ok(())
+            }),
+            Some("set") => with_sve_session(args, true, |sess| {
+                let session = sess.ok_or_else(|| "missing kernel session".to_string())?;
+                let dir = state_dir(args);
+                let prev = sve::load_config(&dir);
+                let mut next = prev;
+                if let Some(v) = parse_on_off_flag(args, "--appops-confinement")? {
+                    next.appops_confinement = v;
+                }
+                if let Some(v) = parse_on_off_flag(args, "--observation-settings")? {
+                    next.observation_settings = v;
+                }
+                if let Some(v) = parse_on_off_flag(args, "--decoy-su")? {
+                    next.decoy_su = v;
+                }
+                sve::save_config(&dir, &next)?;
+                let view_spec = subject_txn::Spec::new(&dir, subject_txn::TABLE_VIEW)?;
+                if !next.decoy_su {
+                    for &legacy_uid in &view_spec.list()? {
+                        let _ = subject_txn::commit(&view_spec, legacy_uid, false, || {
+                            runtime_subject_table(
+                                session,
+                                subject_txn::TABLE_VIEW,
+                                legacy_uid,
+                                false,
+                            )
+                        });
+                    }
+                    let _ = sve::prune_stale_artifacts(false);
+                } else if sve::is_global_enabled(&dir) {
+                    let entry_ready = Path::new(sve::DEFAULT_SVE).is_file();
+                    let view_ready = Path::new(sve::DEFAULT_ROOT_TREE).is_dir();
+                    if !entry_ready || !view_ready {
+                        let src = take_opt(args, "--bin")
+                            .or_else(|| take_opt(args, "--src"))
+                            .unwrap_or_else(|| dir.join("bin").join("pr-sve").display().to_string());
+                        if Path::new(&src).is_file() {
+                            sve::install(&[
+                                "--bin".to_string(),
+                                src,
+                                "--state".to_string(),
+                                dir.display().to_string(),
+                            ])?;
+                        }
+                    }
+                }
+                if sve::is_global_enabled(&dir) {
+                    let turned_off_priv = (prev.appops_confinement && !next.appops_confinement)
+                        || (prev.observation_settings && !next.observation_settings);
+                    let priv_policy = privacy::PrivacyPolicy {
+                        appops: next.appops_confinement,
+                        observation_settings: next.observation_settings,
+                    };
+                    let tree_spec = subject_txn::Spec::new(&dir, subject_txn::TABLE_TREE)?;
+                    for &uid in &tree_spec.list()? {
+                        if uid >= 10000 {
+                            if turned_off_priv {
+                                let _ = privacy::revert(uid, &dir.to_string_lossy());
+                            }
+                            if priv_policy.appops || priv_policy.observation_settings {
+                                let _ = privacy::apply_policy(
+                                    uid,
+                                    &dir.to_string_lossy(),
+                                    priv_policy,
+                                );
+                            }
+                        }
+                    }
+                }
+                println!("{}", sve_list_json(&dir, Some(session))?);
+                Ok(())
+            }),
+            _ => Err(
+                "expected: sve config get|set [--appops-confinement on|off] [--observation-settings on|off] [--decoy-su on|off]"
+                    .into(),
+            ),
+        },
+        Some("prune") => with_sve_session(args, true, |sess| {
+            let session = sess.ok_or_else(|| "missing kernel session".to_string())?;
+            let dir = state_dir(args);
+            let cfg = sve::load_config(&dir);
+            if !cfg.decoy_su {
+                let view_spec = subject_txn::Spec::new(&dir, subject_txn::TABLE_VIEW)?;
+                for &legacy_uid in &view_spec.list()? {
+                    let _ = subject_txn::commit(&view_spec, legacy_uid, false, || {
+                        runtime_subject_table(session, subject_txn::TABLE_VIEW, legacy_uid, false)
+                    });
+                }
+            }
+            let pruned = sve::prune_stale_artifacts(cfg.decoy_su);
+            let base = sve_list_json(&dir, Some(session))?;
+            let full = match base.strip_suffix('}') {
+                Some(prefix) => format!("{prefix},\"pruned\":{pruned}}}"),
+                None => base,
+            };
+            println!("{full}");
+            Ok(())
+        }),
         Some("reconcile") => with_sve_session(args, true, |sess| {
             let session = sess.ok_or_else(|| "missing kernel session".to_string())?;
+            let dir = state_dir(args);
+            if take_opt(args, "--uid").is_none() {
+                let cfg = sve::load_config(&dir);
+                let enabled = sve::is_global_enabled(&dir);
+                let tree_spec = subject_txn::Spec::new(&dir, subject_txn::TABLE_TREE)?;
+                let view_spec = subject_txn::Spec::new(&dir, subject_txn::TABLE_VIEW)?;
+                if !cfg.decoy_su {
+                    for &legacy_uid in &view_spec.list()? {
+                        let _ = subject_txn::commit(&view_spec, legacy_uid, false, || {
+                            runtime_subject_table(
+                                session,
+                                subject_txn::TABLE_VIEW,
+                                legacy_uid,
+                                false,
+                            )
+                        });
+                    }
+                    let _ = sve::prune_stale_artifacts(false);
+                }
+                let priv_policy = privacy::PrivacyPolicy {
+                    appops: cfg.appops_confinement,
+                    observation_settings: cfg.observation_settings,
+                };
+                for &uid in &tree_spec.list()? {
+                    let _ = runtime_subject_table(session, subject_txn::TABLE_TREE, uid, enabled);
+                    if enabled && uid >= 10000 {
+                        let _ = privacy::apply_policy(uid, &dir.to_string_lossy(), priv_policy);
+                    }
+                }
+                println!("{}", sve_list_json(&dir, Some(session))?);
+                return Ok(());
+            }
             let uid = parse_uid_flag(args)
                 .map_err(|e| format!("{e}（expected: sve reconcile --uid N [--on|--off]）"))?;
-            let dir = state_dir(args);
             let table = if has_flag(args, "--decoy-su") {
                 subject_txn::TABLE_VIEW
             } else {
@@ -1629,7 +1788,7 @@ fn cmd_sve(args: &[String]) -> CmdResult {
             Ok(())
         }),
         _ => Err(
-            "expected: sve list|enable|disable | sve install [--bin PATH] [--entry-path PATH] [--root-tree DIR] [--view-src DIR] [--state DIR] (deprecated no-op: --shim-dir/--no-shim) | sve status [--state DIR] [--entry-path PATH] [--root-tree DIR] | sve verify [--state DIR] [--entry-path PATH] [--root-tree DIR] [--declare-unprobed UID,UID] | sve tables | sve feed|clean|reconcile --uid N"
+            "expected: sve list|enable|disable|config|prune | sve install [--bin PATH] [--entry-path PATH] [--root-tree DIR] [--view-src DIR] [--state DIR] (deprecated no-op: --shim-dir/--no-shim) | sve status [--state DIR] [--entry-path PATH] [--root-tree DIR] | sve verify [--state DIR] [--entry-path PATH] [--root-tree DIR] [--declare-unprobed UID,UID] | sve tables | sve feed|clean --uid N | sve reconcile [--uid N [--on|--off]]"
                 .into(),
         ),
     }
@@ -5528,8 +5687,9 @@ mod tests {
 
     #[test]
     fn tree_sync_skips_tables_when_sve_disabled() {
-        assert!(super::tree_sync_tables(false).is_empty());
-        assert_eq!(super::tree_sync_tables(true).len(), 2);
+        assert!(super::tree_sync_tables(false, false).is_empty());
+        assert_eq!(super::tree_sync_tables(true, false).len(), 1);
+        assert_eq!(super::tree_sync_tables(true, true).len(), 2);
     }
 
     #[test]

@@ -154,6 +154,26 @@ class PhaseRootRepository(
         }
     }
 
+    suspend fun updateSveConfig(
+        appopsConfinement: Boolean? = null,
+        observationSettings: Boolean? = null,
+        decoySu: Boolean? = null,
+    ): BridgeResult<SveStatus> = activeBridge().sveUpdateConfig(
+        appopsConfinement = appopsConfinement,
+        observationSettings = observationSettings,
+        decoySu = decoySu,
+    ).also { res ->
+        if (res is BridgeResult.Success) _sveStatus.value = res.data
+    }
+
+    suspend fun pruneSveArtifacts(): BridgeResult<SveStatus> = activeBridge().svePruneArtifacts().also { res ->
+        if (res is BridgeResult.Success) _sveStatus.value = res.data
+    }
+
+    suspend fun reconcileSveAll(): BridgeResult<SveStatus> = activeBridge().sveReconcileAll().also { res ->
+        if (res is BridgeResult.Success) _sveStatus.value = res.data
+    }
+
     suspend fun getBootPropStatus() = activeBridge().propStatus()
 
     suspend fun setBootPropHardened(enable: Boolean) = activeBridge().propHarden(enable)

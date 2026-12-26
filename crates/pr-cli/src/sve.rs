@@ -59,6 +59,110 @@ const PUBLISHED_RECORD: &str = "view.published";
 /// Experimental global SVE switch file inside the state directory (`"1\n"` = enabled).
 pub const SVE_ENABLED_FILE: &str = "sve.enabled";
 
+/// Fine-grained SVE configuration file inside the state directory.
+pub const SVE_CONFIG_FILE: &str = "sve.conf";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SveConfig {
+    pub appops_confinement: bool,
+    pub observation_settings: bool,
+    pub decoy_su: bool,
+}
+
+impl Default for SveConfig {
+    fn default() -> Self {
+        Self {
+            appops_confinement: true,
+            observation_settings: true,
+            decoy_su: false,
+        }
+    }
+}
+
+fn parse_bool_flag(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" => Some(true),
+        "0" | "false" | "off" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+pub fn load_config(state_dir: &Path) -> SveConfig {
+    let mut cfg = SveConfig::default();
+    let Ok(text) = std::fs::read_to_string(state_dir.join(SVE_CONFIG_FILE)) else {
+        return cfg;
+    };
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let Some(b) = parse_bool_flag(v) else {
+            continue;
+        };
+        match k.trim() {
+            "appops_confinement" => cfg.appops_confinement = b,
+            "observation_settings" => cfg.observation_settings = b,
+            "decoy_su" => cfg.decoy_su = b,
+            _ => {}
+        }
+    }
+    cfg
+}
+
+pub fn save_config(state_dir: &Path, cfg: &SveConfig) -> Result<(), String> {
+    std::fs::create_dir_all(state_dir)
+        .map_err(|e| format!("mkdir {}: {e}", state_dir.display()))?;
+    let body = format!(
+        "appops_confinement={}\nobservation_settings={}\ndecoy_su={}\n",
+        u8::from(cfg.appops_confinement),
+        u8::from(cfg.observation_settings),
+        u8::from(cfg.decoy_su),
+    );
+    crate::safe_fs::write_private_atomic(&state_dir.join(SVE_CONFIG_FILE), body.as_bytes())
+}
+
+pub fn stale_artifacts(decoy_su: bool) -> Vec<&'static str> {
+    let mut candidates = vec![
+        "/data/local/tmp/.pr_sve.bak",
+        "/data/local/tmp/.pr_sve.log",
+        DEFAULT_SHIM_DIR,
+        "/data/local/tmp/.pr_bootstrap",
+        "/data/local/tmp/.prs.sock.lock",
+        "/data/local/tmp/.prs.sock.log",
+    ];
+    if !decoy_su {
+        candidates.push(DEFAULT_SVE);
+        candidates.push(DEFAULT_ROOT_TREE);
+    }
+    candidates
+        .into_iter()
+        .filter(|p| Path::new(p).symlink_metadata().is_ok())
+        .collect()
+}
+
+pub fn prune_stale_artifacts(decoy_su: bool) -> usize {
+    let mut removed = 0usize;
+    for path_str in stale_artifacts(decoy_su) {
+        let p = Path::new(path_str);
+        let Ok(meta) = p.symlink_metadata() else {
+            continue;
+        };
+        let ok = if meta.file_type().is_dir() {
+            std::fs::remove_dir_all(p).is_ok()
+        } else {
+            std::fs::remove_file(p).is_ok()
+        };
+        if ok {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 pub fn is_global_enabled(state_dir: &Path) -> bool {
     std::fs::read_to_string(state_dir.join(SVE_ENABLED_FILE))
         .ok()
@@ -2845,6 +2949,26 @@ mod tests {
             take(&a, "--bin").or_else(|| take(&a, "--src")),
             Some("/tmp/custom-sve")
         );
+    }
+
+    #[test]
+    fn sve_config_default_and_round_trip() {
+        let dir = std::env::temp_dir().join(format!("pr_sve_cfg_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let def = load_config(&dir);
+        assert_eq!(def, SveConfig::default());
+        assert!(def.appops_confinement);
+        assert!(def.observation_settings);
+        assert!(!def.decoy_su);
+
+        let updated = SveConfig {
+            appops_confinement: false,
+            observation_settings: true,
+            decoy_su: true,
+        };
+        save_config(&dir, &updated).expect("save config");
+        assert_eq!(load_config(&dir), updated);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]

@@ -265,12 +265,54 @@ fn snapshot_with(
     Ok(format!("#privacy v2\n{body}sha256={digest}\n"))
 }
 
+/// Per-dimension switches for framework-level privacy confinement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrivacyPolicy {
+    pub appops: bool,
+    pub observation_settings: bool,
+}
+
+impl Default for PrivacyPolicy {
+    fn default() -> Self {
+        Self {
+            appops: true,
+            observation_settings: true,
+        }
+    }
+}
+
+impl PrivacyPolicy {
+    pub fn from_state_dir(state_dir: &str) -> Self {
+        let cfg = crate::sve::load_config(std::path::Path::new(state_dir));
+        Self {
+            appops: cfg.appops_confinement,
+            observation_settings: cfg.observation_settings,
+        }
+    }
+}
+
 /// Applies the isolation and verifies every step by reading it back.
 pub fn apply(uid: u32, state_dir: &str) -> Result<String, String> {
     apply_with(&RealPlatformTools, uid, state_dir)
 }
 
+pub fn apply_policy(uid: u32, state_dir: &str, policy: PrivacyPolicy) -> Result<String, String> {
+    apply_with_policy(&RealPlatformTools, uid, state_dir, policy)
+}
+
 pub fn apply_with(tools: &dyn PlatformTools, uid: u32, state_dir: &str) -> Result<String, String> {
+    apply_with_policy(tools, uid, state_dir, PrivacyPolicy::default())
+}
+
+pub fn apply_with_policy(
+    tools: &dyn PlatformTools,
+    uid: u32,
+    state_dir: &str,
+    policy: PrivacyPolicy,
+) -> Result<String, String> {
+    if !policy.appops && !policy.observation_settings {
+        return revert_with(tools, uid, state_dir);
+    }
     let _lock = lock_uid_privacy(state_dir, uid)?;
     let packages = tools.packages_for_uid(uid)?;
     if packages.is_empty() {
@@ -285,79 +327,83 @@ pub fn apply_with(tools: &dyn PlatformTools, uid: u32, state_dir: &str) -> Resul
         crate::safe_fs::write_private_atomic(std::path::Path::new(&path), snap.as_bytes())?;
     }
     let mut items = Vec::new();
-    for pkg in &packages {
-        for op in DENIED_OPS {
-            // Leave ops that are already at native `default` / `deny` / `ignore` untouched so
-            // SVE-on does not stamp an explicit 6-op package deny override detectable via
-            // `cmd appops get` / `AppOpsManager.unsafeCheckOpNoThrow`.
-            let current = tools.appops_mode(pkg, op);
-            if let Ok(ref mode) = current {
-                if matches!(mode.as_str(), "default" | "deny" | "ignore") {
-                    items.push(Item {
-                        name: format!("appops {pkg} {op}"),
-                        ok: true,
-                        detail: format!("already native {mode} (no override written)"),
-                    });
-                    continue;
-                }
-            }
-            let applied = tools.set_appops(pkg, op, "deny");
-            let observed = tools.appops_mode(pkg, op);
-            let ok = applied.is_ok() && observed.as_deref().is_ok_and(is_denied);
-            items.push(Item {
-                name: format!("appops {pkg} {op}"),
-                ok,
-                detail: match (&applied, &observed) {
-                    (Err(e), _) => e.clone(),
-                    (_, Ok(mode)) => format!("read back: {mode}"),
-                    (_, Err(e)) => format!("read back: {e}"),
-                },
-            });
-        }
-    }
-    for key in OBSERVATION_SETTINGS {
-        let current = tools.read_setting(key)?;
-        let mut next = current.clone();
+    if policy.appops {
         for pkg in &packages {
-            next = remove_package_components(&next, pkg);
-        }
-        if next == current {
-            items.push(Item {
-                name: format!("setting {key}"),
-                ok: true,
-                detail: "already free of this subject".to_string(),
-            });
-            continue;
-        }
-        // Removing the last observer must delete the setting (restoring native `null`), not write "".
-        let wrote = if next.is_empty() {
-            tools.delete_setting(key)
-        } else {
-            tools.write_setting(key, &next)
-        };
-        match tools.read_setting(key) {
-            Ok(observed) => {
-                let still = packages
-                    .iter()
-                    .find(|p| list_contains_package(&observed, p));
+            for op in DENIED_OPS {
+                // Leave ops that are already at native `default` / `deny` / `ignore` untouched so
+                // SVE-on does not stamp an explicit 6-op package deny override detectable via
+                // `cmd appops get` / `AppOpsManager.unsafeCheckOpNoThrow`.
+                let current = tools.appops_mode(pkg, op);
+                if let Ok(ref mode) = current {
+                    if matches!(mode.as_str(), "default" | "deny" | "ignore") {
+                        items.push(Item {
+                            name: format!("appops {pkg} {op}"),
+                            ok: true,
+                            detail: format!("already native {mode} (no override written)"),
+                        });
+                        continue;
+                    }
+                }
+                let applied = tools.set_appops(pkg, op, "deny");
+                let observed = tools.appops_mode(pkg, op);
+                let ok = applied.is_ok() && observed.as_deref().is_ok_and(is_denied);
                 items.push(Item {
-                    name: format!("setting {key}"),
-                    ok: wrote.is_ok() && still.is_none(),
-                    detail: match (wrote, still) {
-                        (Err(e), _) => e,
-                        (_, Some(p)) => format!("read back still lists {p}"),
-                        (_, None) => "read back: cleared".to_string(),
+                    name: format!("appops {pkg} {op}"),
+                    ok,
+                    detail: match (&applied, &observed) {
+                        (Err(e), _) => e.clone(),
+                        (_, Ok(mode)) => format!("read back: {mode}"),
+                        (_, Err(e)) => format!("read back: {e}"),
                     },
                 });
             }
-            Err(e) => items.push(Item {
-                name: format!("setting {key}"),
-                ok: false,
-                detail: match wrote {
-                    Err(we) => format!("write error: {we}; read back error: {e}"),
-                    Ok(()) => format!("read back error: {e}"),
-                },
-            }),
+        }
+    }
+    if policy.observation_settings {
+        for key in OBSERVATION_SETTINGS {
+            let current = tools.read_setting(key)?;
+            let mut next = current.clone();
+            for pkg in &packages {
+                next = remove_package_components(&next, pkg);
+            }
+            if next == current {
+                items.push(Item {
+                    name: format!("setting {key}"),
+                    ok: true,
+                    detail: "already free of this subject".to_string(),
+                });
+                continue;
+            }
+            // Removing the last observer must delete the setting (restoring native `null`), not write "".
+            let wrote = if next.is_empty() {
+                tools.delete_setting(key)
+            } else {
+                tools.write_setting(key, &next)
+            };
+            match tools.read_setting(key) {
+                Ok(observed) => {
+                    let still = packages
+                        .iter()
+                        .find(|p| list_contains_package(&observed, p));
+                    items.push(Item {
+                        name: format!("setting {key}"),
+                        ok: wrote.is_ok() && still.is_none(),
+                        detail: match (wrote, still) {
+                            (Err(e), _) => e,
+                            (_, Some(p)) => format!("read back still lists {p}"),
+                            (_, None) => "read back: cleared".to_string(),
+                        },
+                    });
+                }
+                Err(e) => items.push(Item {
+                    name: format!("setting {key}"),
+                    ok: false,
+                    detail: match wrote {
+                        Err(we) => format!("write error: {we}; read back error: {e}"),
+                        Ok(()) => format!("read back error: {e}"),
+                    },
+                }),
+            }
         }
     }
     Ok(render_with_retention(uid, &packages, &path, &items, true))
@@ -439,7 +485,11 @@ pub fn revert_with(tools: &dyn PlatformTools, uid: u32, state_dir: &str) -> Resu
             if !OBSERVATION_SETTINGS.contains(&key) || value.chars().any(|c| c.is_control()) {
                 continue;
             }
-            let wrote = tools.write_setting(key, value);
+            let wrote = if value.is_empty() {
+                tools.delete_setting(key)
+            } else {
+                tools.write_setting(key, value)
+            };
             match tools.read_setting(key) {
                 Ok(observed) => items.push(Item {
                     name: format!("setting {key}"),
@@ -622,22 +672,27 @@ pub fn drift_count(uid: u32, state_dir: &str) -> Result<usize, String> {
 pub fn drift_count_with(
     tools: &dyn PlatformTools,
     uid: u32,
-    _state_dir: &str,
+    state_dir: &str,
 ) -> Result<usize, String> {
+    let policy = PrivacyPolicy::from_state_dir(state_dir);
     let packages = tools.packages_for_uid(uid)?;
     let mut drift = 0usize;
-    for pkg in &packages {
-        for op in DENIED_OPS {
-            let mode = tools.appops_mode(pkg, op)?;
-            if !is_denied(&mode) {
-                drift += 1;
+    if policy.appops {
+        for pkg in &packages {
+            for op in DENIED_OPS {
+                let mode = tools.appops_mode(pkg, op)?;
+                if !is_denied(&mode) {
+                    drift += 1;
+                }
             }
         }
     }
-    for key in OBSERVATION_SETTINGS {
-        let value = tools.read_setting(key)?;
-        if packages.iter().any(|p| list_contains_package(&value, p)) {
-            drift += 1;
+    if policy.observation_settings {
+        for key in OBSERVATION_SETTINGS {
+            let value = tools.read_setting(key)?;
+            if packages.iter().any(|p| list_contains_package(&value, p)) {
+                drift += 1;
+            }
         }
     }
     Ok(drift)
@@ -649,6 +704,7 @@ pub fn reconcile(state_dir: &str) -> Result<String, String> {
 }
 
 pub fn reconcile_with(tools: &dyn PlatformTools, state_dir: &str) -> Result<String, String> {
+    let policy = PrivacyPolicy::from_state_dir(state_dir);
     let dir = format!("{state_dir}/privacy");
     let entries = match std::fs::read_dir(&dir) {
         Ok(e) => e,
@@ -671,6 +727,20 @@ pub fn reconcile_with(tools: &dyn PlatformTools, state_dir: &str) -> Result<Stri
     let mut items = Vec::new();
     let mut total = 0usize;
     for uid in &uids {
+        if !policy.appops && !policy.observation_settings {
+            let (unconfirmed, err) = match revert_with(tools, *uid, state_dir) {
+                Ok(report) => (count_unconfirmed(&report), String::new()),
+                Err(e) => (1, e),
+            };
+            total += unconfirmed;
+            let mut item = format!("{{\"uid\":{uid},\"drift\":0,\"unconfirmed\":{unconfirmed}");
+            if !err.is_empty() {
+                item.push_str(&format!(",\"error\":\"{}\"", one_line(&err)));
+            }
+            item.push('}');
+            items.push(item);
+            continue;
+        }
         let (drift, drift_error) = match drift_count_with(tools, *uid, state_dir) {
             Ok(d) => (d, String::new()),
             Err(e) => (usize::MAX, e),
@@ -678,7 +748,7 @@ pub fn reconcile_with(tools: &dyn PlatformTools, state_dir: &str) -> Result<Stri
         let (unconfirmed, apply_error) = if drift == 0 && drift_error.is_empty() {
             (0, String::new())
         } else {
-            match apply_with(tools, *uid, state_dir) {
+            match apply_with_policy(tools, *uid, state_dir, policy) {
                 Ok(report) => (count_unconfirmed(&report), String::new()),
                 Err(e) => (1, e),
             }
@@ -1136,6 +1206,69 @@ mod tests {
         assert!(!rep.contains("EVIL_OP"), "{rep}");
         assert!(rep.contains("enabled_accessibility_services"), "{rep}");
         assert!(rep.contains("PROJECT_MEDIA"), "{rep}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn revert_deletes_empty_secure_setting_instead_of_writing_empty_string() {
+        let dir = std::env::temp_dir().join(format!("pr-priv-del-rev-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tools = MockTools::new();
+        let snap_dir = dir.join("privacy");
+        std::fs::create_dir_all(&snap_dir).unwrap();
+        let body = "setting=enabled_accessibility_services=\nop=com.test.app PROJECT_MEDIA allow\n";
+        let digest = crate::sha256::sha256_hex(body.as_bytes());
+        std::fs::write(
+            snap_dir.join("10319.state"),
+            format!("#privacy v2\n{body}sha256={digest}\n"),
+        )
+        .unwrap();
+        let rep = revert_with(&tools, 10319, &dir.to_string_lossy()).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&rep).unwrap();
+        assert_eq!(parsed["unconfirmed"], 0, "rep={rep}");
+        assert!(
+            tools
+                .deleted_settings
+                .borrow()
+                .iter()
+                .any(|k| k == "enabled_accessibility_services"),
+            "reverting an empty setting must delete the key to restore native null"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_with_policy_skips_disabled_dimensions_and_creates_no_snapshot_when_both_off() {
+        let dir = std::env::temp_dir().join(format!("pr-priv-policy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tools = MockTools::new();
+        let rep = apply_with_policy(
+            &tools,
+            10319,
+            &dir.to_string_lossy(),
+            PrivacyPolicy {
+                appops: false,
+                observation_settings: false,
+            },
+        )
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&rep).unwrap();
+        assert_eq!(parsed["snapshot_retained"], false);
+        assert!(!dir.join("privacy").join("10319.state").exists());
+        assert!(tools.set_op_calls.borrow().is_empty());
+
+        let rep_ops = apply_with_policy(
+            &tools,
+            10319,
+            &dir.to_string_lossy(),
+            PrivacyPolicy {
+                appops: true,
+                observation_settings: false,
+            },
+        )
+        .unwrap();
+        assert!(rep_ops.contains("appops "), "{rep_ops}");
+        assert!(!rep_ops.contains("setting "), "{rep_ops}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

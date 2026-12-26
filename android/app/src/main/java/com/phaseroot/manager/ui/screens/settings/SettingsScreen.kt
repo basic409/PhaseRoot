@@ -38,6 +38,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
@@ -91,6 +92,12 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+private enum class SettingsSubPage {
+    NONE,
+    SVE,
+    ABOUT,
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
@@ -98,6 +105,7 @@ fun SettingsScreen(
     isExpandedWidth: Boolean = false,
     modifier: Modifier = Modifier,
     onOpenUninstall: () -> Unit = {},
+    onNavigateToSuperuser: () -> Unit = {},
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val colors = PhaseRootThemeTokens.colors
@@ -107,7 +115,7 @@ fun SettingsScreen(
     val resolver = context.contentResolver
     val scope = rememberCoroutineScope()
     var entranceSettled by rememberSaveable { mutableStateOf(false) }
-    var showAboutScreen by rememberSaveable { mutableStateOf(false) }
+    var activeSubPage by rememberSaveable { mutableStateOf(SettingsSubPage.NONE) }
 
     LaunchedEffect(Unit) {
         if (!entranceSettled) {
@@ -155,12 +163,12 @@ fun SettingsScreen(
     ) { innerPadding ->
         val bottomSpace = if (isExpandedWidth) 28.dp else 108.dp
         AnimatedContent(
-            targetState = showAboutScreen,
+            targetState = activeSubPage,
             transitionSpec = {
                 if (reducedMotion) {
                     fadeIn(tween(MotionSpecs.REDUCED_FADE_MS)) togetherWith
                         fadeOut(tween(MotionSpecs.REDUCED_FADE_MS))
-                } else if (targetState) {
+                } else if (targetState != SettingsSubPage.NONE) {
                     (slideInHorizontally(MotionSpecs.drawerTween(260)) { it / 4 } + fadeIn(MotionSpecs.standardTween(200))) togetherWith
                         (slideOutHorizontally(MotionSpecs.drawerTween(220)) { -it / 6 } + fadeOut(MotionSpecs.fastExitTween(140)))
                 } else {
@@ -168,17 +176,33 @@ fun SettingsScreen(
                         (slideOutHorizontally(MotionSpecs.drawerTween(220)) { it / 4 } + fadeOut(MotionSpecs.fastExitTween(140)))
                 }
             },
-            label = "settings_about_nav",
+            label = "settings_subpage_nav",
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding),
-        ) { isAbout ->
-            if (isAbout) {
-                AboutScreen(
+        ) { subPage ->
+            when (subPage) {
+                SettingsSubPage.ABOUT -> AboutScreen(
                     isExpandedWidth = isExpandedWidth,
-                    onBack = { showAboutScreen = false },
+                    onBack = { activeSubPage = SettingsSubPage.NONE },
                 )
-            } else {
+                SettingsSubPage.SVE -> SveSettingsScreen(
+                    status = state.sveStatus,
+                    isBusy = state.isSveBusy,
+                    isExpandedWidth = isExpandedWidth,
+                    onBack = { activeSubPage = SettingsSubPage.NONE },
+                    onToggleEnabled = viewModel::setSveEnabled,
+                    onToggleAppops = { viewModel.updateSveConfig(appopsConfinement = it) },
+                    onToggleObservationSettings = { viewModel.updateSveConfig(observationSettings = it) },
+                    onToggleDecoySu = { viewModel.updateSveConfig(decoySu = it) },
+                    onReconcile = viewModel::reconcileSveAll,
+                    onPrune = viewModel::pruneSveArtifacts,
+                    onManageApps = {
+                        activeSubPage = SettingsSubPage.NONE
+                        onNavigateToSuperuser()
+                    },
+                )
+                SettingsSubPage.NONE -> {
         Column(
             modifier = Modifier.fillMaxSize(),
         ) {
@@ -239,39 +263,96 @@ fun SettingsScreen(
 
             item(key = "experimental_section") {
                 StaggeredEntrance(index = 1, animate = !entranceSettled) {
-                    SettingsGroup(title = "实验性功能") {
-                        SettingToggleRow(
-                            title = "SVE",
-                            subtitle = "Subject View Emulation，为未授权应用提供独立视图隔离，开启后可在「授权」页按应用配置。",
-                            checked = state.sveStatus.enabled,
-                            isBusy = state.isSveBusy,
-                            onCheckedChange = {
-                                if (!state.isSveBusy) viewModel.setSveEnabled(it)
-                            },
+                    val sveInteraction = remember { MutableInteractionSource() }
+                    val svePressed by sveInteraction.collectIsPressedAsState()
+                    val svePressBg by animateColorAsState(
+                        targetValue = if (svePressed) colors.surface2.copy(alpha = 0.65f) else colors.surface2.copy(alpha = 0f),
+                        animationSpec = tween(if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else 140),
+                        label = "sve_entry_press_bg",
+                    )
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Text(
+                            text = "隔离与视图",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = colors.textSecondary,
+                            modifier = Modifier.padding(start = 4.dp, bottom = 8.dp),
                         )
-                        Spacer(modifier = Modifier.height(8.dp))
-                        val statusText = when {
-                            state.isSveBusy -> "正在切换 SVE..."
-                            state.sveStatus.enabled && state.sveStatus.runtimeUids.size != state.sveStatus.uids.size ->
-                                "已启用 · 内核生效 ${state.sveStatus.runtimeUids.size} / 已配置 ${state.sveStatus.uids.size} 个应用"
-                            state.sveStatus.enabled -> "已启用 · 生效应用 ${state.sveStatus.runtimeUids.size} 个"
-                            else -> "未启用"
-                        }
-                        val statusColor by animateColorAsState(
-                            targetValue = if (state.sveStatus.enabled) MaterialTheme.colorScheme.primary else colors.textSecondary,
-                            animationSpec = tween(if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else 180),
-                            label = "sve_status_color",
-                        )
-                        Crossfade(
-                            targetState = statusText,
-                            animationSpec = tween(if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else 200),
-                            label = "sve_status_text",
-                        ) { text ->
-                            Text(
-                                text = text,
-                                style = PhaseRootMonoStyle,
-                                color = statusColor,
-                            )
+                        AntCard(
+                            shape = RoundedCornerShape(18.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .pressScale(pressedScale = 0.985f),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .drawBehind { drawRect(svePressBg) }
+                                    .clickable(
+                                        interactionSource = sveInteraction,
+                                        indication = null,
+                                    ) { activeSubPage = SettingsSubPage.SVE }
+                                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = if (state.sveStatus.enabled) colors.primary.copy(alpha = 0.14f) else colors.surface2,
+                                    tonalElevation = 0.dp,
+                                    shadowElevation = 0.dp,
+                                    border = null,
+                                    modifier = Modifier.size(40.dp),
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Shield,
+                                            contentDescription = null,
+                                            tint = if (state.sveStatus.enabled) colors.primary else colors.textPrimary,
+                                            modifier = Modifier.size(20.dp),
+                                        )
+                                    }
+                                }
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "SVE 隔离设置",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = colors.textPrimary,
+                                    )
+                                    Spacer(modifier = Modifier.height(2.dp))
+                                    val modeText = if (state.sveStatus.decoySu) "仿真视图" else "隐私隔离"
+                                    val statusText = when {
+                                        state.isSveBusy -> "正在切换 SVE..."
+                                        state.sveStatus.enabled && state.sveStatus.runtimeUids.size != state.sveStatus.uids.size ->
+                                            "已启用 · $modeText · 内核 ${state.sveStatus.runtimeUids.size}/${state.sveStatus.uids.size}"
+                                        state.sveStatus.enabled -> "已启用 · $modeText · 生效应用 ${state.sveStatus.runtimeUids.size} 个"
+                                        else -> "未启用 · 点击配置独立隔离策略"
+                                    }
+                                    val statusColor by animateColorAsState(
+                                        targetValue = if (state.sveStatus.enabled) MaterialTheme.colorScheme.primary else colors.textSecondary,
+                                        animationSpec = tween(if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else 180),
+                                        label = "sve_status_color",
+                                    )
+                                    Crossfade(
+                                        targetState = statusText,
+                                        animationSpec = tween(if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else 200),
+                                        label = "sve_status_text",
+                                    ) { text ->
+                                        Text(
+                                            text = text,
+                                            style = PhaseRootMonoStyle,
+                                            color = statusColor,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                                Icon(
+                                    imageVector = Icons.Rounded.ChevronRight,
+                                    contentDescription = "进入 SVE 隔离设置",
+                                    tint = colors.textSecondary,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
                         }
                     }
                 }
@@ -622,7 +703,7 @@ fun SettingsScreen(
                                 .clickable(
                                     interactionSource = aboutInteraction,
                                     indication = null,
-                                ) { showAboutScreen = true }
+                                ) { activeSubPage = SettingsSubPage.ABOUT }
                                 .padding(horizontal = 16.dp, vertical = 14.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -665,6 +746,7 @@ fun SettingsScreen(
             }
         }
             }
+        }
         }
     }
 

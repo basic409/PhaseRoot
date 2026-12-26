@@ -1813,6 +1813,89 @@ class DirectKernelBridgeClient(
             )
         }
 
+    override suspend fun sveUpdateConfig(
+        appopsConfinement: Boolean?,
+        observationSettings: Boolean?,
+        decoySu: Boolean?,
+    ): BridgeResult<com.phaseroot.manager.data.model.SveStatus> =
+        withContext(prctlDispatcher) {
+            val args = mutableListOf("sve", "config", "set", "--state", storageDir.absolutePath)
+            if (appopsConfinement != null) {
+                args += listOf("--appops-confinement", if (appopsConfinement) "on" else "off")
+            }
+            if (observationSettings != null) {
+                args += listOf("--observation-settings", if (observationSettings) "on" else "off")
+            }
+            if (decoySu != null) {
+                args += listOf("--decoy-su", if (decoySu) "on" else "off")
+                if (decoySu) {
+                    val sveBin = File(File(appContext?.applicationInfo?.nativeLibraryDir ?: ""), "libpr_sve.so")
+                    if (sveBin.isFile) {
+                        args += listOf("--bin", sveBin.absolutePath)
+                    }
+                }
+            }
+            val completed = when (val outcome = launchPrctlWithKey(*args.toTypedArray())) {
+                is PolicyCliOutcome.Completed -> outcome
+                is PolicyCliOutcome.NotStarted -> return@withContext BridgeResult.Error("ENOTSTARTED", outcome.reason)
+                is PolicyCliOutcome.Unknown -> return@withContext BridgeResult.Error("EIO", outcome.reason)
+            }
+            val line = completed.stdout.lineSequence().map { it.trim() }
+                .lastOrNull { it.startsWith("{") && it.contains("\"enabled\"") }
+            if (completed.rc != 0 || line == null) {
+                return@withContext BridgeResult.Error(
+                    "EIO",
+                    completed.stderr.ifBlank { "SVE 策略更新失败 (rc=${completed.rc})" },
+                )
+            }
+            runCatching { parseSveStatus(JSONObject(line)) }.fold(
+                onSuccess = { BridgeResult.Success(it) },
+                onFailure = { BridgeResult.Error("EPARSE", it.message ?: "SVE 策略结果解析失败") },
+            )
+        }
+
+    override suspend fun svePruneArtifacts(): BridgeResult<com.phaseroot.manager.data.model.SveStatus> =
+        withContext(prctlDispatcher) {
+            val completed = when (val outcome = launchPrctlWithKey("sve", "prune", "--state", storageDir.absolutePath)) {
+                is PolicyCliOutcome.Completed -> outcome
+                is PolicyCliOutcome.NotStarted -> return@withContext BridgeResult.Error("ENOTSTARTED", outcome.reason)
+                is PolicyCliOutcome.Unknown -> return@withContext BridgeResult.Error("EIO", outcome.reason)
+            }
+            val line = completed.stdout.lineSequence().map { it.trim() }
+                .lastOrNull { it.startsWith("{") && it.contains("\"enabled\"") }
+            if (completed.rc != 0 || line == null) {
+                return@withContext BridgeResult.Error(
+                    "EIO",
+                    completed.stderr.ifBlank { "SVE 残留清理失败 (rc=${completed.rc})" },
+                )
+            }
+            runCatching { parseSveStatus(JSONObject(line)) }.fold(
+                onSuccess = { BridgeResult.Success(it) },
+                onFailure = { BridgeResult.Error("EPARSE", it.message ?: "SVE 清理结果解析失败") },
+            )
+        }
+
+    override suspend fun sveReconcileAll(): BridgeResult<com.phaseroot.manager.data.model.SveStatus> =
+        withContext(prctlDispatcher) {
+            val completed = when (val outcome = launchPrctlWithKey("sve", "reconcile", "--state", storageDir.absolutePath)) {
+                is PolicyCliOutcome.Completed -> outcome
+                is PolicyCliOutcome.NotStarted -> return@withContext BridgeResult.Error("ENOTSTARTED", outcome.reason)
+                is PolicyCliOutcome.Unknown -> return@withContext BridgeResult.Error("EIO", outcome.reason)
+            }
+            val line = completed.stdout.lineSequence().map { it.trim() }
+                .lastOrNull { it.startsWith("{") && it.contains("\"enabled\"") }
+            if (completed.rc != 0 || line == null) {
+                return@withContext BridgeResult.Error(
+                    "EIO",
+                    completed.stderr.ifBlank { "SVE 状态对齐失败 (rc=${completed.rc})" },
+                )
+            }
+            runCatching { parseSveStatus(JSONObject(line)) }.fold(
+                onSuccess = { BridgeResult.Success(it) },
+                onFailure = { BridgeResult.Error("EPARSE", it.message ?: "SVE 对齐结果解析失败") },
+            )
+        }
+
     private fun parseSveStatus(obj: JSONObject): com.phaseroot.manager.data.model.SveStatus {
         fun intList(key: String): List<Int> {
             val arr = obj.optJSONArray(key) ?: return emptyList()
@@ -1825,6 +1908,11 @@ class DirectKernelBridgeClient(
             installed = obj.optBoolean("installed", false),
             entryReady = obj.optBoolean("entry_ready", false),
             viewReady = obj.optBoolean("view_ready", false),
+            mode = obj.optString("mode", "privacy_confine"),
+            appopsConfinement = obj.optBoolean("appops_confinement", true),
+            observationSettings = obj.optBoolean("observation_settings", true),
+            decoySu = obj.optBoolean("decoy_su", false),
+            staleArtifacts = obj.optInt("stale_artifacts", 0),
             uids = intList("uids"),
             runtimeUids = intList("runtime_uids"),
         )

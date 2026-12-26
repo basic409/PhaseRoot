@@ -404,6 +404,7 @@ private fun AnimatedTabContent(
                                     onSelectTab(PhaseRootTab.HOME)
                                     homeVm.openUninstallSheet()
                                 },
+                                onNavigateToSuperuser = { onSelectTab(PhaseRootTab.SUPERUSER) },
                             )
                         }
                     }

@@ -329,6 +329,11 @@ data class SveStatus(
     val installed: Boolean = false,
     val entryReady: Boolean = false,
     val viewReady: Boolean = false,
+    val mode: String = "privacy_confine",
+    val appopsConfinement: Boolean = true,
+    val observationSettings: Boolean = true,
+    val decoySu: Boolean = false,
+    val staleArtifacts: Int = 0,
     val uids: List<Int> = emptyList(),
     val runtimeUids: List<Int> = emptyList(),
 )

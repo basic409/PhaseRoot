@@ -204,6 +204,86 @@ class SettingsViewModel(
         }
     }
 
+    fun updateSveConfig(
+        appopsConfinement: Boolean? = null,
+        observationSettings: Boolean? = null,
+        decoySu: Boolean? = null,
+    ) {
+        if (_uiState.value.isSveBusy) return
+        _uiState.update { it.copy(isSveBusy = true) }
+        viewModelScope.launch {
+            when (
+                val res = repository.updateSveConfig(
+                    appopsConfinement = appopsConfinement,
+                    observationSettings = observationSettings,
+                    decoySu = decoySu,
+                )
+            ) {
+                is BridgeResult.Success -> _uiState.update {
+                    it.copy(
+                        isSveBusy = false,
+                        sveStatus = res.data,
+                        snackbarMessage = "SVE 策略已更新",
+                    )
+                }
+                is BridgeResult.Error -> _uiState.update {
+                    it.copy(
+                        isSveBusy = false,
+                        snackbarMessage = res.message.ifBlank { "更新 SVE 策略失败" },
+                    )
+                }
+            }
+        }
+    }
+
+    fun pruneSveArtifacts() {
+        if (_uiState.value.isSveBusy) return
+        _uiState.update { it.copy(isSveBusy = true) }
+        viewModelScope.launch {
+            when (val res = repository.pruneSveArtifacts()) {
+                is BridgeResult.Success -> _uiState.update {
+                    it.copy(
+                        isSveBusy = false,
+                        sveStatus = res.data,
+                        snackbarMessage = if (res.data.staleArtifacts == 0) {
+                            "临时残留产物已清理完成"
+                        } else {
+                            "仍有 ${res.data.staleArtifacts} 项残留产物未清理"
+                        },
+                    )
+                }
+                is BridgeResult.Error -> _uiState.update {
+                    it.copy(
+                        isSveBusy = false,
+                        snackbarMessage = res.message.ifBlank { "清理残留产物失败" },
+                    )
+                }
+            }
+        }
+    }
+
+    fun reconcileSveAll() {
+        if (_uiState.value.isSveBusy) return
+        _uiState.update { it.copy(isSveBusy = true) }
+        viewModelScope.launch {
+            when (val res = repository.reconcileSveAll()) {
+                is BridgeResult.Success -> _uiState.update {
+                    it.copy(
+                        isSveBusy = false,
+                        sveStatus = res.data,
+                        snackbarMessage = "内核生效 ${res.data.runtimeUids.size} / 已配置 ${res.data.uids.size} 个应用",
+                    )
+                }
+                is BridgeResult.Error -> _uiState.update {
+                    it.copy(
+                        isSveBusy = false,
+                        snackbarMessage = res.message.ifBlank { "对齐内核状态失败" },
+                    )
+                }
+            }
+        }
+    }
+
     fun setThemeMode(mode: ThemeMode) = repository.setThemeMode(mode)
 
     fun setReducedMotion(enabled: Boolean) = repository.setReducedMotion(enabled)

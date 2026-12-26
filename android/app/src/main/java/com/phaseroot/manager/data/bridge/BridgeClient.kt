@@ -103,6 +103,19 @@ interface PhaseRootBridge {
 
     suspend fun sveSetUid(uid: Int, enabled: Boolean): BridgeResult<com.phaseroot.manager.data.model.SveUidResult> =
         BridgeResult.Error("EUNSUPPORTED", "当前连接不支持 SVE 主体配置")
+
+    suspend fun sveUpdateConfig(
+        appopsConfinement: Boolean? = null,
+        observationSettings: Boolean? = null,
+        decoySu: Boolean? = null,
+    ): BridgeResult<com.phaseroot.manager.data.model.SveStatus> =
+        BridgeResult.Error("EUNSUPPORTED", "当前连接不支持 SVE 策略配置")
+
+    suspend fun svePruneArtifacts(): BridgeResult<com.phaseroot.manager.data.model.SveStatus> =
+        BridgeResult.Error("EUNSUPPORTED", "当前连接不支持 SVE 残留清理")
+
+    suspend fun sveReconcileAll(): BridgeResult<com.phaseroot.manager.data.model.SveStatus> =
+        BridgeResult.Error("EUNSUPPORTED", "当前连接不支持 SVE 状态对齐")
 }
 
 /**
