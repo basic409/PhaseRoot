@@ -619,6 +619,7 @@ fn install_entry_inner(args: &[String]) -> Result<(), String> {
     let need_elevate = client::current_euid() != 0;
     if need_elevate {
         session.elevate().map_err(|e| format!("elevate: {e}"))?;
+        normalize_elevated_selinux_domain();
     }
     let res = (|| -> Result<(), String> {
         // Read the public key after elevation: `/data/adb/phaseroot/keys/pub.hex` is root-only (0600).
@@ -736,7 +737,7 @@ fn cmd_verify(args: &[String]) -> CmdResult {
 /// Prevents PhaseRoot privileged writes from stamping random MCS categories onto `/data/misc/keystore`,
 /// `/metadata`, or `/data/system`, which would cause stock `keystore2`/`vold` to fail on stock boot.
 #[cfg(unix)]
-fn normalize_elevated_selinux_domain() {
+pub(crate) fn normalize_elevated_selinux_domain() {
     if client::current_euid() != 0 {
         return;
     }
@@ -754,7 +755,7 @@ fn normalize_elevated_selinux_domain() {
 }
 
 #[cfg(not(unix))]
-fn normalize_elevated_selinux_domain() {}
+pub(crate) fn normalize_elevated_selinux_domain() {}
 
 fn cmd_exec(args: &[String]) -> CmdResult {
     let secrets = load_secrets(args)?;

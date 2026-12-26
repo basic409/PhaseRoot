@@ -130,8 +130,6 @@ pub fn verdict(name: &[u8], writable: bool, is_init: bool) -> Verdict {
 
 #[cfg(target_arch = "aarch64")]
 use crate::handshake::{self, HookOutcome};
-#[cfg(target_arch = "aarch64")]
-use shared_abi::PatchConfig;
 
 /// Whether struct filename->name (offset 0x00) is exactly TARGET_PATH.
 ///
@@ -174,29 +172,31 @@ unsafe fn is_target_filename(filename_ptr: u64) -> bool {
 ///
 /// Must run at EL1 with a valid SP_EL0 holding current.
 #[cfg(target_arch = "aarch64")]
-unsafe fn is_init_subject(cfg: &PatchConfig) -> bool {
-    handshake::current_tgid(cfg) == Some(1) && handshake::current_uid(cfg) == Some(0)
+unsafe fn is_init_subject() -> bool {
+    handshake::current_tgid() == Some(1) && handshake::current_uid() == Some(0)
 }
 
-/// Full admission check: returns the config snapshot when this lookup must be redirected.
+/// Full admission check: returns the recovered kernel base when this lookup must be redirected.
 ///
-/// The cheap path comparison runs first so the 512-byte config snapshot is only paid for the exact
+/// The cheap path comparison runs first so the config block is only read for the exact
 /// target path (a handful of lookups per boot), never for ordinary /system/... traffic.
 ///
 /// # Safety
 ///
-/// Same as is_target_filename plus a valid SP_EL1 for crate::config_snapshot.
+/// Same as is_target_filename plus a valid SP_EL1.
 #[cfg(target_arch = "aarch64")]
-unsafe fn prepare(filename_ptr: u64, writable: bool) -> Option<PatchConfig> {
+unsafe fn prepare(filename_ptr: u64, writable: bool) -> Option<u64> {
     if !unsafe { is_target_filename(filename_ptr) } {
         return None;
     }
-    let cfg = unsafe { crate::config_snapshot() }?;
-    let is_init = unsafe { is_init_subject(&cfg) };
+    if !crate::fast_config_ready() {
+        return None;
+    }
+    let is_init = unsafe { is_init_subject() };
     // The name already matched above; the pure policy is re-run here so the decision itself stays
     // host-testable (same predicate, same byte-exact comparison).
     match verdict(TARGET_PATH, writable, is_init) {
-        Verdict::Redirect => Some(cfg),
+        Verdict::Redirect => handshake::stub_kernel_base_from(crate::fast_stub_rva()),
         Verdict::PassThrough => None,
     }
 }
@@ -222,8 +222,46 @@ pub unsafe fn intercept_lookup(
     if !REDIRECT_ENABLED {
         return None;
     }
-    let cfg = unsafe { prepare(filename, false) }?;
-    let kernel_base = handshake::stub_kernel_base(&cfg)?;
+    let kernel_base = unsafe { prepare(filename, false) }?;
+    // SAFETY: kernel_base came from the live config; redirect_file_call invokes the stock
+    // filename_lookup with the substituted struct filename pointer.
+    let redirected = unsafe {
+        handshake::redirect_file_call(
+            kernel_base,
+            saved_x18,
+            BACKING_CSTR,
+            orig_va,
+            dfd,
+            flags,
+            path,
+            root,
+            false,
+            true,
+        )
+    };
+    if !needs_fallback(redirected.value as u64) {
+        return Some(redirected);
+    }
+    // Second attempt without the credential switch (see intercept_filp_open).
+    let plain = unsafe {
+        handshake::redirect_file_call(
+            kernel_base,
+            saved_x18,
+            BACKING_CSTR,
+            orig_va,
+            dfd,
+            flags,
+            path,
+            root,
+            false,
+            false,
+        )
+    };
+    if !needs_fallback(plain.value as u64) {
+        return Some(plain);
+    }
+    // Backing lookup failed (absent, not mounted, missing slots): serve the original path.
+    // filename_lookup only writes the caller path on success, so re-running it here is safe.
     extern "C" {
         fn call_kernel5(
             target: u64,
@@ -235,31 +273,6 @@ pub unsafe fn intercept_lookup(
             a4: u64,
         ) -> i64;
     }
-    // SAFETY: cfg/kernel_base came from the live config; the callback only calls the stock
-    // filename_lookup with the substituted struct filename pointer.
-    let redirected = unsafe {
-        handshake::with_redirected_filename(
-            &cfg,
-            kernel_base,
-            saved_x18,
-            BACKING_CSTR,
-            |new_fname, _, _| call_kernel5(orig_va, saved_x18, dfd, new_fname, flags, path, root),
-        )
-    };
-    if !needs_fallback(redirected.value as u64) {
-        return Some(redirected);
-    }
-    // Second attempt without the credential switch (see intercept_filp_open).
-    let plain = unsafe {
-        handshake::with_plain_filename(&cfg, kernel_base, saved_x18, BACKING_CSTR, |new_fname| {
-            call_kernel5(orig_va, saved_x18, dfd, new_fname, flags, path, root)
-        })
-    };
-    if !needs_fallback(plain.value as u64) {
-        return Some(plain);
-    }
-    // Backing lookup failed (absent, not mounted, missing slots): serve the original path.
-    // filename_lookup only writes the caller path on success, so re-running it here is safe.
     // SAFETY: Same stock entry; the original struct filename pointer is still owned by the caller.
     let original = unsafe { call_kernel5(orig_va, saved_x18, dfd, filename, flags, path, root) };
     Some(HookOutcome {
@@ -294,7 +307,7 @@ pub unsafe fn intercept_filp_open(
     // safe, redirecting an open that may create or truncate the backing file is not.
     let writable = !handshake::is_valid_kernel_ptr(op)
         || (unsafe { handshake::read_u32_at(op, 0) } & WRITABLE_OPEN_MASK) != 0;
-    let cfg = unsafe { prepare(pathname, writable) }?;
+    let kernel_base = unsafe { prepare(pathname, writable) }?;
     if DIAGNOSTIC_FAIL_TARGET {
         // Proves the hook fires: init will fail to parse the target rc and log it.
         return Some(HookOutcome {
@@ -302,29 +315,23 @@ pub unsafe fn intercept_filp_open(
             value: -2,
         });
     }
-    let kernel_base = handshake::stub_kernel_base(&cfg)?;
     extern "C" {
         fn call_kernel(target: u64, saved_x18: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> i64;
     }
-    // SAFETY: Same reasoning as intercept_lookup; restore_opened_file_cred returns f_cred and
-    // f_security to init's own credentials after the init_cred traversal.
+    // SAFETY: Same reasoning as intercept_lookup; redirect_file_call restores f_cred and
+    // f_security to init's own credentials after the traversal.
     let redirected = unsafe {
-        handshake::with_redirected_filename(
-            &cfg,
+        handshake::redirect_file_call(
             kernel_base,
             saved_x18,
             BACKING_CSTR,
-            |new_fname, init_cred, old_cred| {
-                let file_ret = call_kernel(orig_va, saved_x18, dfd, new_fname, op, 0);
-                handshake::restore_opened_file_cred(
-                    &cfg,
-                    kernel_base,
-                    file_ret as u64,
-                    init_cred,
-                    old_cred,
-                );
-                file_ret
-            },
+            orig_va,
+            dfd,
+            op,
+            0,
+            0,
+            true,
+            true,
         )
     };
     if !needs_fallback(redirected.value as u64) {
@@ -334,9 +341,18 @@ pub unsafe fn intercept_filp_open(
     // filesystem (rootfs), where crossing directories with init_cred is unnecessary and can fail
     // in very early boot contexts.
     let plain = unsafe {
-        handshake::with_plain_filename(&cfg, kernel_base, saved_x18, BACKING_CSTR, |new_fname| {
-            call_kernel(orig_va, saved_x18, dfd, new_fname, op, 0)
-        })
+        handshake::redirect_file_call(
+            kernel_base,
+            saved_x18,
+            BACKING_CSTR,
+            orig_va,
+            dfd,
+            op,
+            0,
+            0,
+            true,
+            false,
+        )
     };
     if !needs_fallback(plain.value as u64) {
         return Some(plain);

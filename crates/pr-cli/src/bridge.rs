@@ -325,6 +325,7 @@ fn handle_line(secrets: &Secrets, token: &[u8], line: &str, guard: &mut ReplayGu
             if sess.elevate().is_err() {
                 return json_err(&id, "EPERM", "elevate failed");
             }
+            crate::normalize_elevated_selinux_domain();
             let res = set_module_enabled(mod_dir, &mod_id, enabled);
             let _ = sess.revert();
             match res {
@@ -347,6 +348,7 @@ fn handle_line(secrets: &Secrets, token: &[u8], line: &str, guard: &mut ReplayGu
             if sess.elevate().is_err() {
                 return json_err(&id, "EPERM", "elevate failed");
             }
+            crate::normalize_elevated_selinux_domain();
             let res = run_module(secrets, mod_dir, &mod_id);
             let _ = sess.revert();
             match res {
@@ -371,6 +373,7 @@ fn handle_line(secrets: &Secrets, token: &[u8], line: &str, guard: &mut ReplayGu
             if sess.elevate().is_err() {
                 return json_err(&id, "EPERM", "elevate failed");
             }
+            crate::normalize_elevated_selinux_domain();
             let res = stop_module(mod_dir, &mod_id);
             let _ = sess.revert();
             match res {

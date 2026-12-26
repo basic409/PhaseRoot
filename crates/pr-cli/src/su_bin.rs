@@ -206,6 +206,24 @@ fn current_euid() -> u32 {
 }
 
 #[cfg(unix)]
+fn normalize_elevated_selinux_domain() {
+    if current_euid() != 0 {
+        return;
+    }
+    let Ok(cur) = fs::read_to_string("/proc/self/attr/current") else {
+        return;
+    };
+    let cur = cur.trim_end_matches('\0').trim();
+    let dirty = cur.starts_with("u:r:untrusted_app")
+        || cur.starts_with("u:r:priv_app")
+        || cur.starts_with("u:r:isolated_app")
+        || cur.contains(":s0:c");
+    if dirty {
+        let _ = fs::write("/proc/self/attr/current", b"u:r:shell:s0\0");
+    }
+}
+
+#[cfg(unix)]
 fn escape_process_cgroups_and_lifecycle() {
     let pid = std::process::id().to_string();
     for path in [
@@ -2027,6 +2045,9 @@ fn main() -> ExitCode {
             return stealth_deny(caller_uid, "kernel_denied");
         }
     }
+
+    #[cfg(unix)]
+    normalize_elevated_selinux_domain();
 
     #[cfg(unix)]
     if caller_uid != 0 {

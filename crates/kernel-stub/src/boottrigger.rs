@@ -29,7 +29,7 @@ use core::sync::atomic::Ordering;
 use shared_abi::offsets::OffsetSlot;
 #[cfg(target_arch = "aarch64")]
 use shared_abi::offsets::SymSlot;
-#[cfg(any(target_arch = "aarch64", test))]
+#[cfg(test)]
 use shared_abi::PatchConfig;
 
 #[cfg(target_arch = "aarch64")]
@@ -54,16 +54,16 @@ pub const AUDIT: bool = cfg!(feature = "audit-klog");
 
 /// Writes one diagnostic line; a no-op unless DIAG is enabled.
 #[cfg(target_arch = "aarch64")]
-unsafe fn kdiag(cfg: &PatchConfig, kernel_base: u64, saved_x18: u64, fmt: &[u8], arg: i64) {
+unsafe fn kdiag(kernel_base: u64, saved_x18: u64, fmt: &[u8], arg: i64) {
     if !DIAG {
         return;
     }
-    unsafe { klog(cfg, kernel_base, saved_x18, fmt, arg) };
+    unsafe { klog(kernel_base, saved_x18, fmt, arg) };
 }
 /// Diagnostic logging through printk (no-op when the symbol is unavailable).
 #[cfg(target_arch = "aarch64")]
-unsafe fn klog(cfg: &PatchConfig, kernel_base: u64, saved_x18: u64, fmt: &[u8], arg: i64) {
-    let rva = cfg.printk_rva();
+unsafe fn klog(kernel_base: u64, saved_x18: u64, fmt: &[u8], arg: i64) {
+    let rva = crate::fast_printk_rva();
     if rva == 0 {
         return;
     }
@@ -236,15 +236,25 @@ fn parse_uid_list(text: &[u8]) -> UidList {
 /// (first boot before any handshake): otherwise the very first su after a reboot would be denied
 /// even though the allowlist replay already ran.
 #[cfg(target_arch = "aarch64")]
-pub(crate) unsafe fn ensure_state(cfg: &PatchConfig) -> Option<(&'static protocol::State, u64)> {
-    let base = handshake::stub_kernel_base(cfg)?;
-    let st = unsafe { replay_state(cfg, base) }?;
+pub(crate) unsafe fn ensure_state() -> Option<(&'static protocol::State, u64)> {
+    let base = handshake::stub_kernel_base_from(crate::fast_stub_rva())?;
+    let st = unsafe { crate::init_or_get_state(base) }?;
     Some((st, base))
 }
 
+/// Returns whether `name_ptr` points to one of the kernel-side replay files.
+///
+/// # Safety
+///
+/// `name_ptr` must be a validated kernel string pointer.
 #[cfg(target_arch = "aarch64")]
-unsafe fn replay_state(cfg: &PatchConfig, kernel_base: u64) -> Option<&'static protocol::State> {
-    unsafe { crate::init_or_get_state(cfg, kernel_base) }
+pub(crate) unsafe fn is_internal_replay_path(name_ptr: u64) -> bool {
+    unsafe {
+        handshake::cstr_eq(name_ptr, ALLOW_UIDS_PATH)
+            || handshake::cstr_eq(name_ptr, VIEW_UIDS_PATH)
+            || handshake::cstr_eq(name_ptr, TREE_DENY_PATH)
+            || handshake::cstr_eq(name_ptr, REPLAY_BLOCK_PATH)
+    }
 }
 
 /// Diagnostic: logs which branch of the su decision ran (grep dmesg for `su diag`).
@@ -252,24 +262,24 @@ unsafe fn replay_state(cfg: &PatchConfig, kernel_base: u64) -> Option<&'static p
 /// Temporary instrumentation for the "first su after a reboot is denied" defect: it makes the
 /// silent `Deny` branches distinguishable without a debugger on the device.
 #[cfg(target_arch = "aarch64")]
-pub(crate) unsafe fn su_diag(cfg: &PatchConfig, saved_x18: u64, code: u8, val: i64) {
-    let Some(base) = handshake::stub_kernel_base(cfg) else {
+pub(crate) unsafe fn su_diag(saved_x18: u64, code: u8, val: i64) {
+    let Some(base) = handshake::stub_kernel_base_from(crate::fast_stub_rva()) else {
         return;
     };
     // Direct literals per branch: a match returning &[u8] would emit fat pointers into .rodata,
     // which the payload verifier rejects (see the inline su-path comparison in handshake.rs).
     match code {
-        1 => unsafe { kdiag(cfg, base, saved_x18, b"su diag locate-hit\0", 0) },
-        2 => unsafe { kdiag(cfg, base, saved_x18, b"su diag no-state\0", 0) },
-        3 => unsafe { kdiag(cfg, base, saved_x18, b"su diag no-uid\0", 0) },
-        4 => unsafe { kdiag(cfg, base, saved_x18, b"su diag backing-uid=%d\0", val) },
-        5 => unsafe { kdiag(cfg, base, saved_x18, b"su diag ok uid=%d\0", val) },
-        6 => unsafe { kdiag(cfg, base, saved_x18, b"su diag ensure st=%p\0", val) },
-        7 => unsafe { kdiag(cfg, base, saved_x18, b"su diag replay=%d\0", val) },
-        8 => unsafe { kdiag(cfg, base, saved_x18, b"access: view served uid=%d\0", val) },
-        9 => unsafe { kdiag(cfg, base, saved_x18, b"sve view miss=%d\0", val) },
-        10 => unsafe { kdiag(cfg, base, saved_x18, b"sve view path=%d\0", val) },
-        11 => unsafe { kdiag(cfg, base, saved_x18, b"sve view ret=%d\0", val) },
+        1 => unsafe { kdiag(base, saved_x18, b"su diag locate-hit\0", 0) },
+        2 => unsafe { kdiag(base, saved_x18, b"su diag no-state\0", 0) },
+        3 => unsafe { kdiag(base, saved_x18, b"su diag no-uid\0", 0) },
+        4 => unsafe { kdiag(base, saved_x18, b"su diag backing-uid=%d\0", val) },
+        5 => unsafe { kdiag(base, saved_x18, b"su diag ok uid=%d\0", val) },
+        6 => unsafe { kdiag(base, saved_x18, b"su diag ensure st=%p\0", val) },
+        7 => unsafe { kdiag(base, saved_x18, b"su diag replay=%d\0", val) },
+        8 => unsafe { kdiag(base, saved_x18, b"access: view served uid=%d\0", val) },
+        9 => unsafe { kdiag(base, saved_x18, b"sve view miss=%d\0", val) },
+        10 => unsafe { kdiag(base, saved_x18, b"sve view path=%d\0", val) },
+        11 => unsafe { kdiag(base, saved_x18, b"sve view ret=%d\0", val) },
         _ => {}
     }
 }
@@ -288,22 +298,21 @@ pub(crate) unsafe fn su_diag(cfg: &PatchConfig, saved_x18: u64, code: u8, val: i
 ///
 /// Returns 0 when the kernel helpers are unavailable or the allocation failed.
 #[cfg(target_arch = "aarch64")]
-pub(crate) unsafe fn prepare_trusted_cred(
-    cfg: &PatchConfig,
-    kernel_base: u64,
-    saved_x18: u64,
-) -> u64 {
-    let prep_cred_rva = cfg.cred_rva(0);
+pub(crate) unsafe fn prepare_trusted_cred(kernel_base: u64, saved_x18: u64) -> u64 {
+    let prep_cred_rva = crate::fast_cred_rva(0);
     if prep_cred_rva == 0 {
         return 0;
     }
-    let Some(secbits_off) = cred_securebits_offset(cfg) else {
+    let Some(secbits_off) = cred_securebits_offset_fast() else {
         return 0;
     };
     extern "C" {
         fn call_kernel(target: u64, saved_x18: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> i64;
     }
-    let task = unsafe { handshake::current_task_ptr() };
+    // Prefer `&init_task` so the cloned cred always carries uid 0 even when a non-root process
+    // triggers replay; fall back to `current` only when legacy configs leave slot 25 empty.
+    let task = crate::fast_sym_va(SymSlot::InitTask, kernel_base)
+        .unwrap_or_else(|| unsafe { handshake::current_task_ptr() });
     let cred = unsafe { call_kernel(kernel_base + prep_cred_rva, saved_x18, task, 0, 0, 0) } as u64;
     if !handshake::is_valid_kernel_ptr(cred) {
         return 0;
@@ -322,16 +331,15 @@ pub(crate) unsafe fn prepare_trusted_cred(
 /// The emulation entry runs with the caller's own credentials, so this kernel-side line is the reliable record of
 /// who probed the entry; the recorded task group lives in the emulation table of the live state.
 #[cfg(target_arch = "aarch64")]
-pub(crate) unsafe fn note_su_emulation(cfg: &shared_abi::PatchConfig, saved_x18: u64, uid: u32) {
-    let Some(base) = handshake::stub_kernel_base(cfg) else {
-        return;
-    };
+pub(crate) unsafe fn note_su_emulation(saved_x18: u64, uid: u32) {
     if !AUDIT {
         return;
     }
+    let Some(base) = handshake::stub_kernel_base_from(crate::fast_stub_rva()) else {
+        return;
+    };
     unsafe {
         klog(
-            cfg,
             base,
             saved_x18,
             b"access: emulated entry uid=%d\0",
@@ -346,24 +354,19 @@ pub(crate) unsafe fn note_su_emulation(cfg: &shared_abi::PatchConfig, saved_x18:
 /// and each successful write makes the gate close permanently for the rest of the boot.
 /// Diagnostic: logs why the su decision denied (uid + whether the table was empty).
 #[cfg(target_arch = "aarch64")]
-pub(crate) unsafe fn note_su_deny(
-    cfg: &shared_abi::PatchConfig,
-    saved_x18: u64,
-    uid: u32,
-    empty: bool,
-) {
-    let Some(base) = handshake::stub_kernel_base(cfg) else {
-        return;
-    };
+pub(crate) unsafe fn note_su_deny(saved_x18: u64, uid: u32, empty: bool) {
     if !AUDIT {
         return;
     }
+    let Some(base) = handshake::stub_kernel_base_from(crate::fast_stub_rva()) else {
+        return;
+    };
     let msg: &[u8] = if empty {
         b"access: su denied uid=%d table=empty\0"
     } else {
         b"access: su denied uid=%d table=present\0"
     };
-    unsafe { klog(cfg, base, saved_x18, msg, uid as i64) };
+    unsafe { klog(base, saved_x18, msg, uid as i64) };
     let _ = &msg;
 }
 
@@ -392,12 +395,20 @@ pub(crate) fn allowlist_is_empty(state: &protocol::State) -> bool {
 /// Byte offset of cred->securebits: it follows the eight 32-bit uid/gid slots (CredUid + 32) and
 /// must stay inside the cred structure (below cap_effective). Same derivation the su channel uses
 /// when it sets or checks the trusted marker.
-#[cfg(any(target_arch = "aarch64", test))]
+#[cfg(test)]
 fn cred_securebits_offset(cfg: &PatchConfig) -> Option<usize> {
     let uid_off = cfg.offset_of_slot(OffsetSlot::CredUid.index())? as usize;
     let cap_eff_off = cfg.offset_of_slot(OffsetSlot::CredCapEff.index())? as usize;
     // Single derivation, shared with the elevation and `avc_denied` paths: a second, weaker copy of
     // this rule is how the marker write ends up overlapping the capability set.
+    protocol::cred_securebits_offset(uid_off, cap_eff_off)
+}
+
+/// Zero-copy `cred->securebits` offset derivation for `aarch64` kernel paths.
+#[cfg(target_arch = "aarch64")]
+fn cred_securebits_offset_fast() -> Option<usize> {
+    let uid_off = crate::fast_offset(OffsetSlot::CredUid)?;
+    let cap_eff_off = crate::fast_offset(OffsetSlot::CredCapEff)?;
     protocol::cred_securebits_offset(uid_off, cap_eff_off)
 }
 
@@ -408,20 +419,32 @@ fn cred_securebits_offset(cfg: &PatchConfig) -> Option<usize> {
 /// a decision (the owner revoked the last subject), not a gap, and re-reading the file there is how
 /// a stale allowlist would resurrect a revoked grant.
 #[cfg(target_arch = "aarch64")]
-pub(crate) unsafe fn replay_into(
-    cfg: &shared_abi::PatchConfig,
-    state: &protocol::State,
-    saved_x18: u64,
-) -> usize {
+pub(crate) unsafe fn replay_into(state: &protocol::State, saved_x18: u64) -> usize {
+    let Some(base) = handshake::stub_kernel_base_from(crate::fast_stub_rva()) else {
+        return 0;
+    };
+    if unsafe { replay_blocked(base, saved_x18) } {
+        if !state.allow_applied() {
+            state.mark_allow_applied();
+        }
+        if !state.view_applied() {
+            state.mark_view_applied();
+        }
+        if !state.tree_applied() {
+            state.mark_tree_applied();
+            state.mark_tree_unavailable();
+        }
+        return 0;
+    }
     let mut applied = 0usize;
     if !state.allow_applied() {
-        applied += unsafe { replay_allow_into(cfg, state, saved_x18) };
+        applied += unsafe { replay_table_unblocked(base, state, saved_x18, 1) };
     }
     if !state.view_applied() {
-        applied += unsafe { replay_view_into(cfg, state, saved_x18) };
+        applied += unsafe { replay_table_unblocked(base, state, saved_x18, 2) };
     }
     if !state.tree_applied() {
-        applied += unsafe { replay_tree_into(cfg, state, saved_x18) };
+        applied += unsafe { replay_table_unblocked(base, state, saved_x18, 3) };
     }
     applied
 }
@@ -433,16 +456,17 @@ pub(crate) unsafe fn replay_into(
 /// the boot replay ran would silently keep every other recorded subject out of its table for the
 /// rest of that boot.
 #[cfg(target_arch = "aarch64")]
-pub(crate) unsafe fn ensure_table(
-    cfg: &shared_abi::PatchConfig,
-    state: &protocol::State,
-    saved_x18: u64,
-    table: u32,
-) -> usize {
+pub(crate) unsafe fn ensure_table(state: &protocol::State, saved_x18: u64, table: u32) -> usize {
+    let Some(base) = handshake::stub_kernel_base_from(crate::fast_stub_rva()) else {
+        return 0;
+    };
+    if unsafe { replay_blocked(base, saved_x18) } {
+        return 0;
+    }
     match table {
-        1 if !state.allow_applied() => unsafe { replay_allow_into(cfg, state, saved_x18) },
-        2 if !state.view_applied() => unsafe { replay_view_into(cfg, state, saved_x18) },
-        3 if !state.tree_applied() => unsafe { replay_tree_into(cfg, state, saved_x18) },
+        1 if !state.allow_applied() => unsafe { replay_table_unblocked(base, state, saved_x18, 1) },
+        2 if !state.view_applied() => unsafe { replay_table_unblocked(base, state, saved_x18, 2) },
+        3 if !state.tree_applied() => unsafe { replay_table_unblocked(base, state, saved_x18, 3) },
         _ => 0,
     }
 }
@@ -456,9 +480,9 @@ pub(crate) unsafe fn ensure_table(
 /// The file's existence is the signal; its content is for the operator. A read error means "no
 /// file", which is the normal, unblocked state.
 #[cfg(target_arch = "aarch64")]
-unsafe fn replay_blocked(cfg: &shared_abi::PatchConfig, kernel_base: u64, saved_x18: u64) -> bool {
+unsafe fn replay_blocked(kernel_base: u64, saved_x18: u64) -> bool {
     let mut buf = [0u8; 32];
-    let n = unsafe { read_uids_file(cfg, kernel_base, saved_x18, REPLAY_BLOCK_PATH, &mut buf) };
+    let n = unsafe { read_uids_file(kernel_base, saved_x18, REPLAY_BLOCK_PATH, &mut buf) };
     if n == -2 {
         // -ENOENT: the guard file does not exist, which is the normal, unblocked state.
         return false;
@@ -469,36 +493,13 @@ unsafe fn replay_blocked(cfg: &shared_abi::PatchConfig, kernel_base: u64, saved_
 }
 
 #[cfg(target_arch = "aarch64")]
-unsafe fn read_list<'a>(
-    cfg: &shared_abi::PatchConfig,
+#[inline(never)]
+unsafe fn replay_table_unblocked(
     kernel_base: u64,
-    saved_x18: u64,
-    path: &[u8],
-    buf: &'a mut [u8],
-) -> Option<&'a [u8]> {
-    // SAFETY: EL1 hook context, stack buffer bounded by MAX_READ_BYTES.
-    let bytes = unsafe { read_uids_file(cfg, kernel_base, saved_x18, path, buf) };
-    if bytes < 0 {
-        return None;
-    }
-    if bytes as usize >= buf.len() {
-        // The buffer filled up: the file is longer than this reader can vouch for, so the snapshot
-        // is incomplete. A partial list is not a smaller decision, it is an unknown one.
-        return None;
-    }
-    buf.get(..bytes as usize)
-}
-
-#[cfg(target_arch = "aarch64")]
-unsafe fn replay_table(
-    cfg: &shared_abi::PatchConfig,
     state: &protocol::State,
     saved_x18: u64,
     kind: u8,
 ) -> usize {
-    let Some(base) = handshake::stub_kernel_base(cfg) else {
-        return 0;
-    };
     let path = match kind {
         1 => ALLOW_UIDS_PATH,
         2 => VIEW_UIDS_PATH,
@@ -516,12 +517,21 @@ unsafe fn replay_table(
             }
         }
     };
-    if unsafe { replay_blocked(cfg, base, saved_x18) } {
-        mark_done(true);
+    let mut buf = [0u8; MAX_READ_BYTES];
+    // SAFETY: EL1 hook context, stack buffer bounded by MAX_READ_BYTES.
+    let bytes = unsafe { read_uids_file(kernel_base, saved_x18, path, &mut buf) };
+    if bytes == -2 {
+        // Clean /data or early boot before phaseroot files exist: leave the gate open so a later
+        // retry (throttled by BootReplayCtl) can establish it once /data is mounted.
         return 0;
     }
-    let mut buf = [0u8; MAX_READ_BYTES];
-    let Some(text) = (unsafe { read_list(cfg, base, saved_x18, path, &mut buf) }) else {
+    if bytes < 0 || bytes as usize >= buf.len() {
+        if kind == 3 {
+            mark_done(true);
+        }
+        return 0;
+    }
+    let Some(text) = buf.get(..bytes as usize) else {
         if kind == 3 {
             mark_done(true);
         }
@@ -550,35 +560,6 @@ unsafe fn replay_table(
     applied
 }
 
-#[cfg(target_arch = "aarch64")]
-unsafe fn replay_allow_into(
-    cfg: &shared_abi::PatchConfig,
-    state: &protocol::State,
-    saved_x18: u64,
-) -> usize {
-    unsafe { replay_table(cfg, state, saved_x18, 1) }
-}
-
-/// Reads tree.deny and applies it to the given state (no gate).
-#[cfg(target_arch = "aarch64")]
-pub(crate) unsafe fn replay_tree_into(
-    cfg: &shared_abi::PatchConfig,
-    state: &protocol::State,
-    saved_x18: u64,
-) -> usize {
-    unsafe { replay_table(cfg, state, saved_x18, 3) }
-}
-
-/// Reads view.uids and applies it to the given state (no gate): each UID is served the controlled view.
-#[cfg(target_arch = "aarch64")]
-pub(crate) unsafe fn replay_view_into(
-    cfg: &shared_abi::PatchConfig,
-    state: &protocol::State,
-    saved_x18: u64,
-) -> usize {
-    unsafe { replay_table(cfg, state, saved_x18, 2) }
-}
-
 /// Opens /data/adb/phaseroot/allow.uids under a trusted temporary root cred and reads at most buf.len()
 /// bytes.
 ///
@@ -591,35 +572,34 @@ pub(crate) unsafe fn replay_view_into(
 /// Must run at EL1 from the do_filp_open hook with a valid saved_x18 SCS pointer.
 #[cfg(target_arch = "aarch64")]
 pub(crate) unsafe fn read_uids_file(
-    cfg: &PatchConfig,
     kernel_base: u64,
     saved_x18: u64,
     path: &[u8],
     buf: &mut [u8],
 ) -> i64 {
-    let filp = cfg.fileio_rva(0);
-    let kread = cfg.fileio_rva(1);
-    let fclose = cfg.fileio_rva(2);
+    let filp = crate::fast_fileio_rva(0);
+    let kread = crate::fast_fileio_rva(1);
+    let fclose = crate::fast_fileio_rva(2);
     if filp == 0 || kread == 0 || fclose == 0 {
-        unsafe { kdiag(cfg, kernel_base, saved_x18, b"no fileio symbols\0", 0) };
+        unsafe { kdiag(kernel_base, saved_x18, b"no fileio symbols\0", 0) };
         return ENOSYS;
     }
-    let prep_cred_rva = cfg.cred_rva(0);
-    let put_cred_rva = cfg.cred_rva(1);
+    let prep_cred_rva = crate::fast_cred_rva(0);
+    let put_cred_rva = crate::fast_cred_rva(1);
     if prep_cred_rva == 0 || put_cred_rva == 0 {
-        unsafe { kdiag(cfg, kernel_base, saved_x18, b"no cred helpers\0", 0) };
+        unsafe { kdiag(kernel_base, saved_x18, b"no cred helpers\0", 0) };
         return ENOSYS;
     }
-    let Some(override_creds) = cfg.symbol_va(SymSlot::OverrideCreds.index(), kernel_base) else {
-        unsafe { kdiag(cfg, kernel_base, saved_x18, b"no override_creds\0", 0) };
+    let Some(override_creds) = crate::fast_sym_va(SymSlot::OverrideCreds, kernel_base) else {
+        unsafe { kdiag(kernel_base, saved_x18, b"no override_creds\0", 0) };
         return ENOSYS;
     };
-    let Some(revert_creds) = cfg.symbol_va(SymSlot::RevertCreds.index(), kernel_base) else {
-        unsafe { kdiag(cfg, kernel_base, saved_x18, b"no revert_creds\0", 0) };
+    let Some(revert_creds) = crate::fast_sym_va(SymSlot::RevertCreds, kernel_base) else {
+        unsafe { kdiag(kernel_base, saved_x18, b"no revert_creds\0", 0) };
         return ENOSYS;
     };
-    let Some(secbits_off) = cred_securebits_offset(cfg) else {
-        unsafe { kdiag(cfg, kernel_base, saved_x18, b"no securebits off\0", 0) };
+    let Some(secbits_off) = cred_securebits_offset_fast() else {
+        unsafe { kdiag(kernel_base, saved_x18, b"no securebits off\0", 0) };
         return ENOSYS;
     };
     extern "C" {
@@ -631,13 +611,13 @@ pub(crate) unsafe fn read_uids_file(
     // device). The temporary cred inherits the same SID, but we mark it trusted so our stateless
     // avc_denied hook allows the denial instead. prepare_kernel_cred allocates with GFP_KERNEL, which
     // is fine here: do_filp_open runs in process context, never in an atomic section.
-    // SAFETY: NULL asks for a cred derived from init_cred; the result is exclusively ours.
-    // Some vendor kernels reject NULL here; pass the current task instead (the helper only uses it
-    // for namespace/group inheritance, which is fine for a temporary root credential).
-    let task = unsafe { handshake::current_task_ptr() };
+    // Prefer `&init_task` so the cloned cred is guaranteed uid 0 regardless of which process
+    // triggered boot replay; fall back to `current` only when legacy configs omit slot 25.
+    let task = crate::fast_sym_va(SymSlot::InitTask, kernel_base)
+        .unwrap_or_else(|| unsafe { handshake::current_task_ptr() });
     let cred = unsafe { call_kernel(kernel_base + prep_cred_rva, saved_x18, task, 0, 0, 0) } as u64;
     if !handshake::is_valid_kernel_ptr(cred) {
-        unsafe { kdiag(cfg, kernel_base, saved_x18, b"cred prep failed\0", 0) };
+        unsafe { kdiag(kernel_base, saved_x18, b"cred prep failed\0", 0) };
         return -12; // -ENOMEM
     }
     // SAFETY: cred is a freshly allocated struct cred owned by this thread; securebits is a plain
@@ -721,7 +701,7 @@ pub(crate) unsafe fn read_uids_file(
             return 0;
         }
         let err = if err == 0 { -2 } else { err }; // -ENOENT: exists but yielded no bytes.
-        unsafe { kdiag(cfg, kernel_base, saved_x18, b"read failed err=%d\0", -err) };
+        unsafe { kdiag(kernel_base, saved_x18, b"read failed err=%d\0", -err) };
         return err;
     }
     total
@@ -743,6 +723,8 @@ pub(crate) unsafe fn read_uids_file(
 /// # Safety
 ///
 /// Must be called at EL1 from the file hooks with a valid struct filename *.
+#[cfg(target_arch = "aarch64")]
+#[inline(never)]
 pub unsafe fn maybe_trigger(filename_ptr: u64, saved_x18: u64) {
     if !handshake::is_valid_kernel_ptr(filename_ptr) {
         return;
@@ -766,78 +748,40 @@ pub unsafe fn maybe_trigger(filename_ptr: u64, saved_x18: u64) {
     }
     // Never fire for our own nested open: while the read is in flight the table is still empty, so
     // filp_open("/data/adb/phaseroot/allow.uids") would re-enter this hook and recurse forever.
-    if unsafe { handshake::cstr_eq(name_ptr, ALLOW_UIDS_PATH) }
-        || unsafe { handshake::cstr_eq(name_ptr, VIEW_UIDS_PATH) }
-        || unsafe { handshake::cstr_eq(name_ptr, TREE_DENY_PATH) }
-        || unsafe { handshake::cstr_eq(name_ptr, REPLAY_BLOCK_PATH) }
-    {
-        // Every file this trigger reads must be on this list. The guard file is read by the replay
-        // itself, so leaving it out made the hook re-enter its own open: measured on device as a
-        // boot that never reached init.
+    if unsafe { is_internal_replay_path(name_ptr) } {
         return;
     }
-    // Steady state: every subject table has been established this boot, so there is nothing to do.
-    // Answering that here costs four field reads; doing it after the snapshot below would charge the
-    // 512-byte config copy to every open under /data for the whole boot.
-    if crate::state_gates_closed() {
-        if is_entry && DIAG {
-            if let Some(cfg) = unsafe { crate::config_snapshot() } {
-                if let Some(kernel_base) = handshake::stub_kernel_base(&cfg) {
-                    unsafe { kdiag(&cfg, kernel_base, saved_x18, b"mt entry present\0", 0) };
-                }
-            }
-        }
+    // Steady state: every subject table has been established this boot, or a throttled replay is
+    // active/in backoff, so there is nothing to do.
+    if crate::state_gates_closed_or_throttled(is_entry) {
         return;
     }
-    let Some(cfg) = (unsafe { crate::config_snapshot() }) else {
+    let Some((state, kernel_base)) = (unsafe { ensure_state() }) else {
         return;
     };
-    let Some(kernel_base) = handshake::stub_kernel_base(&cfg) else {
-        return;
-    };
-    let Some(state) = (unsafe { replay_state(&cfg, kernel_base) }) else {
-        unsafe { kdiag(&cfg, kernel_base, saved_x18, b"no state\0", 0) };
-        return;
-    };
-    // Diagnostic: only the su entry lookup logs, so this cannot storm the log.
-    if is_entry {
-        unsafe {
-            kdiag(
-                &cfg,
-                kernel_base,
-                saved_x18,
-                b"mt entry st=%p\0",
-                state as *const protocol::State as u64 as i64,
-            )
-        };
-    }
     // Idempotence gate: once every table has been established this boot, every later /data open is
     // a no-op and stays silent (no printk storm from the thousands of /data opens per boot).
-    //
-    // The gate is the per-table applied marker, not the emptiness of the allowlist: a table the
-    // operator emptied on purpose must not be re-read from its derived file.
     if state.allow_applied() && state.view_applied() && state.tree_applied() {
-        if is_entry {
-            unsafe { kdiag(&cfg, kernel_base, saved_x18, b"mt entry present\0", 0) };
-        }
         return;
     }
-    if is_entry {
-        unsafe { kdiag(&cfg, kernel_base, saved_x18, b"mt entry pending\0", 0) };
+    let ctl = unsafe { crate::locate_replay_ctl(kernel_base) };
+    if let Some(ctl) = ctl {
+        let entered = if is_entry {
+            ctl.try_enter_immediate()
+        } else {
+            ctl.try_enter_throttled(handshake::read_cntvct())
+        };
+        if !entered {
+            return;
+        }
     }
-    // Diagnostic: prove the hook reached the replay code (grep dmesg for this line).
-    unsafe { kdiag(&cfg, kernel_base, saved_x18, b"filp hit\0", 0) };
-
-    let replayed = unsafe { replay_into(&cfg, state, saved_x18) };
-    unsafe {
-        kdiag(
-            &cfg,
-            kernel_base,
-            saved_x18,
-            b"replay n=%d\0",
-            replayed as i64,
-        )
-    };
+    let replayed = unsafe { replay_into(state, saved_x18) };
+    if let Some(ctl) = ctl {
+        ctl.leave();
+    }
+    if is_entry {
+        unsafe { kdiag(kernel_base, saved_x18, b"replay n=%d\0", replayed as i64) };
+    }
 }
 
 #[cfg(test)]

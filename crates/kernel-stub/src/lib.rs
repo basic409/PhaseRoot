@@ -61,7 +61,31 @@ pub static __patch_config: PatchConfig = PatchConfig::placeholder();
 /// whole block, so these positions are part of the contract with the injector; the host test
 /// `fast_config_offsets_match_the_serialized_layout` pins them against the serialized form.
 #[cfg(any(target_arch = "aarch64", test))]
+pub const CFG_MAGIC_AT: usize = core::mem::offset_of!(PatchConfig, magic);
+
+/// Byte offset of `version` inside the inline config block.
+#[cfg(any(target_arch = "aarch64", test))]
+pub const CFG_VERSION_AT: usize = core::mem::offset_of!(PatchConfig, version);
+
+/// Byte offset of `size` inside the inline config block.
+#[cfg(any(target_arch = "aarch64", test))]
+pub const CFG_SIZE_AT: usize = core::mem::offset_of!(PatchConfig, size);
+
+/// Byte offset of `flags` inside the inline config block.
+#[cfg(any(target_arch = "aarch64", test))]
+pub const CFG_FLAGS_AT: usize = core::mem::offset_of!(PatchConfig, flags);
+
+/// Byte offset of `fast_fail_key` inside the inline config block.
+#[cfg(any(target_arch = "aarch64", test))]
 pub const CFG_FAST_FAIL_KEY_AT: usize = core::mem::offset_of!(PatchConfig, fast_fail_key);
+
+/// Byte offset of `sym_addrs` inside the inline config block.
+#[cfg(any(target_arch = "aarch64", test))]
+pub const CFG_SYM_ADDRS_AT: usize = core::mem::offset_of!(PatchConfig, sym_addrs);
+
+/// Byte offset of `offsets` inside the inline config block.
+#[cfg(any(target_arch = "aarch64", test))]
+pub const CFG_OFFSETS_AT: usize = core::mem::offset_of!(PatchConfig, offsets);
 
 /// Byte offset of `ScratchDescriptor::scratch_rva` inside the inline config block.
 #[cfg(any(target_arch = "aarch64", test))]
@@ -74,6 +98,18 @@ pub const CFG_SCRATCH_SIZE_AT: usize = core::mem::offset_of!(PatchConfig, reserv
 /// Byte offset of the `__stub_slot` placement RVA inside the inline config block.
 #[cfg(any(target_arch = "aarch64", test))]
 pub const CFG_STUB_RVA_AT: usize = core::mem::offset_of!(PatchConfig, reserved) + 44;
+
+/// Byte offset of `printk` RVA inside the inline config block.
+#[cfg(any(target_arch = "aarch64", test))]
+pub const CFG_PRINTK_RVA_AT: usize = core::mem::offset_of!(PatchConfig, reserved) + 60;
+
+/// Byte offset of `filp_open`/`kernel_read`/`filp_close` RVAs inside the inline config block.
+#[cfg(any(target_arch = "aarch64", test))]
+pub const CFG_FILEIO_RVA_AT: usize = core::mem::offset_of!(PatchConfig, reserved) + 68;
+
+/// Byte offset of `prepare_kernel_cred`/`put_cred` RVAs inside the inline config block.
+#[cfg(any(target_arch = "aarch64", test))]
+pub const CFG_CRED_RVA_AT: usize = core::mem::offset_of!(PatchConfig, reserved) + 92;
 
 /// Copy the config block onto the stack via `read_volatile` and parse it.
 ///
@@ -118,6 +154,32 @@ pub unsafe fn config_snapshot() -> Option<PatchConfig> {
     Some(cfg)
 }
 
+/// Reads one little-endian 2-byte field of the inline config block.
+///
+/// # Safety
+///
+/// `at` must be 2-byte aligned and `at + 2 <= shared_abi::config::SIZE`.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn read_config_u16(at: usize) -> u16 {
+    let src = &raw const __patch_config as *const u8;
+    // SAFETY: caller guarantees 2-byte alignment and in-bounds offset.
+    unsafe { core::ptr::read_volatile(src.add(at).cast::<u16>()) }
+}
+
+/// Reads one little-endian 4-byte field of the inline config block.
+///
+/// # Safety
+///
+/// `at` must be 4-byte aligned and `at + 4 <= shared_abi::config::SIZE`.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn read_config_u32(at: usize) -> u32 {
+    let src = &raw const __patch_config as *const u8;
+    // SAFETY: caller guarantees 4-byte alignment and in-bounds offset.
+    unsafe { core::ptr::read_volatile(src.add(at).cast::<u32>()) }
+}
+
 /// Reads one little-endian 8-byte field of the inline config block.
 ///
 /// Two 32-bit volatile loads instead of one 64-bit load: `stub_rva` sits at `reserved + 44`, which is
@@ -128,39 +190,121 @@ pub unsafe fn config_snapshot() -> Option<PatchConfig> {
 ///
 /// `at` must be 4-byte aligned and `at + 8 <= shared_abi::config::SIZE`.
 #[cfg(target_arch = "aarch64")]
+#[inline(never)]
 unsafe fn read_config_u64(at: usize) -> u64 {
-    let src = &raw const __patch_config as *const u8;
     // SAFETY: the caller guarantees 4-byte alignment and that both halves are inside the static.
-    let lo = unsafe { core::ptr::read_volatile(src.add(at).cast::<u32>()) };
+    let lo = unsafe { read_config_u32(at) };
     // SAFETY: same as above; `at + 4` is 4-byte aligned as well.
-    let hi = unsafe { core::ptr::read_volatile(src.add(at + 4).cast::<u32>()) };
+    let hi = unsafe { read_config_u32(at + 4) };
     u64::from(lo) | (u64::from(hi) << 32)
 }
 
-/// Whether the live `State` exists and every subject table has already been established this boot.
-///
-/// The boot trigger runs on every open under `/data`, and in the steady state of a boot it has
-/// nothing to do. Answering that question here costs four field reads instead of a 512-byte config
-/// snapshot plus the state-locating work, which is the dominant per-open cost otherwise.
-///
-/// It deliberately checks only what it can check without the config block: magic, the recorded
-/// kernel base, the CNTVCT generation, and the three per-table gates. `file_operations` freshness is
-/// not re-checked here; `locate_live_state` does that at every decision point and repairs the cached
-/// pointers in place, so a stale table is never used for a decision just because this returned true.
+/// Zero-copy validity check of the inline config header.
 #[cfg(target_arch = "aarch64")]
-pub(crate) fn state_gates_closed() -> bool {
-    // SAFETY: the four offsets lie inside the 512-byte static and are 8-byte aligned (pinned by
-    // `fast_config_offsets_match_the_serialized_layout`).
-    let (key, scratch_rva, scratch_size, stub_rva) = unsafe {
+#[inline]
+pub(crate) fn fast_config_ready() -> bool {
+    use shared_abi::config::{MAGIC, SIZE, VERSION};
+    // SAFETY: offsets are fixed within the 512-byte static and aligned per field.
+    let (magic, version, size, key) = unsafe {
         (
+            read_config_u32(CFG_MAGIC_AT),
+            read_config_u16(CFG_VERSION_AT),
+            read_config_u16(CFG_SIZE_AT),
             read_config_u64(CFG_FAST_FAIL_KEY_AT),
-            read_config_u64(CFG_SCRATCH_RVA_AT),
-            read_config_u64(CFG_SCRATCH_SIZE_AT),
-            read_config_u64(CFG_STUB_RVA_AT),
         )
     };
-    if key == 0
-        || scratch_rva == 0
+    magic == MAGIC && version == VERSION && size as usize == SIZE && key != 0
+}
+
+/// Reads `fast_fail_key` directly from the inline config block.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn fast_fail_key() -> u64 {
+    // SAFETY: fixed aligned offset inside the 512-byte static.
+    unsafe { read_config_u64(CFG_FAST_FAIL_KEY_AT) }
+}
+
+/// Reads `flags` directly from the inline config block.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn fast_flags() -> u16 {
+    // SAFETY: fixed aligned offset inside the 512-byte static.
+    unsafe { read_config_u16(CFG_FLAGS_AT) }
+}
+
+/// Reads `stub_rva` directly from the inline config block.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn fast_stub_rva() -> u64 {
+    // SAFETY: fixed 4-byte aligned offset inside the 512-byte static.
+    unsafe { read_config_u64(CFG_STUB_RVA_AT) }
+}
+
+/// Reads `(scratch_rva, scratch_size)` directly from the inline config block.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn fast_scratch() -> (u64, u64) {
+    // SAFETY: fixed aligned offsets inside the 512-byte static.
+    unsafe {
+        (
+            read_config_u64(CFG_SCRATCH_RVA_AT),
+            read_config_u64(CFG_SCRATCH_SIZE_AT),
+        )
+    }
+}
+/// Reads one struct offset slot directly from the inline config block.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn fast_offset(slot: shared_abi::offsets::OffsetSlot) -> Option<usize> {
+    // SAFETY: `OFFSET_SLOT_COUNT <= OFF_SLOTS` and each slot is 2-byte aligned inside the static.
+    let v = unsafe { read_config_u16(CFG_OFFSETS_AT + slot.index() * 2) };
+    (v != shared_abi::config::OFF_INVALID).then_some(v as usize)
+}
+
+/// Reads a symbol slot RVA directly from the inline config block and resolves it against `kernel_base`.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn fast_sym_va(slot: shared_abi::offsets::SymSlot, kernel_base: u64) -> Option<u64> {
+    // SAFETY: `SYM_SLOT_COUNT <= SYM_SLOTS` and each slot is 8-byte aligned inside the static.
+    let off = unsafe { read_config_u64(CFG_SYM_ADDRS_AT + slot.index() * 8) as i64 };
+    if off == 0 {
+        return None;
+    }
+    Some((kernel_base as i64).wrapping_add(off) as u64)
+}
+
+/// Reads `printk` RVA directly from the inline config block.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn fast_printk_rva() -> u64 {
+    // SAFETY: fixed 4-byte aligned offset inside the 512-byte static.
+    unsafe { read_config_u64(CFG_PRINTK_RVA_AT) }
+}
+
+/// Reads one of the 3 file-I/O symbol RVAs (`0=filp_open, 1=kernel_read, 2=filp_close`).
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn fast_fileio_rva(idx: usize) -> u64 {
+    if idx >= 3 {
+        return 0;
+    }
+    // SAFETY: `idx < 3` stays within the 24-byte file-I/O triple and is 4-byte aligned.
+    unsafe { read_config_u64(CFG_FILEIO_RVA_AT + idx * 8) }
+}
+
+/// Reads one of the 2 cred helper RVAs (`0=prepare_kernel_cred, 1=put_cred`).
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn fast_cred_rva(idx: usize) -> u64 {
+    if idx >= 2 {
+        return 0;
+    }
+    // SAFETY: `idx < 2` stays within the 16-byte cred pair and is 4-byte aligned.
+    unsafe { read_config_u64(CFG_CRED_RVA_AT + idx * 8) }
+}
+/// Whether the live `State` exists and every subject table has already been established this boot,
+/// or a throttled replay is currently in flight / within its backoff window.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn state_gates_closed_or_throttled(bypass_throttle: bool) -> bool {
+    if !fast_config_ready() {
+        return false;
+    }
+    // SAFETY: offsets lie inside the 512-byte static and are aligned.
+    let key = fast_fail_key();
+    let (scratch_rva, scratch_size) = fast_scratch();
+    let stub_rva = fast_stub_rva();
+    if scratch_rva == 0
         || !scratch_rva.is_multiple_of(4096)
         || scratch_size < protocol::State::SIZE as u64
     {
@@ -174,12 +318,28 @@ pub(crate) fn state_gates_closed() -> bool {
     };
     // SAFETY: `ptr` is the page-aligned start of the permanently reserved writable tail region.
     let st = unsafe { &*(ptr as *const protocol::State) };
-    st.is_initialized(key)
-        && st.kernel_base() == base
-        && !(handshake::read_cntvct() < st.boot_cntvct.load(core::sync::atomic::Ordering::Acquire))
-        && st.allow_applied()
-        && st.view_applied()
-        && st.tree_applied()
+    let now = handshake::read_cntvct();
+    if !st.is_initialized(key)
+        || st.kernel_base() != base
+        || now < st.boot_cntvct.load(core::sync::atomic::Ordering::Acquire)
+    {
+        return false;
+    }
+    if st.allow_applied() && st.view_applied() && st.tree_applied() {
+        return true;
+    }
+    if bypass_throttle {
+        return false;
+    }
+    if scratch_size >= REPLAY_CTL_OFFSET + protocol::BootReplayCtl::SIZE as u64 {
+        let Some(ctl_ptr) = ptr.checked_add(REPLAY_CTL_OFFSET) else {
+            return false;
+        };
+        // SAFETY: `ctl_ptr` lies inside the permanently reserved writable tail region.
+        let ctl = unsafe { &*(ctl_ptr as *const protocol::BootReplayCtl) };
+        return ctl.is_throttled_or_busy(now);
+    }
+    false
 }
 
 /// Return value of `stub_hit` (two registers, `x0` / `x1` in AAPCS64).
@@ -292,64 +452,65 @@ pub unsafe extern "C" fn stub_hit(
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 pub(crate) const SVE_EXT_OFFSET: u64 = 3840;
 
+/// Byte offset of [`protocol::BootReplayCtl`] inside writable scratch region page 0 tail.
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+pub(crate) const REPLAY_CTL_OFFSET: u64 = 3760;
+
 /// Byte offset of [`protocol::KgslTable`] inside writable scratch region (page 1).
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 pub(crate) const KGSL_TABLE_OFFSET: u64 = 4096;
 
 const _: () = assert!(
     modblock::MOD_BLOCK_OFFSET + core::mem::size_of::<modblock::ModBlockState>() as u64
-        <= SVE_EXT_OFFSET
+        <= REPLAY_CTL_OFFSET
+        && REPLAY_CTL_OFFSET + protocol::BootReplayCtl::SIZE as u64 <= SVE_EXT_OFFSET
         && SVE_EXT_OFFSET + protocol::SveRuntimeExt::SIZE as u64 <= KGSL_TABLE_OFFSET
 );
 
 /// Shared `State` initializer/locator used by both `scratch_state` and `boottrigger::replay_state`.
 #[cfg(target_arch = "aarch64")]
-pub(crate) unsafe fn init_or_get_state(
-    cfg: &PatchConfig,
-    kernel_base: u64,
-) -> Option<&'static protocol::State> {
-    let scratch = cfg.scratch();
-    if scratch.scratch_rva == 0
-        || !scratch.scratch_rva.is_multiple_of(4096)
-        || scratch.scratch_size < protocol::State::SIZE as u64
+pub(crate) unsafe fn init_or_get_state(kernel_base: u64) -> Option<&'static protocol::State> {
+    let key = fast_fail_key();
+    let (scratch_rva, scratch_size) = fast_scratch();
+    if key == 0
+        || scratch_rva == 0
+        || !scratch_rva.is_multiple_of(4096)
+        || scratch_size < protocol::State::SIZE as u64
     {
         return None;
     }
-    let ptr = kernel_base.checked_add(scratch.scratch_rva)?;
+    let ptr = kernel_base.checked_add(scratch_rva)?;
     // SAFETY: `ptr` is page-aligned inside the permanently reserved writable tail region.
     unsafe {
         let st = ptr as *mut protocol::State;
         let now = handshake::read_cntvct();
-        let stale = !(*st).is_initialized(cfg.fast_fail_key)
+        let stale = !(*st).is_initialized(key)
             || (*st).kernel_base() != kernel_base
-            || !handshake::fops_matches_live(cfg, &*st)
+            || !handshake::fops_matches_live(&*st)
             || now
                 < (*st)
                     .boot_cntvct
                     .load(core::sync::atomic::Ordering::Acquire);
         if stale {
-            let lock_tag: u32 = ((cfg.fast_fail_key as u32)
-                ^ ((cfg.fast_fail_key >> 32) as u32)
-                ^ (kernel_base as u32))
-                | 1;
+            let lock_tag: u32 = ((key as u32) ^ ((key >> 32) as u32) ^ (kernel_base as u32)) | 1;
             let prev = (*st)
                 .init_lock
                 .swap(lock_tag, core::sync::atomic::Ordering::AcqRel);
             if prev == lock_tag {
                 for _ in 0..10_000 {
                     core::hint::spin_loop();
-                    if (*st).is_initialized(cfg.fast_fail_key)
+                    if (*st).is_initialized(key)
                         && (*st).kernel_base() == kernel_base
-                        && handshake::fops_matches_live(cfg, &*st)
+                        && handshake::fops_matches_live(&*st)
                     {
                         return Some(&*st);
                     }
                 }
                 return None;
             }
-            let still_stale = !(*st).is_initialized(cfg.fast_fail_key)
+            let still_stale = !(*st).is_initialized(key)
                 || (*st).kernel_base() != kernel_base
-                || !handshake::fops_matches_live(cfg, &*st)
+                || !handshake::fops_matches_live(&*st)
                 || now
                     < (*st)
                         .boot_cntvct
@@ -357,14 +518,21 @@ pub(crate) unsafe fn init_or_get_state(
             if still_stale {
                 (*st).magic.store(0, core::sync::atomic::Ordering::Release);
                 protocol::State::zero_except_init_lock(st);
-                if scratch.scratch_size >= SVE_EXT_OFFSET + protocol::SveRuntimeExt::SIZE as u64 {
+                if scratch_size >= REPLAY_CTL_OFFSET + protocol::BootReplayCtl::SIZE as u64 {
+                    core::ptr::write_bytes(
+                        (ptr + REPLAY_CTL_OFFSET) as *mut protocol::BootReplayCtl,
+                        0,
+                        1,
+                    );
+                }
+                if scratch_size >= SVE_EXT_OFFSET + protocol::SveRuntimeExt::SIZE as u64 {
                     core::ptr::write_bytes(
                         (ptr + SVE_EXT_OFFSET) as *mut protocol::SveRuntimeExt,
                         0,
                         1,
                     );
                 }
-                if scratch.scratch_size >= KGSL_TABLE_OFFSET + protocol::KgslTable::SIZE as u64 {
+                if scratch_size >= KGSL_TABLE_OFFSET + protocol::KgslTable::SIZE as u64 {
                     core::ptr::write_bytes(
                         (ptr + KGSL_TABLE_OFFSET) as *mut protocol::KgslTable,
                         0,
@@ -377,7 +545,7 @@ pub(crate) unsafe fn init_or_get_state(
                 (*st)
                     .session_seq
                     .store(1, core::sync::atomic::Ordering::Relaxed);
-                if !handshake::init_state(cfg, &*st) {
+                if !handshake::init_state(&*st) {
                     (*st)
                         .init_lock
                         .store(0, core::sync::atomic::Ordering::Release);
@@ -387,7 +555,7 @@ pub(crate) unsafe fn init_or_get_state(
                 (*st)
                     .boot_cntvct
                     .store(now, core::sync::atomic::Ordering::Release);
-                (*st).mark_initialized(cfg.fast_fail_key);
+                (*st).mark_initialized(key);
             }
             (*st)
                 .init_lock
@@ -413,25 +581,40 @@ fn scratch_state(cfg: &PatchConfig, resume_pc: u64) -> Option<u64> {
             resume_pc - hook.resume_rva
         }
     };
-    let st = unsafe { init_or_get_state(cfg, base) }?;
+    let st = unsafe { init_or_get_state(base) }?;
     Some(st as *const protocol::State as u64)
+}
+
+/// Locate [`protocol::BootReplayCtl`] inside page 0 tail.
+#[cfg(target_arch = "aarch64")]
+pub(crate) unsafe fn locate_replay_ctl(
+    kernel_base: u64,
+) -> Option<&'static protocol::BootReplayCtl> {
+    let (scratch_rva, scratch_size) = fast_scratch();
+    if scratch_rva == 0
+        || !scratch_rva.is_multiple_of(4096)
+        || scratch_size < REPLAY_CTL_OFFSET + protocol::BootReplayCtl::SIZE as u64
+    {
+        return None;
+    }
+    let ctl_ptr = kernel_base
+        .checked_add(scratch_rva)?
+        .checked_add(REPLAY_CTL_OFFSET)?;
+    Some(unsafe { &*(ctl_ptr as *const protocol::BootReplayCtl) })
 }
 
 /// Locate [`protocol::SveRuntimeExt`] inside page 0 tail.
 #[cfg(target_arch = "aarch64")]
-pub(crate) unsafe fn locate_sve_ext(
-    cfg: &PatchConfig,
-    kernel_base: u64,
-) -> Option<&'static protocol::SveRuntimeExt> {
-    let scratch = cfg.scratch();
-    if scratch.scratch_rva == 0
-        || !scratch.scratch_rva.is_multiple_of(4096)
-        || scratch.scratch_size < SVE_EXT_OFFSET + protocol::SveRuntimeExt::SIZE as u64
+pub(crate) unsafe fn locate_sve_ext(kernel_base: u64) -> Option<&'static protocol::SveRuntimeExt> {
+    let (scratch_rva, scratch_size) = fast_scratch();
+    if scratch_rva == 0
+        || !scratch_rva.is_multiple_of(4096)
+        || scratch_size < SVE_EXT_OFFSET + protocol::SveRuntimeExt::SIZE as u64
     {
         return None;
     }
     let ext_ptr = kernel_base
-        .checked_add(scratch.scratch_rva)?
+        .checked_add(scratch_rva)?
         .checked_add(SVE_EXT_OFFSET)?;
     Some(unsafe { &*(ext_ptr as *const protocol::SveRuntimeExt) })
 }
@@ -444,31 +627,31 @@ pub(crate) unsafe fn locate_sve_ext(
 ///
 /// Must only be called from payload hooks running in EL1 kernel context.
 #[cfg(target_arch = "aarch64")]
-pub(crate) unsafe fn locate_live_state(
-    cfg: &PatchConfig,
-) -> Option<(&'static protocol::State, u64)> {
-    let scratch = cfg.scratch();
-    if scratch.scratch_rva == 0
-        || !scratch.scratch_rva.is_multiple_of(4096)
-        || scratch.scratch_size < protocol::State::SIZE as u64
+pub(crate) unsafe fn locate_live_state() -> Option<(&'static protocol::State, u64)> {
+    let key = fast_fail_key();
+    let (scratch_rva, scratch_size) = fast_scratch();
+    if key == 0
+        || scratch_rva == 0
+        || !scratch_rva.is_multiple_of(4096)
+        || scratch_size < protocol::State::SIZE as u64
     {
         return None;
     }
     // `kernel_base = &__stub_slot - stub_rva`; shared with the stateless init.rc redirect, which
     // must work before any handshake has initialized `State`.
-    let kernel_base = handshake::stub_kernel_base(cfg)?;
-    let state_ptr = kernel_base.checked_add(scratch.scratch_rva)?;
+    let kernel_base = handshake::stub_kernel_base_from(fast_stub_rva())?;
+    let state_ptr = kernel_base.checked_add(scratch_rva)?;
     // SAFETY: `state_ptr` points to the permanently reserved writable tail region, aligned for `State`.
     let st = unsafe { &*(state_ptr as *const protocol::State) };
-    if !st.is_initialized(cfg.fast_fail_key) || st.kernel_base() != kernel_base {
+    if !st.is_initialized(key) || st.kernel_base() != kernel_base {
         return None;
     }
     // SAFETY: `st` magic and `kernel_base` match the live boot instance.
-    if unsafe { !handshake::fops_matches_live(cfg, st) } {
-        if !unsafe { handshake::init_state(cfg, st) } {
+    if unsafe { !handshake::fops_matches_live(st) } {
+        if !unsafe { handshake::init_state(st) } {
             return None;
         }
-        if unsafe { !handshake::fops_matches_live(cfg, st) } {
+        if unsafe { !handshake::fops_matches_live(st) } {
             return None;
         }
     }
@@ -539,16 +722,49 @@ mod tests {
             raw.get(crate::CFG_STUB_RVA_AT..crate::CFG_STUB_RVA_AT + 8),
             Some(&0xDEAD_BEEF_CAFE_1234u64.to_le_bytes()[..])
         );
-        // Every fast-path field must be readable through two 32-bit loads (4-byte aligned) and sit
+        assert_eq!(
+            raw.get(crate::CFG_MAGIC_AT..crate::CFG_MAGIC_AT + 4),
+            Some(&shared_abi::config::MAGIC.to_le_bytes()[..])
+        );
+        assert_eq!(
+            raw.get(crate::CFG_VERSION_AT..crate::CFG_VERSION_AT + 2),
+            Some(&shared_abi::config::VERSION.to_le_bytes()[..])
+        );
+        assert_eq!(
+            raw.get(crate::CFG_SIZE_AT..crate::CFG_SIZE_AT + 2),
+            Some(&(SIZE as u16).to_le_bytes()[..])
+        );
+        assert_eq!(
+            raw.get(crate::CFG_FLAGS_AT..crate::CFG_FLAGS_AT + 2),
+            Some(&0u16.to_le_bytes()[..])
+        );
+        assert_eq!(
+            raw.get(crate::CFG_SYM_ADDRS_AT..crate::CFG_SYM_ADDRS_AT + 8),
+            Some(&cfg.sym_addrs[0].to_le_bytes()[..])
+        );
+        assert_eq!(
+            raw.get(crate::CFG_OFFSETS_AT..crate::CFG_OFFSETS_AT + 2),
+            Some(&cfg.offsets[0].to_le_bytes()[..])
+        );
+        // Every fast-path field must be readable through 2/4/8-byte aligned volatile loads and sit
         // fully inside the block.
-        for at in [
-            crate::CFG_FAST_FAIL_KEY_AT,
-            crate::CFG_SCRATCH_RVA_AT,
-            crate::CFG_SCRATCH_SIZE_AT,
-            crate::CFG_STUB_RVA_AT,
+        for (at, align, width) in [
+            (crate::CFG_MAGIC_AT, 4usize, 4usize),
+            (crate::CFG_VERSION_AT, 2, 2),
+            (crate::CFG_SIZE_AT, 2, 2),
+            (crate::CFG_FLAGS_AT, 2, 2),
+            (crate::CFG_FAST_FAIL_KEY_AT, 4, 8),
+            (crate::CFG_SYM_ADDRS_AT, 4, 8),
+            (crate::CFG_OFFSETS_AT, 2, 2),
+            (crate::CFG_SCRATCH_RVA_AT, 4, 8),
+            (crate::CFG_SCRATCH_SIZE_AT, 4, 8),
+            (crate::CFG_STUB_RVA_AT, 4, 8),
+            (crate::CFG_PRINTK_RVA_AT, 4, 8),
+            (crate::CFG_FILEIO_RVA_AT, 4, 8),
+            (crate::CFG_CRED_RVA_AT, 4, 8),
         ] {
-            assert_eq!(at % 4, 0, "offset {at} is not 4-byte aligned");
-            assert!(at + 8 <= SIZE, "offset {at} is out of bounds");
+            assert_eq!(at % align, 0, "offset {at} is not {align}-byte aligned");
+            assert!(at + width <= SIZE, "offset {at} is out of bounds");
         }
     }
 }

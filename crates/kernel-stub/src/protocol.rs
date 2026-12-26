@@ -540,6 +540,82 @@ impl Default for FileOps {
     }
 }
 
+/// Backoff window in `CNTVCT_EL0` ticks between boot-replay retries when `/data` is not ready yet.
+///
+/// `1 << 26` ticks is ~3.5 s at 19.2 MHz and ~2.7 s at 25 MHz, avoiding per-open storms on a
+/// factory-reset `/data` while still retrying promptly once `/data/adb/phaseroot/*` becomes visible.
+pub const REPLAY_BACKOFF_TICKS: u64 = 1 << 26;
+
+/// Boot-replay throttle and single-flight gate stored in the writable scratch tail.
+#[repr(C, align(8))]
+pub struct BootReplayCtl {
+    /// `CNTVCT_EL0` timestamp before which throttled `/data/` opens skip replay (`0` = immediate).
+    pub next_try_cntvct: AtomicU64,
+    /// Non-zero while a replay pass is currently executing on any CPU (`0` = idle).
+    pub busy: AtomicU32,
+    /// Alignment padding.
+    pub pad: AtomicU32,
+}
+
+impl BootReplayCtl {
+    /// Size of this control block in bytes.
+    pub const SIZE: usize = core::mem::size_of::<Self>();
+
+    /// All-zero control block (`const`).
+    pub const fn new() -> Self {
+        Self {
+            next_try_cntvct: AtomicU64::new(0),
+            busy: AtomicU32::new(0),
+            pad: AtomicU32::new(0),
+        }
+    }
+
+    /// Returns whether a throttled replay attempt must be skipped right now.
+    pub fn is_throttled_or_busy(&self, now: u64) -> bool {
+        if self.busy.load(Ordering::Acquire) != 0 {
+            return true;
+        }
+        let next = self.next_try_cntvct.load(Ordering::Acquire);
+        next != 0 && now < next && next.saturating_sub(now) <= REPLAY_BACKOFF_TICKS
+    }
+
+    /// Tries to enter a throttled replay pass at counter time `now`.
+    pub fn try_enter_throttled(&self, now: u64) -> bool {
+        if self.is_throttled_or_busy(now) {
+            return false;
+        }
+        if self
+            .busy
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        self.next_try_cntvct
+            .store(now.saturating_add(REPLAY_BACKOFF_TICKS), Ordering::Release);
+        true
+    }
+
+    /// Tries to enter an immediate replay pass (bypassing backoff, for explicit `su` entry opens).
+    pub fn try_enter_immediate(&self) -> bool {
+        self.busy
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// Releases the single-flight ownership acquired by [`Self::try_enter_throttled`] or
+    /// [`Self::try_enter_immediate`].
+    pub fn leave(&self) {
+        self.busy.store(0, Ordering::Release);
+    }
+}
+
+impl Default for BootReplayCtl {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Complete mutable state of the handshake state machine.
 ///
 /// **Not stored in the payload's `.data`/`.bss`** (which are read-only executable pages):
@@ -940,6 +1016,17 @@ pub fn drop_shared_refcount_i32(usage: &AtomicI32) -> bool {
 pub fn cred_securebits_offset(uid_off: usize, cap_eff_off: usize) -> Option<usize> {
     let at = uid_off.checked_add(32)?;
     (at.checked_add(4)? <= cap_eff_off).then_some(at)
+}
+
+/// Start of the ARM64 `ERR_PTR` range (`MAX_ERRNO = 4095`).
+pub const KERNEL_ERR_MIN: u64 = 0xFFFF_FFFF_FFFF_F000;
+
+/// Returns whether `ptr` is a valid ARM64 TTBR1 kernel pointer (including MTE-tagged
+/// `CONFIG_KASAN_HW_TAGS` pointers whose top byte is `0xF0..=0xFE`) and not an `ERR_PTR`.
+pub const fn is_valid_kernel_ptr(ptr: u64) -> bool {
+    (ptr & (1u64 << 55)) != 0
+        && (ptr >> 60) == 0xF
+        && (ptr | 0xFF00_0000_0000_0000) < KERNEL_ERR_MIN
 }
 
 /// Sentinel magic constant (Round 14 audit bug 3) used to detect whether `State` is initialized.
@@ -2058,5 +2145,56 @@ mod tests {
         ext.clear_hidden_pids();
         assert_eq!(ext.hidden_pid_count(), 0);
         assert!(!ext.is_hidden_pid(5678));
+    }
+
+    #[test]
+    fn boot_replay_ctl_throttles_and_serializes_replay() {
+        assert_eq!(BootReplayCtl::SIZE, 16);
+        let ctl = BootReplayCtl::new();
+        let t0 = 1_000_000u64;
+        assert!(!ctl.is_throttled_or_busy(t0));
+        assert!(ctl.try_enter_throttled(t0));
+        // While in flight, concurrent callers see busy.
+        assert!(ctl.is_throttled_or_busy(t0));
+        assert!(!ctl.try_enter_throttled(t0));
+        assert!(!ctl.try_enter_immediate());
+        ctl.leave();
+        // Inside the backoff window, throttled entry is refused.
+        assert!(ctl.is_throttled_or_busy(t0 + 100));
+        assert!(!ctl.try_enter_throttled(t0 + 100));
+        // Immediate entry bypasses the backoff window.
+        assert!(ctl.try_enter_immediate());
+        ctl.leave();
+        // Once the backoff expires, throttled entry succeeds again.
+        let t1 = t0 + REPLAY_BACKOFF_TICKS;
+        assert!(!ctl.is_throttled_or_busy(t1));
+        assert!(ctl.try_enter_throttled(t1));
+        ctl.leave();
+        // Counter rollback across warm reboot does not permanently wedge replay.
+        assert!(!ctl.is_throttled_or_busy(0));
+        assert!(ctl.try_enter_throttled(0));
+        ctl.leave();
+    }
+
+    #[test]
+    fn kernel_ptr_validation_accepts_mte_tags_and_rejects_user_and_err_ptrs() {
+        // Untagged TTBR1 kernel VAs.
+        assert!(is_valid_kernel_ptr(0xFFFF_8000_0000_0000));
+        assert!(is_valid_kernel_ptr(0xFFFF_FF80_1234_5678));
+        assert!(is_valid_kernel_ptr(0xFFFF_FFFF_FFFF_EFFF));
+        // MTE-tagged kernel slab pointers (top byte 0xF0..=0xFE).
+        assert!(is_valid_kernel_ptr(0xF3FF_8000_1234_5678));
+        assert!(is_valid_kernel_ptr(0xFEFF_FF80_1234_5678));
+        assert!(is_valid_kernel_ptr(0xF0FF_FFFF_FFFF_EFFF));
+        // ERR_PTRs (untagged and tagged lookalikes) must be rejected.
+        assert!(!is_valid_kernel_ptr(KERNEL_ERR_MIN));
+        assert!(!is_valid_kernel_ptr((-2i64) as u64));
+        assert!(!is_valid_kernel_ptr(0xF0FF_FFFF_FFFF_FFFE));
+        assert!(!is_valid_kernel_ptr(0xFEFF_FFFF_FFFF_F000));
+        // User pointers (even with top-byte tags) and NULL must be rejected.
+        assert!(!is_valid_kernel_ptr(0));
+        assert!(!is_valid_kernel_ptr(0x0000_007F_1234_5678));
+        assert!(!is_valid_kernel_ptr(0xB400_007F_1234_5678));
+        assert!(!is_valid_kernel_ptr(0xF400_007F_1234_5678));
     }
 }

@@ -151,7 +151,7 @@ const _: () = assert!(core::mem::size_of::<ModBlockState>() <= (4096 - MOD_BLOCK
 
 #[cfg(any(target_arch = "aarch64", test))]
 fn is_kernel_ptr(ptr: u64) -> bool {
-    (ptr >> 48) == 0xffff
+    crate::protocol::is_valid_kernel_ptr(ptr)
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -189,23 +189,17 @@ unsafe fn read_existing_cstr(ptr: u64) -> ([u8; 240], usize) {
 }
 
 #[cfg(target_arch = "aarch64")]
-unsafe fn init_block_state(
-    cfg: &shared_abi::PatchConfig,
-    kernel_base: u64,
-) -> Option<&'static ModBlockState> {
-    let scratch = cfg.scratch();
-    if scratch.scratch_rva == 0
-        || !scratch.scratch_rva.is_multiple_of(4096)
-        || scratch.scratch_size < 4096
-    {
+unsafe fn init_block_state(kernel_base: u64) -> Option<&'static ModBlockState> {
+    let (scratch_rva, scratch_size) = crate::fast_scratch();
+    if scratch_rva == 0 || !scratch_rva.is_multiple_of(4096) || scratch_size < 4096 {
         return None;
     }
     let ptr = kernel_base
-        .checked_add(scratch.scratch_rva)?
+        .checked_add(scratch_rva)?
         .checked_add(MOD_BLOCK_OFFSET)?;
     // SAFETY: `ptr` lies in the permanently reserved writable scratch region page 0 tail.
     let st = unsafe { &*(ptr as *const ModBlockState) };
-    let tag = MOD_BLOCK_MAGIC ^ cfg.fast_fail_key ^ kernel_base;
+    let tag = MOD_BLOCK_MAGIC ^ crate::fast_fail_key() ^ kernel_base;
     let now = crate::handshake::read_cntvct();
     let stale = st.init_magic.load(Ordering::Acquire) != tag
         || now < st.boot_cntvct.load(Ordering::Acquire);
@@ -275,39 +269,38 @@ pub unsafe extern "C" fn rust_sys_module_load(regs: u64, orig_va: u64, saved_x18
         return unsafe { call_kernel(orig_va, saved_x18, regs, 0, 0, 0) };
     }
 
-    let Some(cfg) = (unsafe { crate::config_snapshot() }) else {
+    if !crate::fast_config_ready() {
         return unsafe { call_kernel(orig_va, saved_x18, regs, 0, 0, 0) };
-    };
-    let Some(kernel_base) = crate::handshake::stub_kernel_base(&cfg) else {
+    }
+    let Some(kernel_base) = crate::handshake::stub_kernel_base_from(crate::fast_stub_rva()) else {
         return unsafe { call_kernel(orig_va, saved_x18, regs, 0, 0, 0) };
     };
 
     // Zero-oracle permission gate: only uid 0 with CAP_SYS_MODULE participates; every other
     // process passes straight through to the stock syscall.
-    let Some(uid) = crate::handshake::current_uid(&cfg) else {
+    let Some(uid) = crate::handshake::current_uid() else {
         return unsafe { call_kernel(orig_va, saved_x18, regs, 0, 0, 0) };
     };
     if uid != 0 {
         return unsafe { call_kernel(orig_va, saved_x18, regs, 0, 0, 0) };
     }
-    let Some(cap_eff) = current_cap_effective(&cfg) else {
+    let Some(cap_eff) = current_cap_effective() else {
         return unsafe { call_kernel(orig_va, saved_x18, regs, 0, 0, 0) };
     };
     if (cap_eff & CAP_SYS_MODULE) == 0 {
         return unsafe { call_kernel(orig_va, saved_x18, regs, 0, 0, 0) };
     }
 
-    let Some(mb_va) = cfg.symbol_va(
-        shared_abi::offsets::SymSlot::ModuleBlacklist.index(),
-        kernel_base,
-    ) else {
+    let Some(mb_va) =
+        crate::fast_sym_va(shared_abi::offsets::SymSlot::ModuleBlacklist, kernel_base)
+    else {
         return unsafe { call_kernel(orig_va, saved_x18, regs, 0, 0, 0) };
     };
     if !is_kernel_ptr(mb_va) {
         return unsafe { call_kernel(orig_va, saved_x18, regs, 0, 0, 0) };
     }
 
-    let Some(state) = (unsafe { init_block_state(&cfg, kernel_base) }) else {
+    let Some(state) = (unsafe { init_block_state(kernel_base) }) else {
         return unsafe { call_kernel(orig_va, saved_x18, regs, 0, 0, 0) };
     };
 
@@ -364,10 +357,10 @@ pub unsafe extern "C" fn rust_sys_module_load(regs: u64, orig_va: u64, saved_x18
 }
 
 #[cfg(target_arch = "aarch64")]
-fn current_cap_effective(cfg: &shared_abi::PatchConfig) -> Option<u64> {
+fn current_cap_effective() -> Option<u64> {
     use shared_abi::offsets::OffsetSlot;
-    let cred_off = cfg.offset_of_slot(OffsetSlot::TaskCred.index())? as usize;
-    let cap_eff_off = cfg.offset_of_slot(OffsetSlot::CredCapEff.index())? as usize;
+    let cred_off = crate::fast_offset(OffsetSlot::TaskCred)?;
+    let cap_eff_off = crate::fast_offset(OffsetSlot::CredCapEff)?;
     let task: u64;
     // SAFETY: `mrs sp_el0` is valid at EL1 and reads the current task pointer.
     unsafe {

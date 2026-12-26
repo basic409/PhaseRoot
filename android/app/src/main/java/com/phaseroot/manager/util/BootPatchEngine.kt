@@ -139,6 +139,14 @@ class BootPatchEngine(
         context.contentResolver.openInputStream(bootUri)?.use { input ->
             stagedIn.outputStream().use { out -> input.copyTo(out) }
         } ?: error("无法读取所选镜像文件")
+        emit(
+            PatchStageEvent(
+                stepIndex = 1,
+                totalSteps = 6,
+                stageTitle = "载入输入镜像",
+                logLine = "输入镜像：${metadata.displayName} (${formatMiB(stagedIn.length())} MiB)",
+            )
+        )
 
         val out = File(workDir, "phaseroot_patched_${metadata.displayName}")
         if (secretsRaw == null) {
@@ -157,6 +165,22 @@ class BootPatchEngine(
         copyAsset("patch/stub.bin", File(stubDir, "stub.bin"))
         copyAsset("patch/stub.elf", File(stubDir, "stub.elf"))
         val secretsFile = File(workDir, "secrets.raw").apply { writeBytes(secretsRaw) }
+        emit(
+            PatchStageEvent(
+                stepIndex = 2,
+                totalSteps = 6,
+                stageTitle = "准备内核载荷",
+                logLine = "已就绪内核载荷与校验材料",
+            )
+        )
+        emit(
+            PatchStageEvent(
+                stepIndex = 3,
+                totalSteps = 6,
+                stageTitle = "执行内核修补",
+                logLine = "正在解析内核符号并注入补丁…",
+            )
+        )
 
         val result = try {
             invokePatchNative(
@@ -184,17 +208,30 @@ class BootPatchEngine(
             )
             return@flow
         }
+        result.second.lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .forEach { line ->
+                emit(
+                    PatchStageEvent(
+                        stepIndex = 5,
+                        totalSteps = 6,
+                        stageTitle = "修补输出",
+                        logLine = line,
+                    )
+                )
+            }
+        val outSha = sha256Of(out)
         emit(
             PatchStageEvent(
                 stepIndex = 6,
                 totalSteps = 6,
                 stageTitle = "修补完成",
-                logLine = result.second.lineSequence().lastOrNull { it.isNotBlank() }
-                    ?: "输出文件已就绪：${out.name}",
+                logLine = formatSuccessSummary(out, outSha),
                 completed = true,
                 artifact = PatchArtifact(
                     file = out,
-                    sha256 = sha256Of(out),
+                    sha256 = outSha,
                     lengthBytes = out.length(),
                 ),
             )
@@ -275,7 +312,7 @@ class BootPatchEngine(
         emit(
             PatchStageEvent(
                 stepIndex = 6, totalSteps = 6, stageTitle = "修补完成",
-                logLine = res.second.lineSequence().lastOrNull { it.isNotBlank() } ?: "输出 ${outFile.name}",
+                logLine = formatSuccessSummary(outFile, sha),
                 completed = true,
                 artifact = PatchArtifact(file = outFile, sha256 = sha, lengthBytes = outFile.length()),
             )
@@ -450,6 +487,12 @@ class BootPatchEngine(
         return "patch-engine patch ${metadata.displayName} --out patched_${metadata.displayName}" +
             " --stub-dir stub --entry-id $entryId$secArg"
     }
+
+    private fun formatMiB(bytes: Long): String =
+        String.format(java.util.Locale.US, "%.1f", bytes / (1024.0 * 1024.0))
+
+    private fun formatSuccessSummary(outFile: File, sha256: String): String =
+        "修补完成：${outFile.name} (${formatMiB(outFile.length())} MiB · SHA-256 ${sha256.take(16)}…)"
 
     /** Compute hex SHA-256 of a file. */
     private fun sha256Of(file: File): String {

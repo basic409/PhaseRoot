@@ -439,14 +439,13 @@ pub fn handle(
 /// If non-null, `file` must point to a valid kernel `struct file`.
 #[cfg(target_arch = "aarch64")]
 unsafe fn resolve_session_from_file(
-    cfg: &PatchConfig,
     file: *const u8,
 ) -> Option<(&'static State, &'static protocol::Session)> {
     if file.is_null() {
         return None;
     }
-    let fop_off = cfg.offset_of_slot(OffsetSlot::FileFop.index())? as usize;
-    let priv_off = cfg.offset_of_slot(OffsetSlot::FilePriv.index())? as usize;
+    let fop_off = crate::fast_offset(OffsetSlot::FileFop)?;
+    let priv_off = crate::fast_offset(OffsetSlot::FilePriv)?;
     // SAFETY: `file` is non-null and offsets come from the validated config block.
     let fop_ptr = unsafe { read_u64_at(file as u64, fop_off) };
     // SAFETY: Same as above.
@@ -460,7 +459,7 @@ unsafe fn resolve_session_from_file(
     }
     // SAFETY: `fop_ptr` points to `State::fops`; recover `State` base and verify sentinel magic.
     let state = unsafe { &*(state_addr as *const State) };
-    if !state.is_initialized(cfg.fast_fail_key) {
+    if !state.is_initialized(crate::fast_fail_key()) {
         return None;
     }
     let base = state.sessions.as_ptr() as usize;
@@ -506,8 +505,8 @@ pub(crate) unsafe fn current_task_ptr() -> u64 {
 /// Returns the prior packed state (low 16 bits = `seccomp.mode`, bit 31 = `TIF_SECCOMP` flag).
 #[cfg(target_arch = "aarch64")]
 #[inline(never)]
-unsafe fn update_current_seccomp(cfg: &PatchConfig, clear_tif: bool, new_mode: u32) -> u32 {
-    let Some(seccomp_off) = cfg.offset_of_slot(OffsetSlot::TaskSeccompMode.index()) else {
+unsafe fn update_current_seccomp(clear_tif: bool, new_mode: u32) -> u32 {
+    let Some(seccomp_off) = crate::fast_offset(OffsetSlot::TaskSeccompMode) else {
         return 0;
     };
     let task = unsafe { current_task_ptr() };
@@ -517,9 +516,9 @@ unsafe fn update_current_seccomp(cfg: &PatchConfig, clear_tif: bool, new_mode: u
     } else {
         flags_atom.fetch_or(TIF_SECCOMP_BIT, Ordering::AcqRel)
     };
-    let old_mode = unsafe { read_u32_at(task, seccomp_off as usize) };
+    let old_mode = unsafe { read_u32_at(task, seccomp_off) };
     if old_mode != new_mode {
-        unsafe { write_u32_at(task, seccomp_off as usize, new_mode) };
+        unsafe { write_u32_at(task, seccomp_off, new_mode) };
     }
     (old_mode & 0xFFFF)
         | if (old_flags & TIF_SECCOMP_BIT) != 0 {
@@ -702,7 +701,7 @@ unsafe fn apply_cred_profile(
     if rc != 0 {
         return rc;
     }
-    let packed = unsafe { update_current_seccomp(cfg, true, 0) };
+    let packed = unsafe { update_current_seccomp(true, 0) };
     if save_orig {
         if let Some(s) = sess {
             s.orig_seccomp.store(packed, Ordering::Release);
@@ -848,7 +847,6 @@ unsafe fn exec_transient_su(
             if orig_seccomp != 0 {
                 let _ = unsafe {
                     update_current_seccomp(
-                        cfg,
                         (orig_seccomp & ORIG_TIF_SECCOMP_FLAG) == 0,
                         orig_seccomp & 0xFFFF,
                     )
@@ -964,7 +962,7 @@ unsafe fn dispatch_cmd(
         0x4B05 => {
             let op = (arg >> 32) as u32;
             let val = (arg & 0xFFFF_FFFF) as u32;
-            let Some(ext) = (unsafe { crate::locate_sve_ext(cfg, state.kernel_base()) }) else {
+            let Some(ext) = (unsafe { crate::locate_sve_ext(state.kernel_base()) }) else {
                 return -38; // -ENOSYS
             };
             match op {
@@ -1016,7 +1014,7 @@ unsafe fn dispatch_cmd(
             } else {
                 // A single-subject delta says nothing about the rest of the table: reconcile the
                 // whole table from its derived file first, but only if it was never established.
-                unsafe { crate::boottrigger::ensure_table(cfg, state, saved_x18, 1) };
+                unsafe { crate::boottrigger::ensure_table(state, saved_x18, 1) };
                 if state.set_policy_uid(uid, allowed) {
                     0
                 } else {
@@ -1030,7 +1028,7 @@ unsafe fn dispatch_cmd(
             if uid == 0 {
                 -22 // -EINVAL: uid 0 is never a view subject
             } else {
-                unsafe { crate::boottrigger::ensure_table(cfg, state, saved_x18, 2) };
+                unsafe { crate::boottrigger::ensure_table(state, saved_x18, 2) };
                 if state.set_view_uid(uid, on) {
                     0
                 } else {
@@ -1044,7 +1042,7 @@ unsafe fn dispatch_cmd(
             if uid == 0 {
                 -22 // -EINVAL: root always sees the tree
             } else {
-                unsafe { crate::boottrigger::ensure_table(cfg, state, saved_x18, 3) };
+                unsafe { crate::boottrigger::ensure_table(state, saved_x18, 3) };
                 if state.set_tree_denied(uid, denied) {
                     0
                 } else {
@@ -1179,8 +1177,8 @@ unsafe fn reload_avc_rules(cfg: &PatchConfig, state: &State, saved_x18: u64) -> 
     else {
         return -38; // -ENOSYS
     };
-    let use_state_arg =
-        shared_abi::PatchFlags(cfg.flags).contains(shared_abi::PatchFlags::SELINUX_STATE_ARG);
+    let use_state_arg = shared_abi::PatchFlags(crate::fast_flags())
+        .contains(shared_abi::PatchFlags::SELINUX_STATE_ARG);
     let selinux_state_va = if use_state_arg {
         let Some(va) = cfg.symbol_va(SymSlot::SelinuxState.index(), kernel_base) else {
             return -38; // -ENOSYS
@@ -1192,7 +1190,6 @@ unsafe fn reload_avc_rules(cfg: &PatchConfig, state: &State, saved_x18: u64) -> 
     let mut buf = [0u8; 2048];
     let n = unsafe {
         crate::boottrigger::read_uids_file(
-            cfg,
             kernel_base,
             saved_x18,
             b"/data/adb/phaseroot/avc.allow\0",
@@ -1243,29 +1240,25 @@ unsafe fn reload_avc_rules(cfg: &PatchConfig, state: &State, saved_x18: u64) -> 
 
 /// Minimum valid kernel upper-half VA (covers 39-bit and 48-bit VA), excluding user pointers and `ERR_PTR`.
 #[cfg(target_arch = "aarch64")]
-const KERNEL_VA_MIN: u64 = 0xFFFF_0000_0000_0000;
-/// Start of `ERR_PTR` range (`MAX_ERRNO = 4095`).
-#[cfg(target_arch = "aarch64")]
-const KERNEL_ERR_MIN: u64 = 0xFFFF_FFFF_FFFF_F000;
-
-/// Returns whether a kernel pointer falls in the upper half and is not an `ERR_PTR`.
-#[cfg(target_arch = "aarch64")]
+#[inline(always)]
 pub(crate) fn is_valid_kernel_ptr(ptr: u64) -> bool {
-    (KERNEL_VA_MIN..KERNEL_ERR_MIN).contains(&ptr)
+    protocol::is_valid_kernel_ptr(ptr)
 }
 
 /// Reads the current task's `mm` pointer (`0` for kernel threads).
 #[cfg(target_arch = "aarch64")]
-fn current_mm(cfg: &PatchConfig) -> Option<u64> {
-    let off = cfg.offset_of_slot(OffsetSlot::TaskMm.index())? as usize;
+#[inline]
+fn current_mm() -> Option<u64> {
+    let off = crate::fast_offset(OffsetSlot::TaskMm)?;
     // SAFETY: `TaskMm` offset was derived and verified offline.
     Some(unsafe { read_task_u64(off) })
 }
 
 /// Reads the current task's `tgid` (`task_struct->tgid`).
 #[cfg(target_arch = "aarch64")]
-pub(crate) fn current_tgid(cfg: &PatchConfig) -> Option<u32> {
-    let tgid_off = cfg.offset_of_slot(OffsetSlot::TaskTgid.index())? as usize;
+#[inline]
+pub(crate) fn current_tgid() -> Option<u32> {
+    let tgid_off = crate::fast_offset(OffsetSlot::TaskTgid)?;
     let task = unsafe { current_task_ptr() };
     if !is_valid_kernel_ptr(task) {
         return None;
@@ -1276,9 +1269,10 @@ pub(crate) fn current_tgid(cfg: &PatchConfig) -> Option<u32> {
 
 /// Reads the current task's `uid` (`cred->uid`).
 #[cfg(target_arch = "aarch64")]
-pub(crate) fn current_uid(cfg: &PatchConfig) -> Option<u32> {
-    let cred_off = cfg.offset_of_slot(OffsetSlot::TaskCred.index())? as usize;
-    let uid_off = cfg.offset_of_slot(OffsetSlot::CredUid.index())? as usize;
+#[inline]
+pub(crate) fn current_uid() -> Option<u32> {
+    let cred_off = crate::fast_offset(OffsetSlot::TaskCred)?;
+    let uid_off = crate::fast_offset(OffsetSlot::CredUid)?;
     // SAFETY: `TaskCred` and `CredUid` offsets were verified offline.
     let cred = unsafe { read_task_u64(cred_off) };
     if !is_valid_kernel_ptr(cred) {
@@ -1292,10 +1286,11 @@ pub(crate) fn current_uid(cfg: &PatchConfig) -> Option<u32> {
 /// Used by the `avc_denied` hook to check the trusted AVC marker; returns `None` if offsets are
 /// unavailable or the `cred` pointer is invalid (callers must fail-closed).
 #[cfg(target_arch = "aarch64")]
-fn current_securebits(cfg: &PatchConfig) -> Option<u32> {
-    let cred_off = cfg.offset_of_slot(OffsetSlot::TaskCred.index())? as usize;
-    let uid_off = cfg.offset_of_slot(OffsetSlot::CredUid.index())? as usize;
-    let cap_eff_off = cfg.offset_of_slot(OffsetSlot::CredCapEff.index())? as usize;
+#[inline]
+fn current_securebits() -> Option<u32> {
+    let cred_off = crate::fast_offset(OffsetSlot::TaskCred)?;
+    let uid_off = crate::fast_offset(OffsetSlot::CredUid)?;
+    let cap_eff_off = crate::fast_offset(OffsetSlot::CredCapEff)?;
     // Same derivation the elevation path uses to write the marker: reading it through a weaker rule
     // would report trust from a byte the writer never touched.
     let secbits_off = protocol::cred_securebits_offset(uid_off, cap_eff_off)?;
@@ -1309,10 +1304,11 @@ fn current_securebits(cfg: &PatchConfig) -> Option<u32> {
 
 /// Reads the current task's SELinux `sid`.
 #[cfg(target_arch = "aarch64")]
-unsafe fn current_sid(cfg: &PatchConfig, kernel_base: u64) -> Option<u32> {
-    let cred_off = cfg.offset_of_slot(OffsetSlot::TaskCred.index())? as usize;
-    let cred_sec_off = cfg.offset_of_slot(OffsetSlot::CredSecurity.index())? as usize;
-    let blob_sizes_va = cfg.symbol_va(SymSlot::SelinuxBlobSizes.index(), kernel_base)?;
+#[inline]
+unsafe fn current_sid(kernel_base: u64) -> Option<u32> {
+    let cred_off = crate::fast_offset(OffsetSlot::TaskCred)?;
+    let cred_sec_off = crate::fast_offset(OffsetSlot::CredSecurity)?;
+    let blob_sizes_va = crate::fast_sym_va(SymSlot::SelinuxBlobSizes, kernel_base)?;
     // SAFETY: `blob_sizes_va` points to `selinux_blob_sizes.lbs_cred`.
     let lbs_cred = unsafe { read_u32_at(blob_sizes_va, 0) } as i32;
     if !(0..=0x1000).contains(&lbs_cred) {
@@ -1392,6 +1388,77 @@ pub(crate) unsafe fn cstr_starts_with(ptr: u64, prefix: &[u8]) -> bool {
 #[cfg(target_arch = "aarch64")]
 const ROOT_TREE_PREFIX: &[u8] = b"/data/adb";
 
+/// Shared admission check for emulated-UID `/data/adb` lookups/opens.
+///
+/// Kept out of [`check_su_access`] and [`apply_su_access`] so the normal hook stack frames never
+/// allocate `MAX_NORM_PATH` or [`ViewPath`].
+#[cfg(target_arch = "aarch64")]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn apply_emulated_tree_access(
+    filename: u64,
+    kernel_base: u64,
+    saved_x18: u64,
+    orig_va: u64,
+    a0: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    is_open: bool,
+) -> HookOutcome {
+    if !is_valid_kernel_ptr(filename) {
+        return HookOutcome {
+            handled: 1,
+            value: -2,
+        };
+    }
+    let name_ptr = unsafe { read_u64_at(filename, 0) };
+    if !is_valid_kernel_ptr(name_ptr) {
+        return HookOutcome {
+            handled: 1,
+            value: -2,
+        };
+    }
+    let mut norm = [0u8; crate::pathrules::MAX_NORM_PATH];
+    let normalized = unsafe { crate::pathrules::normalize_path_into(name_ptr, &mut norm) };
+    let norm_text = normalized.text(&norm);
+    if normalized.truncated {
+        return HookOutcome {
+            handled: 1,
+            value: -2,
+        };
+    }
+    let Some(tail) = crate::pathrules::tree_tail_offset(ROOT_TREE_PREFIX, norm_text) else {
+        return HookOutcome {
+            handled: 1,
+            value: -2,
+        };
+    };
+    let mut path = ViewPath::empty();
+    let Some(len) =
+        crate::pathrules::build_view_path_from_tail(SVE_VIEW_ROOT, norm_text, tail, &mut path.buf)
+    else {
+        return HookOutcome {
+            handled: 1,
+            value: -2,
+        };
+    };
+    path.len = len;
+    unsafe {
+        redirect_file_call(
+            kernel_base,
+            saved_x18,
+            path.as_slice(),
+            orig_va,
+            a0,
+            a2,
+            a3,
+            a4,
+            is_open,
+            true,
+        )
+    }
+}
 // Standard su paths (`/product/bin/su`, `/system/bin/su`, `/system/xbin/su`, etc.) are matched on
 // normalized paths in `crate::pathrules` via inline comparisons so `.rodata` never receives
 // relocatable fat pointers.
@@ -1448,11 +1515,8 @@ impl ViewPath {
 }
 
 /// Common admission result before intercepting the su path.
-///
-/// The `ViewPath` payload makes this the largest value on the hook's stack, and it cannot be boxed:
-/// the hook runs in kernel context where the payload allocates nothing.
 #[cfg(target_arch = "aarch64")]
-#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Copy)]
 enum SuAccess {
     PassThrough,
     Deny,
@@ -1464,17 +1528,12 @@ enum SuAccess {
     Emulate(u64),
     /// Serve the caller path from the view tree: the subject is recorded as a view subject,
     /// so the management tree answers with plausible content instead of a denial.
-    EmulateTree(u64, ViewPath),
+    EmulateTree(u64),
 }
 /// Unified `struct filename *` inspection and caller UID authorization check (shared by lookup/open).
 #[cfg(target_arch = "aarch64")]
 #[inline(never)]
-unsafe fn check_su_access(
-    filename_ptr: u64,
-    writable: bool,
-    cfg_out: &mut Option<PatchConfig>,
-    saved_x18: u64,
-) -> SuAccess {
+unsafe fn check_su_access(filename_ptr: u64, writable: bool, saved_x18: u64) -> SuAccess {
     if !is_valid_kernel_ptr(filename_ptr) {
         return SuAccess::PassThrough;
     }
@@ -1514,22 +1573,18 @@ unsafe fn check_su_access(
         if !is_hidden_tmp && !is_decoy_dir && !is_keystore && !is_kgsl_sysfs && proc_pid.is_none() {
             return SuAccess::PassThrough;
         }
-        let Some(cfg) = (unsafe { crate::config_snapshot() }) else {
-            return SuAccess::PassThrough;
-        };
-        let Some(uid) = current_uid(&cfg) else {
+        let Some(uid) = current_uid() else {
             return SuAccess::PassThrough;
         };
         if is_keystore && uid == 0 {
-            let trusted_avc =
-                current_securebits(&cfg).is_some_and(protocol::securebits_trusted_avc);
+            let trusted_avc = current_securebits().is_some_and(protocol::securebits_trusted_avc);
             let trusted_kernel_sid = if trusted_avc {
                 false
-            } else if let Some((state, kernel_base)) = unsafe { crate::locate_live_state(&cfg) } {
+            } else if let Some((state, kernel_base)) = unsafe { crate::locate_live_state() } {
                 let ksid = state.kernel_sid();
                 ksid != 0
-                    && current_mm(&cfg).is_some_and(|mm| mm != 0)
-                    && unsafe { current_sid(&cfg, kernel_base) } == Some(ksid)
+                    && current_mm().is_some_and(|mm| mm != 0)
+                    && unsafe { current_sid(kernel_base) } == Some(ksid)
             } else {
                 false
             };
@@ -1541,7 +1596,7 @@ unsafe fn check_su_access(
             return SuAccess::Deny;
         }
         if (is_decoy_dir || is_kgsl_sysfs || proc_pid.is_some()) && uid != 0 {
-            let live = unsafe { crate::locate_live_state(&cfg) };
+            let live = unsafe { crate::locate_live_state() };
             if is_decoy_dir {
                 match live {
                     Some((state, _)) if state.is_emulated_uid(uid) => {}
@@ -1550,14 +1605,14 @@ unsafe fn check_su_access(
             }
             if let Some((state, kernel_base)) = live {
                 if is_sve_subject(state, uid) {
-                    if let Some(ext) = unsafe { crate::locate_sve_ext(&cfg, kernel_base) } {
+                    if let Some(ext) = unsafe { crate::locate_sve_ext(kernel_base) } {
                         if is_kgsl_sysfs && ext.has_feat(protocol::SVE_FEAT_KGSL) {
                             return SuAccess::DenyAccess;
                         }
                         if let Some(pid) = proc_pid {
                             if ext.has_feat(protocol::SVE_FEAT_PID_CLOCK)
                                 && ext.is_hidden_pid(pid)
-                                && current_tgid(&cfg) != Some(pid)
+                                && current_tgid() != Some(pid)
                             {
                                 return SuAccess::Deny;
                             }
@@ -1569,61 +1624,40 @@ unsafe fn check_su_access(
         return SuAccess::PassThrough;
     }
 
-    // Load config once for tree/target/backing decisions.
-    let Some(cfg) = (unsafe { crate::config_snapshot() }) else {
-        return SuAccess::Deny;
-    };
     if !is_target && !is_backing && tree_tail.is_some() {
-        let Some((state, _)) = (unsafe { crate::locate_live_state(&cfg) }) else {
+        let Some(uid) = current_uid() else {
             return SuAccess::Deny;
         };
-        let Some(uid) = current_uid(&cfg) else {
+        // Root (including init) always sees `/data/adb`, even before State is initialized.
+        if uid == 0 {
+            return SuAccess::PassThrough;
+        }
+        let Some((state, kernel_base)) = (unsafe { crate::locate_live_state() }) else {
             return SuAccess::Deny;
         };
-        if uid == 0
-            || (state.is_uid_allowed(uid)
-                && !state.is_tree_denied(uid)
-                && !state.tree_unavailable())
+        if state.is_uid_allowed(uid)
+            && state.tree_applied()
+            && !state.is_tree_denied(uid)
+            && !state.tree_unavailable()
         {
             return SuAccess::PassThrough;
         }
         if !state.is_emulated_uid(uid) {
             return SuAccess::Deny;
         }
-        let Some(kernel_base) = stub_kernel_base(&cfg) else {
-            return SuAccess::Deny;
-        };
-        let mut path = ViewPath::empty();
-        let Some(tail) = tree_tail else {
-            return SuAccess::Deny;
-        };
-        if normalized.truncated {
-            return SuAccess::Deny;
-        }
-        let Some(len) = crate::pathrules::build_view_path_from_tail(
-            SVE_VIEW_ROOT,
-            norm_text,
-            tail,
-            &mut path.buf,
-        ) else {
-            return SuAccess::Deny;
-        };
-        path.len = len;
-        *cfg_out = Some(cfg);
-        return SuAccess::EmulateTree(kernel_base, path);
+        return SuAccess::EmulateTree(kernel_base);
     }
     // Diagnostic instrumentation (see boottrigger::su_diag): tags every branch so a single boot
     // pins down where the first su is rejected.
-    let (state, kernel_base) = match unsafe { crate::locate_live_state(&cfg) } {
+    let (state, kernel_base) = match unsafe { crate::locate_live_state() } {
         Some(v) => {
-            unsafe { crate::boottrigger::su_diag(&cfg, saved_x18, 1, 0) };
+            unsafe { crate::boottrigger::su_diag(saved_x18, 1, 0) };
             v
         }
-        None => match unsafe { crate::boottrigger::ensure_state(&cfg) } {
+        None => match unsafe { crate::boottrigger::ensure_state() } {
             Some(v) => {
                 unsafe {
                     crate::boottrigger::su_diag(
-                        &cfg,
                         saved_x18,
                         6,
                         v.0 as *const protocol::State as u64 as i64,
@@ -1632,59 +1666,47 @@ unsafe fn check_su_access(
                 v
             }
             None => {
-                unsafe { crate::boottrigger::su_diag(&cfg, saved_x18, 2, 0) };
+                unsafe { crate::boottrigger::su_diag(saved_x18, 2, 0) };
                 return SuAccess::Deny;
             }
         },
     };
-    let Some(uid) = current_uid(&cfg) else {
-        unsafe { crate::boottrigger::su_diag(&cfg, saved_x18, 3, 0) };
+    let Some(uid) = current_uid() else {
+        unsafe { crate::boottrigger::su_diag(saved_x18, 3, 0) };
         return SuAccess::Deny;
     };
     // The backing path itself must also be invisible to unprivileged callers.
-    //
-    // Do **not** use a global depth counter to detect our own nested lookup: hooks run concurrently
-    // on arbitrary CPUs, so an unprivileged app on CPU B calling stat while CPU A is redirecting
-    // would see depth > 0 and bypass hiding.
-    //
-    // Instead check credentials: `with_redirected_filename` wraps the lookup in
-    // `override_creds(init_cred)`, so nested lookups always see uid == 0, unprivileged apps see
-    // uid != 0, and real root is already allowed to see it.
     if is_backing && uid != 0 {
-        unsafe { crate::boottrigger::su_diag(&cfg, saved_x18, 4, uid as i64) };
+        unsafe { crate::boottrigger::su_diag(saved_x18, 4, uid as i64) };
         return SuAccess::Deny;
     }
-    // The emulation entry is served **as itself**. Re-redirecting it would resolve to the real backing and the
-    // emulation would hand out a privileged entry; measured directly: reading /data/local/tmp/.pr_sve
-    // returned the real entry's bytes before this branch existed.
+    // The emulation entry is served **as itself**.
     if is_sve_backing {
         return SuAccess::PassThrough;
     }
     if uid != 0 && !state.is_uid_allowed(uid) && !state.allow_applied() {
         // The boot trigger may have written a different State instance, or simply not run yet.
         // Repopulate the very table this decision is reading so the first su after a reboot works.
-        //
-        // The condition is "this table was never established", not "the table is empty": an owner
-        // who revoked the last grant leaves the table empty on purpose, and reading the derived file
-        // there would hand the revoked subject its authorization straight back.
-        let applied = unsafe { crate::boottrigger::replay_into(&cfg, state, saved_x18) };
-        unsafe { crate::boottrigger::su_diag(&cfg, saved_x18, 7, applied as i64) };
+        let ctl = unsafe { crate::locate_replay_ctl(kernel_base) };
+        let entered = ctl.is_none_or(protocol::BootReplayCtl::try_enter_immediate);
+        if entered {
+            let applied = unsafe { crate::boottrigger::replay_into(state, saved_x18) };
+            if let Some(ctl) = ctl {
+                ctl.leave();
+            }
+            unsafe { crate::boottrigger::su_diag(saved_x18, 7, applied as i64) };
+        }
     }
     if uid == 0 || state.is_uid_allowed(uid) {
-        unsafe { crate::boottrigger::su_diag(&cfg, saved_x18, 5, uid as i64) };
-        *cfg_out = Some(cfg);
+        unsafe { crate::boottrigger::su_diag(saved_x18, 5, uid as i64) };
         SuAccess::Redirect(kernel_base)
     } else if state.is_emulated_uid(uid) {
         // Subject explicitly served a controlled view: it gets a working entry that grants nothing.
-        // The kernel decides on its own table; the emulation entry is unprivileged and is never
-        // trusted to persist anything.
-        unsafe { crate::boottrigger::note_su_emulation(&cfg, saved_x18, uid) };
-        *cfg_out = Some(cfg);
+        unsafe { crate::boottrigger::note_su_emulation(saved_x18, uid) };
         SuAccess::Emulate(kernel_base)
     } else {
         unsafe {
             crate::boottrigger::note_su_deny(
-                &cfg,
                 saved_x18,
                 uid,
                 crate::boottrigger::allowlist_is_empty(state),
@@ -1723,44 +1745,33 @@ pub(crate) fn stub_kernel_base_from(stub_rva: u64) -> Option<u64> {
     stub_va.checked_sub(stub_rva)
 }
 
-/// Uses `init_cred` to traverse restricted directories, invokes `call_orig`, then symmetrically
-/// reverts credentials and releases the `getname_kernel` allocation.
+/// Uses `init_cred` / temporary trusted root cred to traverse restricted directories (when
+/// `use_creds` is true), calls the stock entry with the substituted `struct filename *`, then
+/// symmetrically reverts credentials and releases the `getname_kernel` allocation.
 ///
-/// The callback receives `(new_fname, init_cred, old_cred)` so it can sanitize returned kernel
-/// objects (e.g., restoring `file->f_cred` and `file->f_security`) before `revert_creds`.
+/// Non-generic so all callers share one compiled copy (saves >1 KiB of `.text`).
 #[cfg(target_arch = "aarch64")]
-pub(crate) unsafe fn with_redirected_filename(
-    cfg: &PatchConfig,
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn redirect_file_call(
     kernel_base: u64,
     saved_x18: u64,
     backing_cstr: &[u8],
-    call_orig: impl FnOnce(u64, u64, u64) -> i64,
+    orig_va: u64,
+    a0: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    is_open: bool,
+    use_creds: bool,
 ) -> HookOutcome {
-    let Some(getname_kernel) = cfg.symbol_va(SymSlot::GetnameKernel.index(), kernel_base) else {
+    let Some(getname_kernel) = crate::fast_sym_va(SymSlot::GetnameKernel, kernel_base) else {
         return HookOutcome {
             handled: 1,
             value: -2,
         };
     };
-    let Some(putname) = cfg.symbol_va(SymSlot::Putname.index(), kernel_base) else {
-        return HookOutcome {
-            handled: 1,
-            value: -2,
-        };
-    };
-    let Some(init_cred) = cfg.symbol_va(SymSlot::InitCred.index(), kernel_base) else {
-        return HookOutcome {
-            handled: 1,
-            value: -2,
-        };
-    };
-    let Some(override_creds) = cfg.symbol_va(SymSlot::OverrideCreds.index(), kernel_base) else {
-        return HookOutcome {
-            handled: 1,
-            value: -2,
-        };
-    };
-    let Some(revert_creds) = cfg.symbol_va(SymSlot::RevertCreds.index(), kernel_base) else {
+    let Some(putname) = crate::fast_sym_va(SymSlot::Putname, kernel_base) else {
         return HookOutcome {
             handled: 1,
             value: -2,
@@ -1768,10 +1779,18 @@ pub(crate) unsafe fn with_redirected_filename(
     };
     extern "C" {
         fn call_kernel(target: u64, saved_x18: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> i64;
+        fn call_kernel5(
+            target: u64,
+            saved_x18: u64,
+            a0: u64,
+            a1: u64,
+            a2: u64,
+            a3: u64,
+            a4: u64,
+        ) -> i64;
     }
     let kpath = backing_cstr.as_ptr() as u64;
-    // SAFETY: `getname_kernel` and `backing_cstr` are valid in kernel space and NUL-terminated
-    // (callers pass a `b"...\\0"` constant such as `BACKING_SU_CSTR` or `initrc::BACKING_CSTR`).
+    // SAFETY: `getname_kernel` and `backing_cstr` are valid in kernel space and NUL-terminated.
     let new_fname = unsafe { call_kernel(getname_kernel, saved_x18, kpath, 0, 0, 0) } as u64;
     if !is_valid_kernel_ptr(new_fname) {
         return HookOutcome {
@@ -1779,20 +1798,59 @@ pub(crate) unsafe fn with_redirected_filename(
             value: -2,
         };
     }
+    if !use_creds {
+        let ret = if is_open {
+            unsafe { call_kernel(orig_va, saved_x18, a0, new_fname, a2, 0) }
+        } else {
+            unsafe { call_kernel5(orig_va, saved_x18, a0, new_fname, a2, a3, a4) }
+        };
+        let _ = unsafe { call_kernel(putname, saved_x18, new_fname, 0, 0, 0) };
+        return HookOutcome {
+            handled: 1,
+            value: ret,
+        };
+    }
+    let Some(init_cred) = crate::fast_sym_va(SymSlot::InitCred, kernel_base) else {
+        let _ = unsafe { call_kernel(putname, saved_x18, new_fname, 0, 0, 0) };
+        return HookOutcome {
+            handled: 1,
+            value: -2,
+        };
+    };
+    let Some(override_creds) = crate::fast_sym_va(SymSlot::OverrideCreds, kernel_base) else {
+        let _ = unsafe { call_kernel(putname, saved_x18, new_fname, 0, 0, 0) };
+        return HookOutcome {
+            handled: 1,
+            value: -2,
+        };
+    };
+    let Some(revert_creds) = crate::fast_sym_va(SymSlot::RevertCreds, kernel_base) else {
+        let _ = unsafe { call_kernel(putname, saved_x18, new_fname, 0, 0, 0) };
+        return HookOutcome {
+            handled: 1,
+            value: -2,
+        };
+    };
     // Travel under a temporary trusted root cred, not `init_cred`: the kernel domain is denied the
     // backing paths, and until an elevation records a kernel SID our `avc_denied` hook cannot allow
     // that denial, so the redirect would fail with -EACCES on the first su of a boot. `init_cred`
     // stays the fallback when the helper cred cannot be built.
-    let put_cred = cfg.cred_rva(1);
+    let put_cred = crate::fast_cred_rva(1);
     let trusted = if put_cred != 0 {
-        unsafe { crate::boottrigger::prepare_trusted_cred(cfg, kernel_base, saved_x18) }
+        unsafe { crate::boottrigger::prepare_trusted_cred(kernel_base, saved_x18) }
     } else {
         0
     };
     let travel_cred = if trusted != 0 { trusted } else { init_cred };
     // SAFETY: Temporarily `override_creds` for traversal, then symmetrically `revert_creds`.
     let old_cred = unsafe { call_kernel(override_creds, saved_x18, travel_cred, 0, 0, 0) } as u64;
-    let ret = call_orig(new_fname, travel_cred, old_cred);
+    let ret = if is_open {
+        let file_ret = unsafe { call_kernel(orig_va, saved_x18, a0, new_fname, a2, 0) };
+        unsafe { restore_opened_file_cred(kernel_base, file_ret as u64, travel_cred, old_cred) };
+        file_ret
+    } else {
+        unsafe { call_kernel5(orig_va, saved_x18, a0, new_fname, a2, a3, a4) }
+    };
     if old_cred != 0 {
         let _ = unsafe { call_kernel(revert_creds, saved_x18, old_cred, 0, 0, 0) };
     }
@@ -1808,57 +1866,11 @@ pub(crate) unsafe fn with_redirected_filename(
     }
 }
 
-/// Same as [`with_redirected_filename`] but **without** the `init_cred` traversal.
-///
-/// Needed for backings that live on always-mounted filesystems (rootfs): the credential switch
-/// only exists to cross restricted directories, and it is the part most likely to be unavailable
-/// in very early boot contexts. Callers use this as a second attempt before giving up.
-#[cfg(target_arch = "aarch64")]
-pub(crate) unsafe fn with_plain_filename(
-    cfg: &PatchConfig,
-    kernel_base: u64,
-    saved_x18: u64,
-    backing_cstr: &[u8],
-    call_orig: impl FnOnce(u64) -> i64,
-) -> HookOutcome {
-    let Some(getname_kernel) = cfg.symbol_va(SymSlot::GetnameKernel.index(), kernel_base) else {
-        return HookOutcome {
-            handled: 1,
-            value: -2,
-        };
-    };
-    let Some(putname) = cfg.symbol_va(SymSlot::Putname.index(), kernel_base) else {
-        return HookOutcome {
-            handled: 1,
-            value: -2,
-        };
-    };
-    extern "C" {
-        fn call_kernel(target: u64, saved_x18: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> i64;
-    }
-    let kpath = backing_cstr.as_ptr() as u64;
-    // SAFETY: backing_cstr is a NUL-terminated kernel string constant.
-    let new_fname = unsafe { call_kernel(getname_kernel, saved_x18, kpath, 0, 0, 0) } as u64;
-    if !is_valid_kernel_ptr(new_fname) {
-        return HookOutcome {
-            handled: 1,
-            value: -2,
-        };
-    }
-    let ret = call_orig(new_fname);
-    let _ = unsafe { call_kernel(putname, saved_x18, new_fname, 0, 0, 0) };
-    HookOutcome {
-        handled: 1,
-        value: ret,
-    }
-}
-
 /// Reassigns a `struct file *` temporarily opened under `init_cred` back to the caller's
 /// `old_cred` and SELinux SID so authorized non-kernel-domain processes do not trigger
 /// `avc: denied { use } tclass=fd`.
 #[cfg(target_arch = "aarch64")]
 pub(crate) unsafe fn restore_opened_file_cred(
-    cfg: &PatchConfig,
     kernel_base: u64,
     file: u64,
     init_cred: u64,
@@ -1871,16 +1883,12 @@ pub(crate) unsafe fn restore_opened_file_cred(
     if !is_valid_kernel_ptr(file) || !is_valid_kernel_ptr(old_cred) || old_cred == init_cred {
         return;
     }
-    let file_cred_off = cfg
-        .offset_of_slot(OffsetSlot::FileCred.index())
-        .map_or(FILE_CRED_FALLBACK_OFF, |v| v as usize);
+    let file_cred_off = crate::fast_offset(OffsetSlot::FileCred).unwrap_or(FILE_CRED_FALLBACK_OFF);
     let cred_matches = unsafe { read_u64_at(file, file_cred_off) } == init_cred;
-    let file_sec_off = cfg
-        .offset_of_slot(OffsetSlot::FileSecurity.index())
-        .map(|v| v as usize);
+    let file_sec_off = crate::fast_offset(OffsetSlot::FileSecurity);
     if let (Some(cred_sec_off), Some(blob_sizes_va)) = (
-        cfg.offset_of_slot(OffsetSlot::CredSecurity.index()),
-        cfg.symbol_va(SymSlot::SelinuxBlobSizes.index(), kernel_base),
+        crate::fast_offset(OffsetSlot::CredSecurity),
+        crate::fast_sym_va(SymSlot::SelinuxBlobSizes, kernel_base),
     ) {
         // SAFETY: First 8 bytes of `selinux_blob_sizes` are `(lbs_cred, lbs_file)`.
         let lbs_cred = unsafe { read_u32_at(blob_sizes_va, 0) } as i32;
@@ -1890,7 +1898,7 @@ pub(crate) unsafe fn restore_opened_file_cred(
                 unsafe { read_u64_at(file, off) }
             } else if cred_matches {
                 let cand = unsafe { read_u64_at(file, FILE_SECURITY_FALLBACK_OFF) };
-                let init_sec = unsafe { read_u64_at(init_cred, cred_sec_off as usize) };
+                let init_sec = unsafe { read_u64_at(init_cred, cred_sec_off) };
                 if is_valid_kernel_ptr(cand) && is_valid_kernel_ptr(init_sec) {
                     let init_sid = unsafe { read_u32_at(init_sec, (lbs_cred as usize) + 4) };
                     let cand_sid = unsafe { read_u32_at(cand, lbs_file as usize) };
@@ -1905,7 +1913,7 @@ pub(crate) unsafe fn restore_opened_file_cred(
             } else {
                 0
             };
-            let old_sec = unsafe { read_u64_at(old_cred, cred_sec_off as usize) };
+            let old_sec = unsafe { read_u64_at(old_cred, cred_sec_off) };
             if is_valid_kernel_ptr(old_sec) && is_valid_kernel_ptr(file_sec) {
                 let caller_sid = unsafe { read_u32_at(old_sec, (lbs_cred as usize) + 4) };
                 if caller_sid != 0 {
@@ -1921,7 +1929,7 @@ pub(crate) unsafe fn restore_opened_file_cred(
     // Linux 6.6 uses 64-bit `atomic_long_t`; Linux 5.10/5.15/6.1 use 32-bit `atomic_t`
     // (distinguished by `CredUid` offset: 8 vs 4).
     if cred_matches {
-        match cfg.offset_of_slot(OffsetSlot::CredUid.index()) {
+        match crate::fast_offset(OffsetSlot::CredUid) {
             Some(4) => {
                 let old_u32 = unsafe { &*(old_cred as *const core::sync::atomic::AtomicI32) };
                 let init_u32 = unsafe { &*(init_cred as *const core::sync::atomic::AtomicI32) };
@@ -1945,25 +1953,19 @@ pub(crate) unsafe fn restore_opened_file_cred(
 /// `rust_slow_avc_audit` so the allow and audit-suppression decisions can never drift apart.
 #[cfg(target_arch = "aarch64")]
 #[inline]
-unsafe fn is_avc_bypassed(
-    cfg: &PatchConfig,
-    state: &protocol::State,
-    kernel_base: u64,
-    ssid: u32,
-    tsid: u32,
-) -> bool {
+unsafe fn is_avc_bypassed(state: &protocol::State, kernel_base: u64, ssid: u32, tsid: u32) -> bool {
     // Condition 1: current `cred->securebits` carries the trusted AVC marker (`MOD_PROC_TRUSTED_AVC` /
     // `PHASE_SU` / `ExecTransientSu`). Lives on `cred`, inherited across fork/execve, and cleared on
     // `commit_creds` or task exit.
-    let trusted_cred = current_securebits(cfg).is_some_and(protocol::securebits_trusted_avc);
+    let trusted_cred = current_securebits().is_some_and(protocol::securebits_trusted_avc);
     // Condition 2: userspace task explicitly switched to the kernel SID (`MOD_PROC_KERNEL_SID`).
     let trusted_kernel_sid = if trusted_cred {
         false
     } else {
         let ksid = state.kernel_sid();
         ksid != 0
-            && current_mm(cfg).is_some_and(|mm| mm != 0)
-            && unsafe { current_sid(cfg, kernel_base) } == Some(ksid)
+            && current_mm().is_some_and(|mm| mm != 0)
+            && unsafe { current_sid(kernel_base) } == Some(ksid)
     };
     // Condition 3: stateless cross-domain allowlist entry (`(ssid, tsid)` in `state.avc_allow_rules`).
     let allowed_pair = !trusted_cred && !trusted_kernel_sid && state.is_avc_allowed(ssid, tsid);
@@ -1997,13 +1999,10 @@ pub unsafe extern "C" fn rust_avc_denied(
     if (flags & AVC_STRICT) != 0 {
         return EACCES;
     }
-    let Some(cfg) = (unsafe { crate::config_snapshot() }) else {
+    let Some((state, kernel_base)) = (unsafe { crate::locate_live_state() }) else {
         return EACCES;
     };
-    let Some((state, kernel_base)) = (unsafe { crate::locate_live_state(&cfg) }) else {
-        return EACCES;
-    };
-    if unsafe { is_avc_bypassed(&cfg, state, kernel_base, ssid, tsid) } {
+    if unsafe { is_avc_bypassed(state, kernel_base, ssid, tsid) } {
         if !avd.is_null() {
             // SAFETY: `avd` is the caller's local `struct av_decision`; `+0` is the `allowed` field.
             unsafe {
@@ -2037,13 +2036,10 @@ pub unsafe extern "C" fn rust_slow_avc_audit(
     saved_x18: u64,
 ) -> u64 {
     let _ = saved_x18;
-    let Some(cfg) = (unsafe { crate::config_snapshot() }) else {
+    let Some((state, kernel_base)) = (unsafe { crate::locate_live_state() }) else {
         return 0;
     };
-    let Some((state, kernel_base)) = (unsafe { crate::locate_live_state(&cfg) }) else {
-        return 0;
-    };
-    if unsafe { is_avc_bypassed(&cfg, state, kernel_base, ssid as u32, tsid as u32) } {
+    if unsafe { is_avc_bypassed(state, kernel_base, ssid as u32, tsid as u32) } {
         1
     } else {
         0
@@ -2064,9 +2060,8 @@ unsafe fn apply_su_access(
     a4: u64,
     is_open: bool,
 ) -> HookOutcome {
-    let mut cfg_slot = None;
-    let decision = unsafe { check_su_access(filename, writable, &mut cfg_slot, saved_x18) };
-    let (kernel_base, backing) = match &decision {
+    let decision = unsafe { check_su_access(filename, writable, saved_x18) };
+    let (kernel_base, backing) = match decision {
         SuAccess::PassThrough => {
             return HookOutcome {
                 handled: 0,
@@ -2085,15 +2080,15 @@ unsafe fn apply_su_access(
                 value: -13,
             }
         }
-        SuAccess::Redirect(base) => (*base, BACKING_SU_CSTR),
-        SuAccess::Emulate(base) => (*base, SVE_SU_CSTR),
-        SuAccess::EmulateTree(base, path) => (*base, path.as_slice()),
-    };
-    let Some(cfg) = cfg_slot else {
-        return HookOutcome {
-            handled: 1,
-            value: -2,
-        };
+        SuAccess::Redirect(base) => (base, BACKING_SU_CSTR),
+        SuAccess::Emulate(base) => (base, SVE_SU_CSTR),
+        SuAccess::EmulateTree(base) => {
+            return unsafe {
+                apply_emulated_tree_access(
+                    filename, base, saved_x18, orig_va, a0, a2, a3, a4, is_open,
+                )
+            };
+        }
     };
     if is_open && writable {
         return HookOutcome {
@@ -2101,41 +2096,34 @@ unsafe fn apply_su_access(
             value: -13,
         };
     }
-    extern "C" {
-        fn call_kernel(target: u64, saved_x18: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> i64;
-        fn call_kernel5(
-            target: u64,
-            saved_x18: u64,
-            a0: u64,
-            a1: u64,
-            a2: u64,
-            a3: u64,
-            a4: u64,
-        ) -> i64;
-    }
     unsafe {
-        with_redirected_filename(
-            &cfg,
+        redirect_file_call(
             kernel_base,
             saved_x18,
             backing,
-            |new_fname, init_cred, old_cred| {
-                if is_open {
-                    let file_ret = call_kernel(orig_va, saved_x18, a0, new_fname, a2, 0);
-                    restore_opened_file_cred(
-                        &cfg,
-                        kernel_base,
-                        file_ret as u64,
-                        init_cred,
-                        old_cred,
-                    );
-                    file_ret
-                } else {
-                    call_kernel5(orig_va, saved_x18, a0, new_fname, a2, a3, a4)
-                }
-            },
+            orig_va,
+            a0,
+            a2,
+            a3,
+            a4,
+            is_open,
+            true,
         )
     }
+}
+
+/// Fast pass-through for our own kernel-side replay file opens running under a trusted root cred.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn is_root_internal_replay_open(filename: u64) -> bool {
+    if !is_valid_kernel_ptr(filename) {
+        return false;
+    }
+    let name_ptr = unsafe { read_u64_at(filename, 0) };
+    if !is_valid_kernel_ptr(name_ptr) {
+        return false;
+    }
+    unsafe { crate::boottrigger::is_internal_replay_path(name_ptr) && current_uid() == Some(0) }
 }
 
 /// `filename_lookup` hook: hides (`-ENOENT`) or redirects `/product/bin/su` and related paths by UID.
@@ -2155,7 +2143,12 @@ pub unsafe extern "C" fn rust_filename_lookup(
     saved_x18: u64,
     orig_va: u64,
 ) -> HookOutcome {
-    unsafe { crate::boottrigger::maybe_trigger(filename, saved_x18) };
+    if unsafe { is_root_internal_replay_open(filename) } {
+        return HookOutcome {
+            handled: 0,
+            value: 0,
+        };
+    }
     if let Some(outcome) = unsafe {
         crate::initrc::intercept_lookup(dfd, filename, flags, path, root, saved_x18, orig_va)
     } {
@@ -2183,6 +2176,12 @@ pub unsafe extern "C" fn rust_do_filp_open(
     saved_x18: u64,
     orig_va: u64,
 ) -> HookOutcome {
+    if unsafe { is_root_internal_replay_open(pathname) } {
+        return HookOutcome {
+            handled: 0,
+            value: 0,
+        };
+    }
     unsafe { crate::boottrigger::maybe_trigger(pathname, saved_x18) };
     if let Some(outcome) =
         unsafe { crate::initrc::intercept_filp_open(dfd, pathname, op, saved_x18, orig_va) }
@@ -2200,22 +2199,20 @@ pub unsafe extern "C" fn rust_do_filp_open(
 unsafe fn live_sve_ctx(
     req_feat: u32,
 ) -> Option<(
-    PatchConfig,
     &'static protocol::State,
     &'static protocol::SveRuntimeExt,
     u64,
 )> {
-    let cfg = unsafe { crate::config_snapshot() }?;
-    let (state, kernel_base) = unsafe { crate::locate_live_state(&cfg) }?;
-    let ext = unsafe { crate::locate_sve_ext(&cfg, kernel_base) }?;
+    let (state, kernel_base) = unsafe { crate::locate_live_state() }?;
+    let ext = unsafe { crate::locate_sve_ext(kernel_base) }?;
     if req_feat != 0 && !ext.has_feat(req_feat) {
         return None;
     }
-    let uid = current_uid(&cfg)?;
+    let uid = current_uid()?;
     if !is_sve_subject(state, uid) {
         return None;
     }
-    Some((cfg, state, ext, kernel_base))
+    Some((state, ext, kernel_base))
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -2228,17 +2225,11 @@ fn is_sve_subject(state: &protocol::State, uid: u32) -> bool {
 
 #[cfg(target_arch = "aarch64")]
 #[inline(never)]
-unsafe fn copy_user_bytes(
-    cfg: &PatchConfig,
-    kernel_base: u64,
-    saved_x18: u64,
-    user_ptr: u64,
-    dst: &mut [u8],
-) -> bool {
+unsafe fn copy_user_bytes(kernel_base: u64, saved_x18: u64, user_ptr: u64, dst: &mut [u8]) -> bool {
     if user_ptr == 0 || (user_ptr & (1u64 << 55)) != 0 {
         return false;
     }
-    let Some(copy_fn) = cfg.symbol_va(SymSlot::ArchCopyFromUser.index(), kernel_base) else {
+    let Some(copy_fn) = crate::fast_sym_va(SymSlot::ArchCopyFromUser, kernel_base) else {
         return false;
     };
     extern "C" {
@@ -2259,14 +2250,9 @@ unsafe fn copy_user_bytes(
 
 #[cfg(target_arch = "aarch64")]
 #[inline(never)]
-unsafe fn copy_u32_user(
-    cfg: &PatchConfig,
-    kernel_base: u64,
-    saved_x18: u64,
-    user_ptr: u64,
-) -> Option<u32> {
+unsafe fn copy_u32_user(kernel_base: u64, saved_x18: u64, user_ptr: u64) -> Option<u32> {
     let mut b = [0u8; 4];
-    unsafe { copy_user_bytes(cfg, kernel_base, saved_x18, user_ptr, &mut b) }
+    unsafe { copy_user_bytes(kernel_base, saved_x18, user_ptr, &mut b) }
         .then(|| u32::from_le_bytes(b))
 }
 
@@ -2302,7 +2288,7 @@ pub unsafe extern "C" fn rust_vfs_ioctl(
         0xC018_095A | 0xC018_095C => 7u8,
         _ => return pass,
     };
-    let Some((cfg, _state, _ext, kernel_base)) = (unsafe { live_sve_ctx(protocol::SVE_FEAT_KGSL) })
+    let Some((_state, _ext, kernel_base)) = (unsafe { live_sve_ctx(protocol::SVE_FEAT_KGSL) })
     else {
         return pass;
     };
@@ -2312,18 +2298,18 @@ pub unsafe extern "C" fn rust_vfs_ioctl(
             value: -13,
         };
     }
-    let scratch = cfg.scratch();
-    if scratch.scratch_size < crate::KGSL_TABLE_OFFSET + protocol::KgslTable::SIZE as u64 {
+    let (scratch_rva, scratch_size) = crate::fast_scratch();
+    if scratch_size < crate::KGSL_TABLE_OFFSET + protocol::KgslTable::SIZE as u64 {
         return pass;
     }
     let Some(table_ptr) = kernel_base
-        .checked_add(scratch.scratch_rva)
+        .checked_add(scratch_rva)
         .and_then(|v| v.checked_add(crate::KGSL_TABLE_OFFSET))
     else {
         return pass;
     };
     let table = unsafe { &*(table_ptr as *const protocol::KgslTable) };
-    let Some(tgid) = current_tgid(&cfg) else {
+    let Some(tgid) = current_tgid() else {
         return pass;
     };
     extern "C" {
@@ -2336,7 +2322,7 @@ pub unsafe extern "C" fn rust_vfs_ioctl(
                 let is_tl = kind == 2;
                 let off = if is_tl { 8u64 } else { 4u64 };
                 if let Some(id) =
-                    unsafe { copy_u32_user(&cfg, kernel_base, saved_x18, arg.wrapping_add(off)) }
+                    unsafe { copy_u32_user(kernel_base, saved_x18, arg.wrapping_add(off)) }
                 {
                     table.set_owner(is_tl, id, tgid);
                 }
@@ -2347,7 +2333,7 @@ pub unsafe extern "C" fn rust_vfs_ioctl(
             }
         }
         3 | 4 => {
-            let id = unsafe { copy_u32_user(&cfg, kernel_base, saved_x18, arg) };
+            let id = unsafe { copy_u32_user(kernel_base, saved_x18, arg) };
             let ret = unsafe { call_kernel(orig_va, saved_x18, regs, 0, 0, 0) };
             if ret == 0 {
                 if let Some(id) = id {
@@ -2362,7 +2348,7 @@ pub unsafe extern "C" fn rust_vfs_ioctl(
         _ => {
             let is_tl = kind == 7;
             let err = if is_tl { -19 } else { -22 };
-            let ok = unsafe { copy_u32_user(&cfg, kernel_base, saved_x18, arg.wrapping_add(8)) }
+            let ok = unsafe { copy_u32_user(kernel_base, saved_x18, arg.wrapping_add(8)) }
                 .is_some_and(|id| table.is_owned_by(is_tl, id, tgid));
             if ok {
                 pass
@@ -2391,11 +2377,10 @@ pub unsafe extern "C" fn rust_clock_gettime(target_pid: u64) -> i64 {
     if pid == 0 {
         return 0;
     }
-    let Some((cfg, _state, ext, _base)) = (unsafe { live_sve_ctx(protocol::SVE_FEAT_PID_CLOCK) })
-    else {
+    let Some((_state, ext, _base)) = (unsafe { live_sve_ctx(protocol::SVE_FEAT_PID_CLOCK) }) else {
         return 0;
     };
-    if !ext.is_hidden_pid(pid) || current_tgid(&cfg) == Some(pid) {
+    if !ext.is_hidden_pid(pid) || current_tgid() == Some(pid) {
         return 0;
     }
     -22 // -EINVAL (matches Linux get_pid_task failure for non-existent PIDs)
@@ -2412,7 +2397,7 @@ pub unsafe extern "C" fn rust_binder_transaction(tr: u64, saved_x18: u64) {
     if !is_valid_kernel_ptr(tr) {
         return;
     }
-    let Some((cfg, _state, _ext, kernel_base)) =
+    let Some((_state, _ext, kernel_base)) =
         (unsafe { live_sve_ctx(protocol::SVE_FEAT_OEM_BINDER) })
     else {
         return;
@@ -2428,9 +2413,9 @@ pub unsafe extern "C" fn rust_binder_transaction(tr: u64, saved_x18: u64) {
     let Some(dst) = head.get_mut(..copy_len) else {
         return;
     };
-    if !unsafe { copy_user_bytes(&cfg, kernel_base, saved_x18, buf_ptr, dst) } {
+    if !unsafe { copy_user_bytes(kernel_base, saved_x18, buf_ptr, dst) } {
         return;
-    }
+    };
     if crate::pathrules::parcel_has_oem_vendor_descriptor(dst) {
         // Invalidate target handle so the stock binder driver returns BR_FAILED_REPLY safely.
         unsafe { write_u32_at(tr, 0, 0xFFFF_FFFF) };
@@ -2456,7 +2441,7 @@ pub unsafe extern "C" fn cb_unlocked_ioctl(
         return -1; // -EPERM
     };
     // SAFETY: `file` is passed by the kernel.
-    let Some((state, sess)) = (unsafe { resolve_session_from_file(&cfg, file) }) else {
+    let Some((state, sess)) = (unsafe { resolve_session_from_file(file) }) else {
         return -25; // -ENOTTY
     };
     let Some(binding) = current_binding(&cfg) else {
@@ -2481,11 +2466,9 @@ pub unsafe extern "C" fn cb_unlocked_ioctl(
 /// - Must not panic
 #[no_mangle]
 pub unsafe extern "C" fn cb_release(_inode: *const u8, file: *const u8) -> i32 {
-    if let Some(cfg) = unsafe { crate::config_snapshot() } {
-        // SAFETY: `file` is passed by the kernel.
-        if let Some((_state, sess)) = unsafe { resolve_session_from_file(&cfg, file) } {
-            sess.release();
-        }
+    // SAFETY: `file` is passed by the kernel.
+    if let Some((_state, sess)) = unsafe { resolve_session_from_file(file) } {
+        sess.release();
     }
     0
 }
@@ -2496,15 +2479,13 @@ pub unsafe extern "C" fn cb_release(_inode: *const u8, file: *const u8) -> i32 {
 ///
 /// `st` must point to a zero-initialized `State` instance in the writable region.
 #[cfg(target_arch = "aarch64")]
-pub unsafe fn init_state(cfg: &PatchConfig, st: &State) -> bool {
-    let Some(ioctl_off) = cfg.offset_of_slot(OffsetSlot::FopUnlockedIoctl.index()) else {
+pub unsafe fn init_state(st: &State) -> bool {
+    let Some(ioctl_off) = crate::fast_offset(OffsetSlot::FopUnlockedIoctl) else {
         return false;
     };
-    let Some(release_off) = cfg.offset_of_slot(OffsetSlot::FopRelease.index()) else {
+    let Some(release_off) = crate::fast_offset(OffsetSlot::FopRelease) else {
         return false;
     };
-    let ioctl_off = ioctl_off as usize;
-    let release_off = release_off as usize;
     if !ioctl_off.is_multiple_of(8)
         || ioctl_off + 16 > protocol::FileOps::SIZE
         || !release_off.is_multiple_of(8)
@@ -2552,15 +2533,13 @@ pub unsafe fn init_state(cfg: &PatchConfig, st: &State) -> bool {
 ///
 /// `st` must point to a readable `State` instance in the writable region.
 #[cfg(target_arch = "aarch64")]
-pub unsafe fn fops_matches_live(cfg: &PatchConfig, st: &State) -> bool {
-    let Some(ioctl_off) = cfg.offset_of_slot(OffsetSlot::FopUnlockedIoctl.index()) else {
+pub unsafe fn fops_matches_live(st: &State) -> bool {
+    let Some(ioctl_off) = crate::fast_offset(OffsetSlot::FopUnlockedIoctl) else {
         return false;
     };
-    let Some(release_off) = cfg.offset_of_slot(OffsetSlot::FopRelease.index()) else {
+    let Some(release_off) = crate::fast_offset(OffsetSlot::FopRelease) else {
         return false;
     };
-    let ioctl_off = ioctl_off as usize;
-    let release_off = release_off as usize;
     if !ioctl_off.is_multiple_of(8)
         || ioctl_off + 16 > protocol::FileOps::SIZE
         || !release_off.is_multiple_of(8)
