@@ -1271,7 +1271,7 @@ fn cmd_patch(args: &[String]) -> CmdResult {
     // SVE runtime extensions (`vfs_ioctl`, `__arm64_sys_clock_gettime`/`getres`) use zero-stack
     // assembly fast-paths gated via `SveRuntimeExt`; the protected-PID guards below all report
     // the same "no such process" errno family for hidden PIDs/TIDs across every hooked channel.
-    // `binder_transaction` was retired: it was an always-installed hook (a confirmed detector
+    // `binder_transaction` was removed: it was an always-installed hook (a confirmed detector
     // fingerprint) for a default-off OEM guard, and its 152 B of stub code are needed by the
     // cross-syscall PID consistency hooks.
     for (sym_name, stub_off, orig_off) in [

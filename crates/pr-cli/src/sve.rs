@@ -74,7 +74,7 @@ pub const MAX_HIDDEN_PID_SLOTS: usize = 181;
 /// Kernel feature bitmask values (mirrored with `kernel-stub::protocol::SVE_FEAT_*`).
 pub const FEAT_KGSL: u32 = 1 << 0;
 pub const FEAT_PID_CLOCK: u32 = 1 << 1;
-/// Retired: the `binder_transaction` OEM guard hook was removed as a detector-visible
+/// Removed: the `binder_transaction` OEM guard hook was removed as a detector-visible
 /// fingerprint. The bit is still accepted in `sve.conf` for backward compatibility but is inert.
 pub const FEAT_OEM_BINDER: u32 = 1 << 2;
 

@@ -754,7 +754,7 @@ pub const SVE_FEAT_KGSL: u32 = 1 << 0;
 /// the `sched_*` query family, `prlimit64`, `rt_sigqueueinfo` and the central `find_task_by_vpid`
 /// lookup).
 pub const SVE_FEAT_PID_CLOCK: u32 = 1 << 1;
-/// Retired feature bit: the `binder_transaction` OEM guard hook was removed because it was an
+/// Removed feature bit: the `binder_transaction` OEM guard hook was removed because it was an
 /// always-installed, detector-visible fingerprint (MK-10) for a default-off capability. The bit
 /// stays in the ABI mask so older `sve.conf` / `sve.ext` files remain parseable; setting it is inert.
 pub const SVE_FEAT_OEM_BINDER: u32 = 1 << 2;

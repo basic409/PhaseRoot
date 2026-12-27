@@ -23,7 +23,7 @@ PhaseRoot 的隐蔽策略不是全局隐藏，而是**按 UID 分档收敛**：�
 - 当 writable scratch 容量 ≥ 11,776 B 时，内核自动启用 Page 2 `SveUidExtTable`（主用户 `10000..=20239` 走 O(1) 原子位图，多用户/平台 UID 走 16+64 溢出槽，并附带 128 槽受保护 PID/TID 扩展表与 **4,096-bit** 原子布隆过滤器，与 Page 0 主表 53 槽合计 **181 槽**）；小 scratch 内核回退至 16 槽；
 - 受保护 PID/TID 变更经 `pid_lock` 串行化，用户态 `sync_sve_kernel_ext` 基于 `<state>/run/sve.synced.pids` 执行先增后删增量同步，并且**先填表、后置位**：首次开启时先写入全部受保护 PID/TID，再一次性写入 `SVE_FEAT_PID_CLOCK` 特性位；关闭时先清特性位、再清表，避免“钩子已生效而表仍为空”的可见窗口；
 - 跨进程系统调用钩子覆盖 `clock_gettime`、`clock_getres`、`kill`、`tgkill`、`pidfd_open`、`getpgid`、`getsid`、`sched_getaffinity`、`sched_getscheduler`、`sched_getparam`、`sched_rr_get_interval`、`sched_getattr`、`prlimit64`、`rt_sigqueueinfo`，并新增中心化 `find_task_by_vpid` 钩子：对活跃 SVE 主体隐藏的 PID/TID 在任务查找层直接返回 `NULL`，使 `getpriority`/`setpriority`、`ioprio_*`、`process_vm_*`、`kcmp`、`ptrace`、`perf_event_open` 等所有走该查找路径的系统调用自然返回各自的“无此进程”errno（统一经 `rust_pid_check` 判定，同进程工作线程 TID 自豁免）；`rt_sigqueueinfo` 仅在信号号合法（1..64）时隐藏，非法信号保持原厂 `-EINVAL`；
-- 已退役 `binder_transaction` OEM 守卫钩子：该钩子即使特性默认关闭也会常驻 `.text`，是已被外部探针（PhaseProbe MK-10）证实的可检测指纹；`SVE_FEAT_OEM_BINDER` 位仅为旧配置兼容保留且不再生效；
+- 已移除 `binder_transaction` OEM 守卫钩子：该钩子即使特性默认关闭也会常驻 `.text`，是已被外部探针（PhaseProbe MK-10）证实的可检测指纹；`SVE_FEAT_OEM_BINDER` 位仅为旧配置兼容保留且不再生效；
 - `normalize_filename_into` 在 `dfd >= 0` 且（非 root 或可写打开）时解析相对路径，覆盖 root 可写 `openat(keystore_dirfd, basename)` 场景；`AT_FDCWD` 不做 `cwd` 解析。
 - 冷启动重放改为 16 KiB（32 × 512 B）流式解析，彻底消除 512 B / 64 UID 截断；
 - 每次变更均走 [ARCHITECTURE.md](ARCHITECTURE.md#8-主体两阶段提交与启动对账) 所述的两阶段提交与回执机制。
@@ -115,7 +115,7 @@ SVE 入口仅作为兼容性外壳，不是提权通道：若调用方按真实�
 - **内部路径与产物收敛**：非 root 调用方访问 `/metadata/vendor-helper`（`init.rc` 托管目录）与 `/data/local/tmp/.pr_*` / `.prs.*`（指纹、备份、日志、锁与临时文件）一律返回 `-ENOENT`；`anon_inode_getfd` 句柄名使用中性 `sync_file`；
 - **冷启动 `sve.ext` 重放与 PID/TID 增量同步**：`prctl` 同步原子写入 `#pr-table v1` 格式的 `/data/adb/phaseroot/sve.ext`，内核 `boottrigger` 在冷启动阶段自动恢复 `SVE_FEAT_*` 开关；`SveRuntimeExt` + Page 2 `SveUidExtTable` 合计提供 **181** 个受保护 PID/TID 槽（53 + 128）与 4,096-bit 原子 Bloom 过滤器，同时覆盖守护进程/模块主 PID 及其工作线程 TID；
 - **KGSL 全进程归属追踪**：开启 `SVE_FEAT_KGSL` 后，对全部进程的 `DRAWCTXT`/`TIMELINE` 创建与销毁维护 `KgslTable`（512 槽）归属；仅对活跃 SVE 主体执行跨进程阻断（`owner != 0 && owner != tgid`），包含 `WAITTIMESTAMP_CTXTID`（`0x34`）与 `READTIMESTAMP_CTXTID`（`0x36`），未记录的历史 ID 与能力/sysfs/mmap 查询透传原驱动，避免热开启导致渲染异常；
-- **shim 已退役**：默认不再创建 `/data/local/tmp/.pr_sve_shim`，旧版目录在升级时安全删除；`--shim-dir` / `--no-shim` 仅为兼容参数（deprecated no-op）；
+- **shim 已移除**：默认不再创建 `/data/local/tmp/.pr_sve_shim`，旧版目录在升级时自动删除；`--shim-dir` / `--no-shim` 仅为兼容旧命令保留，已不再产生效果；
 - 进程名 / init 服务命名收敛，且不监听任何网络端口；
 - release 内核组件默认静默，不输出诊断或审计内核日志（`diag-klog` / `audit-klog` 仅为显式调试特性），并接入双 ABI `slow_avc_audit` 审计抑制钩子。
 

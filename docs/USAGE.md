@@ -169,7 +169,7 @@ prctl sve status --state <STATE>
 prctl sve verify --state <STATE> --declare-unprobed 2000
 ```
 
-`sve install` 的可选参数：`--root-tree`、`--view-src`（默认 `<STATE>/view.d`）、`--state`。旧版 `--shim-dir` / `--no-shim` 仅为兼容参数（deprecated no-op），shim 目录已退役并在升级时清理。
+`sve install` 的可选参数：`--root-tree`、`--view-src`（默认 `<STATE>/view.d`）、`--state`。旧版 `--shim-dir` / `--no-shim` 仅为兼容旧命令保留，已不再产生效果；shim 目录已移除，并在升级时自动清理。
 
 视图内容由声明决定：`<STATE>/view.d/fixtures.list` 每行 `相对路径 TAB sha256 TAB 字节数`。有清单但不可读/不合法 → 拒绝发布；**没有清单 → 只发布内置合成骨架**（不复制操作者目录）。未声明的对象、符号链接、超限文件都会让整次发布失败。
 

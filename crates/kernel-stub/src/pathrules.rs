@@ -509,7 +509,7 @@ const fn fnv1a_32(mut bytes: &[u8]) -> u32 {
 
 /// Returns whether a raw Android Binder Parcel header carries one of the exact OEM vendor
 /// extension AIDL interface descriptors (matched by 32-bit FNV-1a hash, zero plaintext strings).
-// Test-only after the binder_transaction hook was retired (it was a confirmed detection
+// Test-only after the binder_transaction hook was removed (it was a confirmed detection
 // fingerprint); kept to pin the descriptor hashes against accidental future drift.
 #[cfg(test)]
 #[inline(never)]

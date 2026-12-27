@@ -25,7 +25,7 @@
 - **KGSL**：仅保留按 tgid 的跨进程 context/timeline ownership 过滤；`DEVICE_SHADOW`、sysfs、memstore mmap 完全透传原驱动。非高通、未知 ioctl shape、非活跃 SVE UID 一律 fail-open 到原生逻辑。
 - **管理树与 `/proc`**：TREE_DENY 只驱动 `/data/adb` 与 `/proc/<pid>` 隔离，不用于触发 CLI/KGSL 行为模拟。
 - **su 模拟**：仅通过 `su` 路径重定向到无权限 `pr-sve`，不冒充其他系统工具。`--decoy-su`/legacy TABLE_VIEW 属显式兼容模式，不计入默认隐蔽配置；其 `su` 语义可能被真实 UID 对照识别，contract 必须标为 `legacy_divergence`。
-- **shim**：旧版 `/data/local/tmp/.pr_sve_shim` 已退役，安装/升级时安全清理；`--shim-dir`/`--no-shim` 仅为 deprecated no-op。
+- **shim**：旧版 `/data/local/tmp/.pr_sve_shim` 已移除，安装/升级时自动清理；`--shim-dir`/`--no-shim` 仅为兼容旧命令保留，已不再产生效果。
 
 ## 4. 验收门禁
 
