@@ -21,7 +21,12 @@
 
 ## 核心优势
 
-PhaseRoot 是一种新的内核 Root 实现方式，通过内核载荷实现。
+PhaseRoot 是一种新的内核 Root 实现方式，主要特点如下：
+
+- **Subject View Emulation (SVE) 主体视图隔离**：按 UID 隔离“谁可以提权、谁看到什么”。未授权应用看不到管理目录与内部进程，常见探测接口返回与原厂一致的结果；系统工具保持原生执行。实现细节见 [docs/SVE.md](docs/SVE.md)。
+- **独立双密钥树与无端口直连鉴权**：Manager 直接通过系统调用与内核握手，不监听任何网络端口；签名密钥仅驻留内存，`ADMIN` 通道带 root peer 校验与防重放回执，默认 fail-closed。详见 [docs/KEY_ARCHITECTURE.md](docs/KEY_ARCHITECTURE.md)。
+- **纯离线指令级 EL1 内核载荷**：无 `.ko`、不改 `init_boot`/ramdisk、无常驻内核线程。`patch-engine` 解析原厂 `boot.img`，自动适配 GKI 5.10–6.18 的 CFI / BTI 与结构偏移，并支持精确 `unpatch` 回滚。
+- **最小内核面与无状态 SELinux 放行**：不改写 `policydb`。通过受信任凭据标记配合 AVC 钩子放行授权操作并抑制 `avc: denied` 日志，策略、账本与模块运行期完全收口至用户态。
 
 ---
 
