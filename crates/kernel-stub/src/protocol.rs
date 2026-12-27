@@ -849,6 +849,7 @@ pub(crate) fn bitmap_op(words: &[AtomicU64], uid: u32, write: bool, on: bool) ->
 }
 
 /// Tests or sets `pid` inside the 4,096-bit page-2 PID/TID Bloom filter.
+#[cfg(any(target_arch = "aarch64", test))]
 #[inline(never)]
 pub(crate) fn bloom4k_op(words: &[AtomicU64; PID_BLOOM_WORDS], pid: u32, set: bool) -> bool {
     if pid == 0 {
