@@ -127,6 +127,10 @@ pub enum SymSlot {
     FgetRaw = 27,
     /// `fput`
     Fput = 28,
+    /// `d_path`
+    DPath = 29,
+    /// `path_put`
+    PathPut = 30,
 }
 
 impl SymSlot {
@@ -137,7 +141,7 @@ impl SymSlot {
 }
 
 /// Total number of valid kernel symbol slots.
-pub const SYM_SLOT_COUNT: usize = 29;
+pub const SYM_SLOT_COUNT: usize = 31;
 
 /// Human-readable names for offset slots, used by the offline engine for reports and self-check logs.
 pub const SLOT_NAMES: [&str; OFFSET_SLOT_COUNT] = [
@@ -190,6 +194,8 @@ pub const SYM_NAMES: [&str; SYM_SLOT_COUNT] = [
     "file_path",
     "fget_raw",
     "fput",
+    "d_path",
+    "path_put",
 ];
 
 #[cfg(test)]
@@ -203,7 +209,7 @@ mod tests {
         assert_eq!(SYM_NAMES.len(), SYM_SLOT_COUNT);
         // The last variant's index must equal COUNT - 1; adding/removing variants fails here first.
         assert_eq!(OffsetSlot::FileSecurity.index(), OFFSET_SLOT_COUNT - 1);
-        assert_eq!(SymSlot::Fput.index(), SYM_SLOT_COUNT - 1);
+        assert_eq!(SymSlot::PathPut.index(), SYM_SLOT_COUNT - 1);
     }
 
     #[test]

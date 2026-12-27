@@ -101,5 +101,9 @@ class ModuleUpdateCheckerTest {
 
         val otherPhaseTee = legacyPhaseTee.copy(author = "someone-else")
         assertNull(ModuleUpdateChecker.effectiveUpdateJson(otherPhaseTee))
+
+        // Reject plaintext http:// manifests and zip URLs.
+        assertNull(ModuleUpdateChecker.effectiveUpdateJson(legacyPhaseTee.copy(author = "someone-else", updateJson = "http://example.com/update.json")))
+        assertNull(ModuleUpdateChecker.parseManifest("""{"version":"1.0.1","versionCode":101,"zipUrl":"http://example.com/mod.zip"}"""))
     }
 }

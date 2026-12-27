@@ -130,60 +130,62 @@ class BootPatchEngine(
             return@flow
         }
 
-        val workDir = File(
-            File(context.cacheDir, "phaseroot-patch").apply { mkdirs() },
-            "job-" + System.currentTimeMillis(),
-        ).apply { mkdirs() }
+        val patchRoot = File(context.cacheDir, "phaseroot-patch").apply { mkdirs() }
+        pruneStaleWorkDirs(patchRoot)
+        val workDir = File(patchRoot, "job-" + System.currentTimeMillis()).apply { mkdirs() }
         val stagedIn = File(workDir, "input_boot.img")
-        // Copy input image into private cache for deterministic processing / export
-        context.contentResolver.openInputStream(bootUri)?.use { input ->
-            stagedIn.outputStream().use { out -> input.copyTo(out) }
-        } ?: error("无法读取所选镜像文件")
-        emit(
-            PatchStageEvent(
-                stepIndex = 1,
-                totalSteps = 6,
-                stageTitle = "载入输入镜像",
-                logLine = "输入镜像：${metadata.displayName} (${formatMiB(stagedIn.length())} MiB)",
-            )
-        )
-
-        val out = File(workDir, "phaseroot_patched_${metadata.displayName}")
-        if (secretsRaw == null) {
+        val stubDir = File(workDir, "stub")
+        val secretsFile = File(workDir, "secrets.raw")
+        var keepWorkDir = false
+        try {
+            // Copy input image into private cache for deterministic processing / export
+            context.contentResolver.openInputStream(bootUri)?.use { input ->
+                stagedIn.outputStream().use { out -> input.copyTo(out) }
+            } ?: error("无法读取所选镜像文件")
             emit(
                 PatchStageEvent(
                     stepIndex = 1,
                     totalSteps = 6,
-                    stageTitle = "缺少派生材料",
-                    logLine = "请先在「密钥连接」中完成一次连接，生成本地内核派生材料后再进行修补。",
-                    error = "缺少派生材料",
+                    stageTitle = "载入输入镜像",
+                    logLine = "输入镜像：${metadata.displayName} (${formatMiB(stagedIn.length())} MiB)",
                 )
             )
-            return@flow
-        }
-        val stubDir = File(workDir, "stub").apply { mkdirs() }
-        copyAsset("patch/stub.bin", File(stubDir, "stub.bin"))
-        copyAsset("patch/stub.elf", File(stubDir, "stub.elf"))
-        val secretsFile = File(workDir, "secrets.raw").apply { writeBytes(secretsRaw) }
-        emit(
-            PatchStageEvent(
-                stepIndex = 2,
-                totalSteps = 6,
-                stageTitle = "准备内核载荷",
-                logLine = "已就绪内核载荷与校验材料",
-            )
-        )
-        emit(
-            PatchStageEvent(
-                stepIndex = 3,
-                totalSteps = 6,
-                stageTitle = "执行内核修补",
-                logLine = "正在解析内核符号并注入补丁…",
-            )
-        )
 
-        val result = try {
-            invokePatchNative(
+            val out = File(workDir, "phaseroot_patched_${metadata.displayName}")
+            if (secretsRaw == null) {
+                emit(
+                    PatchStageEvent(
+                        stepIndex = 1,
+                        totalSteps = 6,
+                        stageTitle = "缺少派生材料",
+                        logLine = "请先在「密钥连接」中完成一次连接，生成本地内核派生材料后再进行修补。",
+                        error = "缺少派生材料",
+                    )
+                )
+                return@flow
+            }
+            stubDir.mkdirs()
+            copyAsset("patch/stub.bin", File(stubDir, "stub.bin"))
+            copyAsset("patch/stub.elf", File(stubDir, "stub.elf"))
+            secretsFile.writeBytes(secretsRaw)
+            emit(
+                PatchStageEvent(
+                    stepIndex = 2,
+                    totalSteps = 6,
+                    stageTitle = "准备内核载荷",
+                    logLine = "已就绪内核载荷与校验材料",
+                )
+            )
+            emit(
+                PatchStageEvent(
+                    stepIndex = 3,
+                    totalSteps = 6,
+                    stageTitle = "执行内核修补",
+                    logLine = "正在解析内核符号并注入补丁…",
+                )
+            )
+
+            val result = invokePatchNative(
                 inputFile = stagedIn,
                 outFile = out,
                 entryId = entryId,
@@ -193,49 +195,55 @@ class BootPatchEngine(
                 autoRepatch = autoRepatch,
                 saveUnpatchedFile = saveUnpatchedFile,
             )
-        } finally {
-            scrubAndDelete(secretsFile)
-        }
-        if (result.first != 0) {
+            if (result.first != 0) {
+                emit(
+                    PatchStageEvent(
+                        stepIndex = 6,
+                        totalSteps = 6,
+                        stageTitle = "修补失败",
+                        logLine = result.second.ifBlank { "libpatch_engine.so 退出码 ${result.first}" },
+                        error = "内核修补引擎返回错误码 ${result.first}",
+                    )
+                )
+                return@flow
+            }
+            result.second.lineSequence()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .forEach { line ->
+                    emit(
+                        PatchStageEvent(
+                            stepIndex = 5,
+                            totalSteps = 6,
+                            stageTitle = "修补输出",
+                            logLine = line,
+                        )
+                    )
+                }
+            val outSha = sha256Of(out)
+            keepWorkDir = true
             emit(
                 PatchStageEvent(
                     stepIndex = 6,
                     totalSteps = 6,
-                    stageTitle = "修补失败",
-                    logLine = result.second.ifBlank { "libpatch_engine.so 退出码 ${result.first}" },
-                    error = "内核修补引擎返回错误码 ${result.first}",
+                    stageTitle = "修补完成",
+                    logLine = formatSuccessSummary(out, outSha),
+                    completed = true,
+                    artifact = PatchArtifact(
+                        file = out,
+                        sha256 = outSha,
+                        lengthBytes = out.length(),
+                    ),
                 )
             )
-            return@flow
-        }
-        result.second.lineSequence()
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-            .forEach { line ->
-                emit(
-                    PatchStageEvent(
-                        stepIndex = 5,
-                        totalSteps = 6,
-                        stageTitle = "修补输出",
-                        logLine = line,
-                    )
-                )
+        } finally {
+            scrubAndDelete(secretsFile)
+            runCatching { if (stagedIn.exists()) stagedIn.delete() }
+            runCatching { if (stubDir.exists()) stubDir.deleteRecursively() }
+            if (!keepWorkDir) {
+                runCatching { if (workDir.exists()) workDir.deleteRecursively() }
             }
-        val outSha = sha256Of(out)
-        emit(
-            PatchStageEvent(
-                stepIndex = 6,
-                totalSteps = 6,
-                stageTitle = "修补完成",
-                logLine = formatSuccessSummary(out, outSha),
-                completed = true,
-                artifact = PatchArtifact(
-                    file = out,
-                    sha256 = outSha,
-                    lengthBytes = out.length(),
-                ),
-            )
-        )
+        }
     }.flowOn(Dispatchers.IO)
 
     /** Patches a local boot image file directly (used by on-device direct flash workflow). */
@@ -267,25 +275,24 @@ class BootPatchEngine(
             )
             return@flow
         }
-        val workDir = File(
-            File(context.cacheDir, "phaseroot-patch").apply { mkdirs() },
-            "direct-" + System.currentTimeMillis(),
-        ).apply { mkdirs() }
+        val patchRoot = File(context.cacheDir, "phaseroot-patch").apply { mkdirs() }
+        val workDir = File(patchRoot, "direct-" + System.currentTimeMillis()).apply { mkdirs() }
         val stubDir = File(workDir, "stub").apply { mkdirs() }
-        copyAsset("patch/stub.bin", File(stubDir, "stub.bin"))
-        copyAsset("patch/stub.elf", File(stubDir, "stub.elf"))
-        val secretsFile = File(workDir, "secrets.raw").apply { writeBytes(secretsRaw) }
-        outFile.parentFile?.mkdirs()
-        if (outFile.exists()) outFile.delete()
+        val secretsFile = File(workDir, "secrets.raw")
+        try {
+            copyAsset("patch/stub.bin", File(stubDir, "stub.bin"))
+            copyAsset("patch/stub.elf", File(stubDir, "stub.elf"))
+            secretsFile.writeBytes(secretsRaw)
+            outFile.parentFile?.mkdirs()
+            if (outFile.exists()) outFile.delete()
 
-        emit(
-            PatchStageEvent(
-                stepIndex = 3, totalSteps = 6, stageTitle = "执行内核修补",
-                logLine = "[3/6] libpatch_engine.so patch ${inputFile.name}",
+            emit(
+                PatchStageEvent(
+                    stepIndex = 3, totalSteps = 6, stageTitle = "执行内核修补",
+                    logLine = "[3/6] libpatch_engine.so patch ${inputFile.name}",
+                )
             )
-        )
-        val res = try {
-            invokePatchNative(
+            val res = invokePatchNative(
                 inputFile = inputFile,
                 outFile = outFile,
                 entryId = entryId,
@@ -295,28 +302,29 @@ class BootPatchEngine(
                 autoRepatch = autoRepatch,
                 saveUnpatchedFile = saveUnpatchedFile,
             )
-        } finally {
-            scrubAndDelete(secretsFile)
-        }
-        if (res.first != 0) {
+            if (res.first != 0) {
+                emit(
+                    PatchStageEvent(
+                        stepIndex = 6, totalSteps = 6, stageTitle = "修补失败",
+                        logLine = res.second.ifBlank { "libpatch_engine.so 退出码 ${res.first}" },
+                        error = "内核修补引擎返回错误码 ${res.first}",
+                    )
+                )
+                return@flow
+            }
+            val sha = sha256Of(outFile)
             emit(
                 PatchStageEvent(
-                    stepIndex = 6, totalSteps = 6, stageTitle = "修补失败",
-                    logLine = res.second.ifBlank { "libpatch_engine.so 退出码 ${res.first}" },
-                    error = "内核修补引擎返回错误码 ${res.first}",
+                    stepIndex = 6, totalSteps = 6, stageTitle = "修补完成",
+                    logLine = formatSuccessSummary(outFile, sha),
+                    completed = true,
+                    artifact = PatchArtifact(file = outFile, sha256 = sha, lengthBytes = outFile.length()),
                 )
             )
-            return@flow
+        } finally {
+            scrubAndDelete(secretsFile)
+            runCatching { if (workDir.exists()) workDir.deleteRecursively() }
         }
-        val sha = sha256Of(outFile)
-        emit(
-            PatchStageEvent(
-                stepIndex = 6, totalSteps = 6, stageTitle = "修补完成",
-                logLine = formatSuccessSummary(outFile, sha),
-                completed = true,
-                artifact = PatchArtifact(file = outFile, sha256 = sha, lengthBytes = outFile.length()),
-            )
-        )
     }.flowOn(Dispatchers.IO)
 
     /** Invokes `libpatch_engine.so patch ...` with optional `--force-repatch` / `--save-unpatched`. */
@@ -465,6 +473,19 @@ class BootPatchEngine(
                 Triple(false, out, "镜像还原引擎返回错误码 ${proc.exitValue()}")
             }
         }.getOrElse { Triple(false, null, it.message ?: "unpatch 执行失败") }
+    }
+
+    /** Deletes stale patch job working directories left over from earlier sessions. */
+    private fun pruneStaleWorkDirs(patchRoot: File, keep: File? = null) {
+        runCatching {
+            patchRoot.listFiles()?.forEach { entry ->
+                if (entry.isDirectory && entry != keep &&
+                    (entry.name.startsWith("job-") || entry.name.startsWith("direct-"))
+                ) {
+                    runCatching { entry.deleteRecursively() }
+                }
+            }
+        }
     }
 
     /** Zero-overwrites a temporary secret file before deleting it. */

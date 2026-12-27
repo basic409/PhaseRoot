@@ -3,13 +3,16 @@ package com.phaseroot.manager.util
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
-import java.net.URL
+import java.security.MessageDigest
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -83,6 +86,16 @@ class AppUpdateManager(
             )
             return
         }
+        val verifyErr = verifyDownloadedApk(file)
+        if (verifyErr != null) {
+            runCatching { file.delete() }
+            _downloadState.value = AppUpdateDownloadState(
+                phase = AppUpdatePhase.ERROR,
+                tagName = _downloadState.value.tagName,
+                errorMessage = "安装包校验失败：$verifyErr",
+            )
+            return
+        }
         installApk(file)
     }
 
@@ -101,9 +114,12 @@ class AppUpdateManager(
             val targetFile = File(updatesDir, "PhaseRootManager-$safeTag.apk")
             val tmpFile = File(updatesDir, "PhaseRootManager-$safeTag.apk.tmp")
 
-            if (isValidApk(targetFile, info.apkSizeBytes)) {
+            if (verifyDownloadedApk(targetFile, info.apkSizeBytes) == null) {
                 installApk(targetFile)
                 return@launch
+            }
+            if (targetFile.exists()) {
+                runCatching { targetFile.delete() }
             }
 
             var lastError: Throwable? = null
@@ -111,13 +127,14 @@ class AppUpdateManager(
                 var conn: HttpURLConnection? = null
                 try {
                     runCatching { tmpFile.delete() }
-                    conn = (URL(candidate).openConnection() as HttpURLConnection).apply {
-                        requestMethod = "GET"
-                        instanceFollowRedirects = true
-                        connectTimeout = 8000
-                        readTimeout = 30000
-                        setRequestProperty("User-Agent", "PhaseRootManager/${com.phaseroot.manager.BuildConfig.VERSION_NAME}")
-                    }
+                    conn = GitHubUpdateChecker.openHttpsConnection(
+                        url = candidate,
+                        connectTimeoutMs = 8000,
+                        readTimeoutMs = 30000,
+                        headers = mapOf(
+                            "User-Agent" to "PhaseRootManager/${com.phaseroot.manager.BuildConfig.VERSION_NAME}",
+                        ),
+                    )
                     val code = conn.responseCode
                     if (code !in 200..299) {
                         lastError = IOException("HTTP $code")
@@ -163,8 +180,9 @@ class AppUpdateManager(
                             }
                         }
                     }
-                    if (!isValidApk(tmpFile, contentLength)) {
-                        lastError = IOException("下载文件校验失败")
+                    val verifyErr = verifyDownloadedApk(tmpFile, contentLength)
+                    if (verifyErr != null) {
+                        lastError = IOException("下载文件校验失败：$verifyErr")
                         continue
                     }
                     if (targetFile.exists()) targetFile.delete()
@@ -262,8 +280,71 @@ class AppUpdateManager(
         }
     }
 
+    private fun verifyDownloadedApk(file: File, expectedBytes: Long = 0L): String? {
+        if (!isValidApk(file, expectedBytes)) return "文件格式或体积不匹配"
+        val pm = appContext.packageManager
+        val flags = PackageManager.GET_SIGNING_CERTIFICATES
+        val installed = runCatching { getInstalledPackageInfo(pm, appContext.packageName, flags) }.getOrNull()
+            ?: return "无法读取当前应用签名"
+        val archive = runCatching { getArchivePackageInfo(pm, file.absolutePath, flags) }.getOrNull()
+            ?: return "无法解析安装包签名"
+        return verifyApkMetadata(
+            expectedPackageName = appContext.packageName,
+            archivePackageName = archive.packageName,
+            currentVersionCode = installed.longVersionCode,
+            archiveVersionCode = archive.longVersionCode,
+            installedSignerDigests = signerDigestsOf(installed),
+            archiveSignerDigests = signerDigestsOf(archive),
+        )
+    }
+
+    @Suppress("DEPRECATION")
+    private fun getInstalledPackageInfo(pm: PackageManager, pkg: String, flags: Int): PackageInfo =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.getPackageInfo(pkg, PackageManager.PackageInfoFlags.of(flags.toLong()))
+        } else {
+            pm.getPackageInfo(pkg, flags)
+        }
+
+    @Suppress("DEPRECATION")
+    private fun getArchivePackageInfo(pm: PackageManager, path: String, flags: Int): PackageInfo? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.getPackageArchiveInfo(path, PackageManager.PackageInfoFlags.of(flags.toLong()))
+        } else {
+            pm.getPackageArchiveInfo(path, flags)
+        }
+
+    private fun signerDigestsOf(info: PackageInfo): Set<String> {
+        val signingInfo = info.signingInfo ?: return emptySet()
+        val sigs = if (signingInfo.hasMultipleSigners()) {
+            signingInfo.apkContentsSigners
+        } else {
+            signingInfo.signingCertificateHistory
+        }
+        return sigs.orEmpty().map { sig ->
+            MessageDigest.getInstance("SHA-256").digest(sig.toByteArray())
+                .joinToString("") { "%02x".format(it) }
+        }.toSet()
+    }
+
     companion object {
         private const val MIN_VALID_APK_BYTES = 256L * 1024L
+
+        internal fun verifyApkMetadata(
+            expectedPackageName: String,
+            archivePackageName: String?,
+            currentVersionCode: Long,
+            archiveVersionCode: Long?,
+            installedSignerDigests: Set<String>,
+            archiveSignerDigests: Set<String>,
+        ): String? {
+            if (archivePackageName != expectedPackageName) return "包名不匹配"
+            if (archiveVersionCode == null || archiveVersionCode < currentVersionCode) return "拒绝版本降级"
+            if (installedSignerDigests.isEmpty() || archiveSignerDigests != installedSignerDigests) {
+                return "签名证书不匹配"
+            }
+            return null
+        }
 
         internal fun isValidApk(file: File, expectedBytes: Long = 0L): Boolean {
             if (!file.exists() || file.length() < MIN_VALID_APK_BYTES) return false

@@ -38,22 +38,6 @@ fn strip_proc_root_suffix(after: &[u8]) -> Option<&[u8]> {
     }
 }
 
-/// Whether a normalized slice is exactly a `/proc/.../root` magic-symlink target.
-fn is_exact_proc_root(s: &[u8]) -> bool {
-    if s == b"/proc/self/root" || s == b"/proc/thread-self/root" {
-        return true;
-    }
-    if let Some(rest) = s.strip_prefix(b"/proc/") {
-        let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
-        if digits > 0 {
-            if let Some(after) = rest.get(digits..) {
-                return strip_proc_root_suffix(after) == Some(b"/");
-            }
-        }
-    }
-    false
-}
-
 /// Outcome of [`normalize_path_into`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Normalized {
@@ -194,7 +178,7 @@ pub unsafe fn normalize_path_into(name_ptr: u64, out: &mut [u8]) -> Normalized {
             }
             // Collapse `/proc/<pid|self|thread-self>/root` to `/` just like Linux VFS magic links,
             // preventing stacked-prefix bypasses and keeping normalized form compact.
-            if absolute && is_exact_proc_root(out.get(..len).unwrap_or_default()) {
+            if absolute && strip_one_proc_root(out.get(..len).unwrap_or_default()) == Some(b"/") {
                 len = root;
             }
         } else {
@@ -308,6 +292,7 @@ fn strip_one_proc_root(text: &[u8]) -> Option<&[u8]> {
 }
 
 #[cfg(any(target_arch = "aarch64", test))]
+#[inline(never)]
 pub(crate) fn strip_proc_root(norm: &[u8]) -> &[u8] {
     let mut text = norm.split(|b| *b == 0).next().unwrap_or_default();
     for _ in 0..MAX_PROC_ROOT_STRIPS {
@@ -400,10 +385,13 @@ pub(crate) fn is_real_backing_path(norm: &[u8]) -> bool {
 #[cfg(any(target_arch = "aarch64", test))]
 pub(crate) fn is_protected_keystore_db_path(norm: &[u8]) -> bool {
     let p = strip_proc_root(norm);
-    if p == b"/data/misc/keystore" {
+    let Some(rest) = p.strip_prefix(b"/data/misc/keystore") else {
+        return false;
+    };
+    if rest.is_empty() {
         return true;
     }
-    let Some(rest) = p.strip_prefix(b"/data/misc/keystore/") else {
+    let Some(rest) = rest.strip_prefix(b"/") else {
         return false;
     };
     !(rest == b".teesim-ctl" || rest == b".teesim" || rest.starts_with(b".teesim/"))
@@ -412,33 +400,31 @@ pub(crate) fn is_protected_keystore_db_path(norm: &[u8]) -> bool {
 /// Whether a normalized relative path (e.g. after `chdir("/data/misc/keystore")` or
 /// `openat(dirfd, ...)`) targets keystore databases, `.masterkey`, or `user_*` entries.
 #[cfg(any(target_arch = "aarch64", test))]
+#[inline(never)]
 pub(crate) fn is_protected_keystore_relative_path(norm: &[u8]) -> bool {
     let p = norm.split(|&b| b == 0).next().unwrap_or_default();
-    if p.is_empty() || p.starts_with(b"/") {
+    if p.is_empty() || p.first() == Some(&b'/') {
         return false;
     }
-    let rest = if let Some(r) = p.strip_prefix(b"keystore/") {
-        r
-    } else if let Some(r) = p.strip_prefix(b"misc/keystore/") {
-        r
-    } else {
-        p
-    };
-    if rest.starts_with(b"persistent.sqlite")
-        || rest.starts_with(b"perboot.sqlite")
-        || rest.starts_with(b".masterkey")
+    let r = p.strip_prefix(b"misc/").unwrap_or(p);
+    let r = r.strip_prefix(b"keystore/").unwrap_or(r);
+    if r.starts_with(b"persistent.sqlite")
+        || r.starts_with(b"perboot.sqlite")
+        || r.starts_with(b".masterkey")
     {
         return true;
     }
-    if let Some(after) = rest.strip_prefix(b"user_") {
-        let digits = after.iter().take_while(|b| b.is_ascii_digit()).count();
-        if digits > 0 {
-            if let Some(tail) = after.get(digits..) {
-                return tail.is_empty() || tail.first() == Some(&b'/');
-            }
+    let Some(after) = r.strip_prefix(b"user_") else {
+        return false;
+    };
+    let mut i = 0usize;
+    while let Some(&b) = after.get(i) {
+        if !b.is_ascii_digit() {
+            return i > 0 && b == b'/';
         }
+        i += 1;
     }
-    false
+    i > 0
 }
 
 /// Whether a normalized path points to the SVE emulation entry binary.
@@ -456,13 +442,11 @@ pub(crate) fn is_raw_fb_path(norm: &[u8]) -> bool {
 }
 
 #[cfg(any(target_arch = "aarch64", test))]
-#[inline(never)]
 /// Whether a normalized path targets the staged `init.rc` artifact under `/metadata/vendor-helper`.
 pub(crate) fn is_hidden_initrc_artifact(norm: &[u8]) -> bool {
     let p = strip_proc_root(norm);
-    p == b"/metadata/vendor-helper"
-        || p.strip_prefix(b"/metadata/vendor-helper")
-            .is_some_and(|r| r.first() == Some(&b'/'))
+    p.strip_prefix(b"/metadata/vendor-helper")
+        .is_some_and(|r| r.is_empty() || r.first() == Some(&b'/'))
 }
 
 #[cfg(test)]
@@ -482,10 +466,14 @@ pub(crate) fn is_decoy_runtime_dir(norm: &[u8]) -> bool {
 #[inline(never)]
 pub(crate) fn is_kgsl_sysfs_telemetry_path(norm: &[u8]) -> bool {
     let p = strip_proc_root(norm);
-    p.starts_with(b"/sys/")
-        && (p.ends_with(b"/kgsl-3d0/gpubusy")
-            || p.ends_with(b"/kgsl-3d0/gpu_busy_percentage")
-            || p.ends_with(b"/kgsl-3d0/gpuclk"))
+    if !p.starts_with(b"/sys/") {
+        return false;
+    }
+    let base = p
+        .strip_suffix(b"gpubusy")
+        .or_else(|| p.strip_suffix(b"gpuclk"))
+        .or_else(|| p.strip_suffix(b"gpu_busy_percentage"));
+    base.is_some_and(|b| b.ends_with(b"/kgsl-3d0/"))
 }
 
 /// Parses a numeric `/proc/<pid>` or `/proc/<pid>/...` path after stripping `/proc/.../root`.

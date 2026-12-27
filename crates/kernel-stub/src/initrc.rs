@@ -201,6 +201,62 @@ unsafe fn prepare(filename_ptr: u64, writable: bool) -> Option<u64> {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn redirect_with_fallback(
+    kernel_base: u64,
+    saved_x18: u64,
+    orig_va: u64,
+    dfd: u64,
+    filename: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    is_open: bool,
+) -> HookOutcome {
+    for use_creds in [true, false] {
+        let out = unsafe {
+            handshake::redirect_file_call(
+                kernel_base,
+                saved_x18,
+                BACKING_CSTR,
+                orig_va,
+                dfd,
+                a2,
+                a3,
+                a4,
+                is_open,
+                use_creds,
+            )
+        };
+        if !needs_fallback(out.value as u64) {
+            return out;
+        }
+    }
+    extern "C" {
+        fn call_kernel(target: u64, saved_x18: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> i64;
+        fn call_kernel5(
+            target: u64,
+            saved_x18: u64,
+            a0: u64,
+            a1: u64,
+            a2: u64,
+            a3: u64,
+            a4: u64,
+        ) -> i64;
+    }
+    let original = if is_open {
+        unsafe { call_kernel(orig_va, saved_x18, dfd, filename, a2, 0) }
+    } else {
+        unsafe { call_kernel5(orig_va, saved_x18, dfd, filename, a2, a3, a4) }
+    };
+    HookOutcome {
+        handled: 1,
+        value: original,
+    }
+}
+
 /// filename_lookup hook body: redirects init's init.rc lookup, falling back on any error.
 ///
 /// Returns None when the lookup is not ours (handled = 0, stock replay).
@@ -223,61 +279,18 @@ pub unsafe fn intercept_lookup(
         return None;
     }
     let kernel_base = unsafe { prepare(filename, false) }?;
-    // SAFETY: kernel_base came from the live config; redirect_file_call invokes the stock
-    // filename_lookup with the substituted struct filename pointer.
-    let redirected = unsafe {
-        handshake::redirect_file_call(
+    Some(unsafe {
+        redirect_with_fallback(
             kernel_base,
             saved_x18,
-            BACKING_CSTR,
             orig_va,
             dfd,
+            filename,
             flags,
             path,
             root,
             false,
-            true,
         )
-    };
-    if !needs_fallback(redirected.value as u64) {
-        return Some(redirected);
-    }
-    // Second attempt without the credential switch (see intercept_filp_open).
-    let plain = unsafe {
-        handshake::redirect_file_call(
-            kernel_base,
-            saved_x18,
-            BACKING_CSTR,
-            orig_va,
-            dfd,
-            flags,
-            path,
-            root,
-            false,
-            false,
-        )
-    };
-    if !needs_fallback(plain.value as u64) {
-        return Some(plain);
-    }
-    // Backing lookup failed (absent, not mounted, missing slots): serve the original path.
-    // filename_lookup only writes the caller path on success, so re-running it here is safe.
-    extern "C" {
-        fn call_kernel5(
-            target: u64,
-            saved_x18: u64,
-            a0: u64,
-            a1: u64,
-            a2: u64,
-            a3: u64,
-            a4: u64,
-        ) -> i64;
-    }
-    // SAFETY: Same stock entry; the original struct filename pointer is still owned by the caller.
-    let original = unsafe { call_kernel5(orig_va, saved_x18, dfd, filename, flags, path, root) };
-    Some(HookOutcome {
-        handled: 1,
-        value: original,
     })
 }
 
@@ -301,68 +314,28 @@ pub unsafe fn intercept_filp_open(
     if !REDIRECT_ENABLED {
         return None;
     }
-    // O_ACCMODE (write) | O_CREAT | O_TRUNC: never redirect a mutating open.
     const WRITABLE_OPEN_MASK: u32 = 0x3 | 0x40 | 0x200;
-    // Fail closed on an unreadable `open_flags`: passing the target through untouched is always
-    // safe, redirecting an open that may create or truncate the backing file is not.
     let writable = !handshake::is_valid_kernel_ptr(op)
         || (unsafe { handshake::read_u32_at(op, 0) } & WRITABLE_OPEN_MASK) != 0;
     let kernel_base = unsafe { prepare(pathname, writable) }?;
     if DIAGNOSTIC_FAIL_TARGET {
-        // Proves the hook fires: init will fail to parse the target rc and log it.
         return Some(HookOutcome {
             handled: 1,
             value: -2,
         });
     }
-    extern "C" {
-        fn call_kernel(target: u64, saved_x18: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> i64;
-    }
-    // SAFETY: Same reasoning as intercept_lookup; redirect_file_call restores f_cred and
-    // f_security to init's own credentials after the traversal.
-    let redirected = unsafe {
-        handshake::redirect_file_call(
+    Some(unsafe {
+        redirect_with_fallback(
             kernel_base,
             saved_x18,
-            BACKING_CSTR,
             orig_va,
             dfd,
+            pathname,
             op,
             0,
             0,
             true,
-            true,
         )
-    };
-    if !needs_fallback(redirected.value as u64) {
-        return Some(redirected);
-    }
-    // Second attempt without the credential switch: the backing may live on an always-mounted
-    // filesystem (rootfs), where crossing directories with init_cred is unnecessary and can fail
-    // in very early boot contexts.
-    let plain = unsafe {
-        handshake::redirect_file_call(
-            kernel_base,
-            saved_x18,
-            BACKING_CSTR,
-            orig_va,
-            dfd,
-            op,
-            0,
-            0,
-            true,
-            false,
-        )
-    };
-    if !needs_fallback(plain.value as u64) {
-        return Some(plain);
-    }
-    // Backing open failed: open the original path exactly as the stock kernel would.
-    // SAFETY: orig_va is the stock do_filp_open; the original struct filename pointer is untouched.
-    let original = unsafe { call_kernel(orig_va, saved_x18, dfd, pathname, op, 0) };
-    Some(HookOutcome {
-        handled: 1,
-        value: original,
     })
 }
 

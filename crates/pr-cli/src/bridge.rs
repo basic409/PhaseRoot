@@ -350,6 +350,9 @@ fn handle_line(secrets: &Secrets, token: &[u8], line: &str, guard: &mut ReplayGu
             }
             crate::normalize_elevated_selinux_domain();
             let res = run_module(secrets, mod_dir, &mod_id);
+            if crate::sve::is_global_enabled(Path::new(crate::sve::DEFAULT_STATE)) {
+                crate::sync_sve_kernel_ext(Path::new(crate::sve::DEFAULT_STATE), &sess);
+            }
             let _ = sess.revert();
             match res {
                 Ok((exit_code, stdout, stderr)) => format!(
@@ -375,6 +378,9 @@ fn handle_line(secrets: &Secrets, token: &[u8], line: &str, guard: &mut ReplayGu
             }
             crate::normalize_elevated_selinux_domain();
             let res = stop_module(mod_dir, &mod_id);
+            if crate::sve::is_global_enabled(Path::new(crate::sve::DEFAULT_STATE)) {
+                crate::sync_sve_kernel_ext(Path::new(crate::sve::DEFAULT_STATE), &sess);
+            }
             let _ = sess.revert();
             match res {
                 Ok(stopped) => format!(

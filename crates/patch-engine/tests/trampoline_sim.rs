@@ -124,7 +124,10 @@ impl Cpu {
             if (insn & 0xFFFF_FC1F) == 0xD65F_0000 {
                 let rn = (insn >> 5) & 0x1F;
                 self.pc = self.reg(rn);
-                return self.pc;
+                if self.pc == ORIG_X30 || self.pc == RESUME_PC {
+                    return self.pc;
+                }
+                continue;
             }
 
             // BL imm26
@@ -593,6 +596,78 @@ impl Cpu {
             if (insn & 0xFFFF_F0FF) == 0xD503_40FF {
                 let imm4 = ((insn >> 8) & 0xF) as u64;
                 self.daif &= !(imm4 << 6);
+                self.pc = next_pc;
+                continue;
+            }
+
+            // UBFM Wd, Wn, #immr, #imms (covers LSL/LSR/UBFX on 32-bit regs)
+            if (insn & 0xFFC0_0000) == 0x5300_0000 {
+                let immr = (insn >> 16) & 0x3F;
+                let imms = (insn >> 10) & 0x3F;
+                let rn = (insn >> 5) & 0x1F;
+                let rd = insn & 0x1F;
+                let src = self.reg(rn) as u32;
+                let out = if imms >= immr {
+                    let width = imms - immr + 1;
+                    let mask = if width == 32 {
+                        u32::MAX
+                    } else {
+                        (1u32 << width) - 1
+                    };
+                    (src >> immr) & mask
+                } else {
+                    let sh = 32 - immr;
+                    src.wrapping_shl(sh)
+                };
+                self.set_reg(rd, out as u64);
+                self.pc = next_pc;
+                continue;
+            }
+
+            // MOVN Xd/Wd, #imm16, LSL #hw (used for negative errno constants like #-3 / #-22)
+            if (insn & 0xFF80_0000) == 0x9280_0000 || (insn & 0xFF80_0000) == 0x1280_0000 {
+                let sf = (insn >> 31) & 1;
+                let hw = ((insn >> 21) & 3) * 16;
+                let imm16 = ((insn >> 5) & 0xFFFF) as u64;
+                let rd = insn & 0x1F;
+                let val = !(imm16 << hw);
+                self.set_reg(rd, if sf == 1 { val } else { val as u32 as u64 });
+                self.pc = next_pc;
+                continue;
+            }
+
+            // MOVZ Xd/Wd, #imm16, LSL #hw
+            if (insn & 0xFF80_0000) == 0xD280_0000 || (insn & 0xFF80_0000) == 0x5280_0000 {
+                let sf = (insn >> 31) & 1;
+                let hw = ((insn >> 21) & 3) * 16;
+                let imm16 = ((insn >> 5) & 0xFFFF) as u64;
+                let rd = insn & 0x1F;
+                let val = imm16 << hw;
+                self.set_reg(rd, if sf == 1 { val } else { val as u32 as u64 });
+                self.pc = next_pc;
+                continue;
+            }
+
+            // MOVK Xd/Wd, #imm16, LSL #hw
+            if (insn & 0xFF80_0000) == 0xF280_0000 || (insn & 0xFF80_0000) == 0x7280_0000 {
+                let sf = (insn >> 31) & 1;
+                let hw = ((insn >> 21) & 3) * 16;
+                let imm16 = ((insn >> 5) & 0xFFFF) as u64;
+                let rd = insn & 0x1F;
+                let mask = !(0xFFFFu64 << hw);
+                let val = (self.reg(rd) & mask) | (imm16 << hw);
+                self.set_reg(rd, if sf == 1 { val } else { val as u32 as u64 });
+                self.pc = next_pc;
+                continue;
+            }
+
+            // ORR Wd, Wn, Wm (unshifted register)
+            if (insn & 0xFFE0_FC00) == 0x2A00_0000 {
+                let rm = (insn >> 16) & 0x1F;
+                let rn = (insn >> 5) & 0x1F;
+                let rd = insn & 0x1F;
+                let out = (self.reg(rn) as u32) | (self.reg(rm) as u32);
+                self.set_reg(rd, out as u64);
                 self.pc = next_pc;
                 continue;
             }
@@ -1362,9 +1437,9 @@ fn stub_filename_lookup_fast_miss_and_slow_paths_preserve_contract() {
         (0xFFFFFF9C, fname, 0x40, 0x1111, 0x2222)
     );
 
-    // 2. Slow handled=0 ("/proc/cmdline\0"): returns via __orig_filename_lookup with all args/x18/sp restored.
+    // 2. Slow handled=0 ("/proc/1234/status\0"): returns via __orig_filename_lookup with all args/x18/sp restored.
     let mut cpu = Cpu::new(&blob);
-    let fname = setup_fname(&mut cpu, b"/proc/cmdline\0");
+    let fname = setup_fname(&mut cpu, b"/proc/1234/status\0");
     cpu.x[0] = 0xFFFFFF9C;
     cpu.x[1] = fname;
     cpu.x[2] = 0x55;
@@ -1414,6 +1489,63 @@ fn stub_filename_lookup_fast_miss_and_slow_paths_preserve_contract() {
     assert_eq!(cpu.x[0], (-2i64) as u64);
     assert_eq!(cpu.x[18], 0x1818_BBBB);
     assert_eq!(cpu.daif, 0);
+
+    // 4. Canonicalized fast-miss paths must bypass Rust with zero stack push.
+    for p in [
+        b"/proc/cmdline\0".as_slice(),
+        b"/proc/self/status\0",
+        b"/system/lib64/libc.so\0",
+        b"/data/user/0/com.app/cache\0",
+    ] {
+        let mut cpu = Cpu::new(&blob);
+        let fname = setup_fname(&mut cpu, p);
+        cpu.x[0] = 0xFFFFFF9C;
+        cpu.x[1] = fname;
+        cpu.x[30] = ORIG_X30;
+        cpu.pc = syms["__stub_filename_lookup"];
+        let exit_pc = cpu.step_until_exit(|_, target| {
+            panic!(
+                "canonical fast-miss path {:?} called 0x{target:x}",
+                String::from_utf8_lossy(p)
+            )
+        });
+        assert_eq!(exit_pc, RESUME_PC);
+        assert_eq!(cpu.sp, STACK_TOP - 0x130);
+    }
+
+    // 5. Aliases, sensitive canonical paths, and relative paths must enter Rust.
+    for p in [
+        b"/data//user/0/x\0".as_slice(),
+        b"/foo/../data/adb\0",
+        b"/proc/self/root/data/adb\0",
+        b"/proc/self/task/1/root/x\0",
+        b"/sys/class/kgsl/kgsl-3d0/gpubusy\0",
+        b"/system/etc/init/vold.rc\0",
+        b"gpubusy\0",
+        b"10348\0",
+    ] {
+        let mut cpu = Cpu::new(&blob);
+        let fname = setup_fname(&mut cpu, p);
+        cpu.x[0] = 0xFFFFFF9C;
+        cpu.x[1] = fname;
+        cpu.x[18] = 0x1818_9999;
+        cpu.x[29] = STACK_TOP + 0x80;
+        cpu.x[30] = ORIG_X30;
+        cpu.pc = syms["__stub_filename_lookup"];
+        let mut called = false;
+        let exit_pc = cpu.step_until_exit(|c, target| {
+            assert_eq!(target, rust_body);
+            called = true;
+            c.x[0] = 0;
+            c.x[1] = 0;
+        });
+        assert!(
+            called,
+            "expected Rust entry for {:?}",
+            String::from_utf8_lossy(p)
+        );
+        assert_eq!(exit_pc, RESUME_PC);
+    }
 }
 
 #[test]
@@ -1469,7 +1601,7 @@ fn stub_clock_gettime_fast_miss_and_pid_dispatch() {
         return;
     };
     let _orig_va = prepare_orig_trampoline(&mut blob, &syms, "__orig_clock_gettime");
-    let rust_body = syms["rust_clock_gettime"];
+    let rust_body = syms["rust_pid_check"];
 
     // 1. Positive clock (CLOCK_MONOTONIC = 1), self CPU clock (-2), and FD clock (-5) fast-miss.
     for clock_id in [1u64, (-2i32) as u64, (-5i32) as u64] {
@@ -1499,6 +1631,8 @@ fn stub_clock_gettime_fast_miss_and_pid_dispatch() {
     let exit_pc = cpu.step_until_exit(|c, target| {
         assert_eq!(target, rust_body);
         assert_eq!(c.x[0] as u32, 1234);
+        assert_eq!(c.x[1] as u32, 0);
+        assert_eq!(c.x[2], (-22i64) as u64);
         c.x[0] = (-22i64) as u64;
     });
     assert_eq!(exit_pc, ORIG_X30);
@@ -1518,11 +1652,88 @@ fn stub_clock_gettime_fast_miss_and_pid_dispatch() {
     let exit_pc = cpu.step_until_exit(|c, target| {
         assert_eq!(target, rust_body);
         assert_eq!(c.x[0] as u32, 1234);
+        assert_eq!(c.x[1] as u32, 0);
+        assert_eq!(c.x[2], (-22i64) as u64);
         c.x[0] = 0;
     });
     assert_eq!(exit_pc, RESUME_PC);
     assert_eq!(cpu.x[0], regs_va);
     assert_eq!(cpu.x[18], 0x1818_EEEE);
+    assert_eq!(cpu.daif, 0);
+}
+
+#[test]
+fn stub_pid_hooks_fast_miss_and_esrch_dispatch() {
+    let Some((mut blob, syms)) = load_stub_and_syms() else {
+        return;
+    };
+    let rust_body = syms["rust_pid_check"];
+    for (stub_sym, orig_sym) in [
+        ("__stub_pid_kill", "__orig_pid_kill"),
+        ("__stub_pid_pidfd_open", "__orig_pid_pidfd_open"),
+        ("__stub_pid_getpgid", "__orig_pid_getpgid"),
+        ("__stub_pid_getsid", "__orig_pid_getsid"),
+        ("__stub_pid_sched_aff", "__orig_pid_sched_aff"),
+    ] {
+        let _orig_va = prepare_orig_trampoline(&mut blob, &syms, orig_sym);
+        let regs_va = MEM_BASE + 0x18500;
+        // pid <= 1 and negative pid fast-miss without calling Rust.
+        for pid in [0u64, 1u64, (-1i32) as u64] {
+            let mut cpu = Cpu::new(&blob);
+            cpu.wr64(regs_va, pid);
+            cpu.x[0] = regs_va;
+            cpu.x[30] = ORIG_X30;
+            cpu.pc = syms[stub_sym];
+            let exit_pc = cpu.step_until_exit(|_, target| {
+                panic!("{stub_sym} pid={pid} must fast-miss, got 0x{target:x}")
+            });
+            assert_eq!(exit_pc, RESUME_PC);
+            assert_eq!(cpu.sp, STACK_TOP - 0x130);
+        }
+        // pid > 1 denied -> returns -ESRCH (-3).
+        let mut cpu = Cpu::new(&blob);
+        cpu.wr64(regs_va, 10348);
+        cpu.x[0] = regs_va;
+        cpu.x[18] = 0x1818_4444;
+        cpu.x[29] = STACK_TOP + 0x80;
+        cpu.x[30] = ORIG_X30;
+        cpu.pc = syms[stub_sym];
+        let exit_pc = cpu.step_until_exit(|c, target| {
+            assert_eq!(target, rust_body);
+            assert_eq!(c.x[0] as u32, 10348);
+            assert_eq!(c.x[1] as u32, 0);
+            assert_eq!(c.x[2], (-3i64) as u64);
+            c.x[0] = (-3i64) as u64;
+        });
+        assert_eq!(exit_pc, ORIG_X30);
+        assert_eq!(cpu.x[0], (-3i64) as u64);
+        assert_eq!(cpu.sp, STACK_TOP);
+        assert_eq!(cpu.x[18], 0x1818_4444);
+        assert_eq!(cpu.daif, 0);
+    }
+
+    // tgkill(tgid, tid) forwards both arguments to rust_pid_check.
+    let _orig_va = prepare_orig_trampoline(&mut blob, &syms, "__orig_pid_tgkill");
+    let regs_va = MEM_BASE + 0x18500;
+    let mut cpu = Cpu::new(&blob);
+    cpu.wr64(regs_va, 10348);
+    cpu.wr64(regs_va + 8, 10399);
+    cpu.x[0] = regs_va;
+    cpu.x[18] = 0x1818_3333;
+    cpu.x[29] = STACK_TOP + 0x80;
+    cpu.x[30] = ORIG_X30;
+    cpu.pc = syms["__stub_pid_tgkill"];
+    let exit_pc = cpu.step_until_exit(|c, target| {
+        assert_eq!(target, rust_body);
+        assert_eq!(c.x[0] as u32, 10348);
+        assert_eq!(c.x[1] as u32, 10399);
+        assert_eq!(c.x[2], (-3i64) as u64);
+        c.x[0] = (-3i64) as u64;
+    });
+    assert_eq!(exit_pc, ORIG_X30);
+    assert_eq!(cpu.x[0], (-3i64) as u64);
+    assert_eq!(cpu.sp, STACK_TOP);
+    assert_eq!(cpu.x[18], 0x1818_3333);
     assert_eq!(cpu.daif, 0);
 }
 
@@ -1567,10 +1778,9 @@ fn stub_vfs_ioctl_dispatches_kgsl_wait_and_read_timestamp() {
 
     for cmd in [0x400C_0934u64, 0xC00C_0936u64] {
         let mut cpu = Cpu::new(&blob);
-        let regs_va = MEM_BASE + 0x18500;
-        cpu.wr64(regs_va + 8, cmd);
-        cpu.wr64(regs_va + 16, 0x7F00_1000);
-        cpu.x[0] = regs_va;
+        cpu.x[0] = KERN_ALIAS_BASE + 0x18500; // struct file *filp
+        cpu.x[1] = cmd; // unsigned int cmd
+        cpu.x[2] = 0x7F00_1000; // unsigned long arg
         cpu.x[18] = 0x1818_5555;
         cpu.x[29] = STACK_TOP + 0x80;
         cpu.x[30] = ORIG_X30;

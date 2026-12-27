@@ -3,7 +3,6 @@ package com.phaseroot.manager.util
 
 import com.phaseroot.manager.data.model.L0Module
 import java.net.HttpURLConnection
-import java.net.URL
 
 data class ModuleUpdateInfo(
     val moduleId: String,
@@ -40,7 +39,7 @@ object ModuleUpdateChecker {
      */
     fun effectiveUpdateJson(module: L0Module): String? {
         val declared = module.updateJson?.trim()?.takeIf {
-            it.startsWith("https://") || it.startsWith("http://")
+            it.startsWith("https://", ignoreCase = true)
         }
         if (declared != null) return declared
         if (module.id == "phasetee" && module.author.contains("basic409", ignoreCase = true)) {
@@ -73,7 +72,7 @@ object ModuleUpdateChecker {
         val obj = runCatching { MiniJson.parse(rawJson) }.getOrNull() as? Map<*, *> ?: return null
         val version = (obj["version"] as? String)?.trim().orEmpty()
         val zipUrl = (obj["zipUrl"] as? String)?.trim().orEmpty()
-        if (version.isEmpty() || zipUrl.isEmpty()) return null
+        if (version.isEmpty() || !zipUrl.startsWith("https://", ignoreCase = true)) return null
         val versionCode = (obj["versionCode"] as? Number)?.toLong()
         val changelog = (obj["changelog"] as? String)?.trim().orEmpty()
         return ParsedModuleUpdateManifest(
@@ -103,10 +102,11 @@ object ModuleUpdateChecker {
         val manifestUrl = effectiveUpdateJson(module) ?: return null
         val rawJson = fetchText(manifestUrl, useMirror) ?: return null
         val parsed = parseManifest(rawJson) ?: return null
-        val notes = if (parsed.changelog.startsWith("https://") || parsed.changelog.startsWith("http://")) {
-            fetchText(parsed.changelog, useMirror) ?: ""
-        } else {
-            parsed.changelog
+        val notes = when {
+            parsed.changelog.startsWith("https://", ignoreCase = true) ->
+                fetchText(parsed.changelog, useMirror) ?: ""
+            parsed.changelog.startsWith("http://", ignoreCase = true) -> ""
+            else -> parsed.changelog
         }
         val update = hasUpdate(module.version, module.versionCode, parsed.version, parsed.versionCode)
         return ModuleUpdateInfo(
@@ -121,20 +121,23 @@ object ModuleUpdateChecker {
         )
     }
 
+    private const val MAX_MANIFEST_BYTES = 256 * 1024
+
     private fun fetchText(url: String, useMirror: Boolean): String? {
         val candidates = candidateUrls(url, useMirror)
         for (target in candidates) {
             var conn: HttpURLConnection? = null
             try {
-                conn = (URL(target).openConnection() as HttpURLConnection).apply {
-                    requestMethod = "GET"
-                    instanceFollowRedirects = true
-                    connectTimeout = 4500
-                    readTimeout = 4500
-                    setRequestProperty("User-Agent", "PhaseRootManager/${com.phaseroot.manager.BuildConfig.VERSION_NAME}")
-                }
+                conn = GitHubUpdateChecker.openHttpsConnection(
+                    url = target,
+                    connectTimeoutMs = 4500,
+                    readTimeoutMs = 4500,
+                    headers = mapOf(
+                        "User-Agent" to "PhaseRootManager/${com.phaseroot.manager.BuildConfig.VERSION_NAME}",
+                    ),
+                )
                 if (conn.responseCode in 200..299) {
-                    return conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                    return conn.inputStream.use { GitHubUpdateChecker.readBoundedText(it, MAX_MANIFEST_BYTES) }
                 }
             } catch (_: Throwable) {
                 // Try next candidate

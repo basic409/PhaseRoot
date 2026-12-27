@@ -65,57 +65,47 @@ pub static __block_modules: [u8; BLOCK_MODULES_CAP] = {
 ///
 /// Skips empty components and avoids duplicate commas, always NUL-terminating the result even at
 /// maximum capacity. Returns the output byte length excluding the trailing NUL.
+#[inline(never)]
 pub fn merge_blacklist(existing: &[u8], blocked: &[u8], out: &mut [u8; 512]) -> usize {
     let mut len = 0usize;
     let max_payload = out.len().saturating_sub(1); // reserve 1 byte for NUL
     let mut any = false;
 
-    let mut push_component = |comp: &[u8], len: &mut usize, any: &mut bool| {
-        let start = comp
-            .iter()
-            .position(|&b| b != b',' && b != 0)
-            .unwrap_or(comp.len());
-        let end = comp
-            .iter()
-            .rposition(|&b| b != b',' && b != 0)
-            .map(|p| p + 1)
-            .unwrap_or(start);
-        let mut comp = comp.get(start..end).unwrap_or(&[]);
-        if comp.is_empty() {
-            return;
+    for mut comp in [existing, blocked] {
+        while let Some((&b, rest)) = comp.split_first() {
+            if b == b',' || b == 0 {
+                comp = rest;
+            } else {
+                break;
+            }
         }
-        // Trim leading/trailing commas from the slice.
-        while let Some((&b',', rest)) = comp.split_first() {
-            comp = rest;
-            let _ = b',';
-        }
-        while let Some((&b',', rest)) = comp.split_last() {
-            comp = rest;
-            let _ = b',';
+        while let Some((&b, rest)) = comp.split_last() {
+            if b == b',' || b == 0 {
+                comp = rest;
+            } else {
+                break;
+            }
         }
         if comp.is_empty() {
-            return;
+            continue;
         }
-        if *any && *len < max_payload {
-            if let Some(slot) = out.get_mut(*len) {
+        if any && len < max_payload {
+            if let Some(slot) = out.get_mut(len) {
                 *slot = b',';
-                *len += 1;
+                len += 1;
             }
         }
         for &b in comp {
-            if *len >= max_payload || b == 0 {
+            if len >= max_payload || b == 0 {
                 break;
             }
-            if let Some(slot) = out.get_mut(*len) {
+            if let Some(slot) = out.get_mut(len) {
                 *slot = b;
-                *len += 1;
-                *any = true;
+                len += 1;
+                any = true;
             }
         }
-    };
-
-    push_component(existing, &mut len, &mut any);
-    push_component(blocked, &mut len, &mut any);
+    }
 
     if let Some(nul) = out.get_mut(len) {
         *nul = 0;
@@ -155,48 +145,29 @@ fn is_kernel_ptr(ptr: u64) -> bool {
 }
 
 #[cfg(target_arch = "aarch64")]
-unsafe fn read_block_modules() -> ([u8; BLOCK_MODULES_CAP], usize) {
-    let src = &raw const __block_modules as *const u8;
-    let mut buf = [0u8; BLOCK_MODULES_CAP];
+#[inline(never)]
+unsafe fn read_cstr_volatile(src: u64, dst: &mut [u8]) -> usize {
     let mut len = 0usize;
-    for (i, slot) in buf.iter_mut().enumerate() {
-        let b = unsafe { core::ptr::read_volatile(src.add(i)) };
+    for (i, slot) in dst.iter_mut().enumerate() {
+        let b = unsafe { core::ptr::read_volatile((src as *const u8).add(i)) };
         if b == 0 {
             break;
         }
         *slot = b;
         len = i + 1;
     }
-    (buf, len)
-}
-
-#[cfg(target_arch = "aarch64")]
-unsafe fn read_existing_cstr(ptr: u64) -> ([u8; 240], usize) {
-    let mut buf = [0u8; 240];
-    let mut len = 0usize;
-    if !is_kernel_ptr(ptr) {
-        return (buf, 0);
-    }
-    for (i, slot) in buf.iter_mut().enumerate() {
-        let b = unsafe { core::ptr::read_volatile((ptr as *const u8).add(i)) };
-        if b == 0 {
-            break;
-        }
-        *slot = b;
-        len = i + 1;
-    }
-    (buf, len)
+    len
 }
 
 #[cfg(target_arch = "aarch64")]
 unsafe fn init_block_state(kernel_base: u64) -> Option<&'static ModBlockState> {
-    let (scratch_rva, scratch_size) = crate::fast_scratch();
-    if scratch_rva == 0 || !scratch_rva.is_multiple_of(4096) || scratch_size < 4096 {
-        return None;
-    }
-    let ptr = kernel_base
-        .checked_add(scratch_rva)?
-        .checked_add(MOD_BLOCK_OFFSET)?;
+    let ptr = unsafe {
+        crate::locate_scratch_region(
+            kernel_base,
+            MOD_BLOCK_OFFSET,
+            core::mem::size_of::<ModBlockState>(),
+        )
+    }?;
     // SAFETY: `ptr` lies in the permanently reserved writable scratch region page 0 tail.
     let st = unsafe { &*(ptr as *const ModBlockState) };
     let tag = MOD_BLOCK_MAGIC ^ crate::fast_fail_key() ^ kernel_base;
@@ -235,7 +206,7 @@ unsafe fn init_block_state(kernel_base: u64) -> Option<&'static ModBlockState> {
 }
 
 #[cfg(target_arch = "aarch64")]
-unsafe fn acquire_spin(lock: &AtomicU32) -> bool {
+pub(crate) unsafe fn acquire_spin(lock: &AtomicU32) -> bool {
     for _ in 0..100_000 {
         if lock
             .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
@@ -264,55 +235,46 @@ pub unsafe extern "C" fn rust_sys_module_load(regs: u64, orig_va: u64, saved_x18
         fn call_kernel(target: u64, saved_x18: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> i64;
     }
 
-    let (blocked, blocked_len) = unsafe { read_block_modules() };
-    if blocked_len == 0 {
-        return unsafe { call_kernel(orig_va, saved_x18, regs, 0, 0, 0) };
-    }
-
-    if !crate::fast_config_ready() {
-        return unsafe { call_kernel(orig_va, saved_x18, regs, 0, 0, 0) };
+    let call_orig = || unsafe { call_kernel(orig_va, saved_x18, regs, 0, 0, 0) };
+    let mut blocked = [0u8; BLOCK_MODULES_CAP];
+    let blocked_len =
+        unsafe { read_cstr_volatile(&raw const __block_modules as u64, &mut blocked) };
+    if blocked_len == 0 || !crate::fast_config_ready() {
+        return call_orig();
     }
     let Some(kernel_base) = crate::handshake::stub_kernel_base_from(crate::fast_stub_rva()) else {
-        return unsafe { call_kernel(orig_va, saved_x18, regs, 0, 0, 0) };
+        return call_orig();
     };
-
-    // Zero-oracle permission gate: only uid 0 with CAP_SYS_MODULE participates; every other
-    // process passes straight through to the stock syscall.
-    let Some(uid) = crate::handshake::current_uid() else {
-        return unsafe { call_kernel(orig_va, saved_x18, regs, 0, 0, 0) };
-    };
-    if uid != 0 {
-        return unsafe { call_kernel(orig_va, saved_x18, regs, 0, 0, 0) };
+    if crate::handshake::current_uid() != Some(0)
+        || current_cap_effective().is_none_or(|c| (c & CAP_SYS_MODULE) == 0)
+    {
+        return call_orig();
     }
-    let Some(cap_eff) = current_cap_effective() else {
-        return unsafe { call_kernel(orig_va, saved_x18, regs, 0, 0, 0) };
-    };
-    if (cap_eff & CAP_SYS_MODULE) == 0 {
-        return unsafe { call_kernel(orig_va, saved_x18, regs, 0, 0, 0) };
-    }
-
     let Some(mb_va) =
         crate::fast_sym_va(shared_abi::offsets::SymSlot::ModuleBlacklist, kernel_base)
     else {
-        return unsafe { call_kernel(orig_va, saved_x18, regs, 0, 0, 0) };
+        return call_orig();
     };
     if !is_kernel_ptr(mb_va) {
-        return unsafe { call_kernel(orig_va, saved_x18, regs, 0, 0, 0) };
+        return call_orig();
     }
-
     let Some(state) = (unsafe { init_block_state(kernel_base) }) else {
-        return unsafe { call_kernel(orig_va, saved_x18, regs, 0, 0, 0) };
+        return call_orig();
     };
-
     if !unsafe { acquire_spin(&state.lock) } {
-        return unsafe { call_kernel(orig_va, saved_x18, regs, 0, 0, 0) };
+        return call_orig();
     }
 
     let prev_active = state.active.load(Ordering::Relaxed);
     if prev_active == 0 {
         let orig = unsafe { core::ptr::read_volatile(mb_va as *const u64) };
         state.orig_ptr.store(orig, Ordering::Relaxed);
-        let (existing, existing_len) = unsafe { read_existing_cstr(orig) };
+        let mut existing = [0u8; 240];
+        let existing_len = if is_kernel_ptr(orig) {
+            unsafe { read_cstr_volatile(orig, &mut existing) }
+        } else {
+            0
+        };
         // SAFETY: `state.lock` is held, serializing all writes/reads of `state.buf`.
         let merged_buf = unsafe { &mut *state.buf.get() };
         let merged_len = merge_blacklist(

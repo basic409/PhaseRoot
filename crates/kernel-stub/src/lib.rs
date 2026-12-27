@@ -201,7 +201,7 @@ unsafe fn read_config_u64(at: usize) -> u64 {
 
 /// Zero-copy validity check of the inline config header.
 #[cfg(target_arch = "aarch64")]
-#[inline]
+#[inline(never)]
 pub(crate) fn fast_config_ready() -> bool {
     use shared_abi::config::{MAGIC, SIZE, VERSION};
     // SAFETY: offsets are fixed within the 512-byte static and aligned per field.
@@ -301,20 +301,11 @@ pub(crate) fn state_gates_closed_or_throttled(bypass_throttle: bool) -> bool {
     if !fast_config_ready() {
         return false;
     }
-    // SAFETY: offsets lie inside the 512-byte static and are aligned.
     let key = fast_fail_key();
-    let (scratch_rva, scratch_size) = fast_scratch();
-    let stub_rva = fast_stub_rva();
-    if scratch_rva == 0
-        || !scratch_rva.is_multiple_of(4096)
-        || scratch_size < protocol::State::SIZE as u64
-    {
-        return false;
-    }
-    let Some(base) = handshake::stub_kernel_base_from(stub_rva) else {
+    let Some(base) = handshake::stub_kernel_base_from(fast_stub_rva()) else {
         return false;
     };
-    let Some(ptr) = base.checked_add(scratch_rva) else {
+    let Some(ptr) = (unsafe { locate_scratch_region(base, 0, protocol::State::SIZE) }) else {
         return false;
     };
     // SAFETY: `ptr` is the page-aligned start of the permanently reserved writable tail region.
@@ -327,17 +318,7 @@ pub(crate) fn state_gates_closed_or_throttled(bypass_throttle: bool) -> bool {
         return false;
     }
     if st.allow_applied() && st.view_applied() && st.tree_applied() {
-        let ext_ok = if scratch_size >= SVE_EXT_OFFSET + protocol::SveRuntimeExt::SIZE as u64 {
-            match ptr.checked_add(SVE_EXT_OFFSET) {
-                Some(ext_ptr) => {
-                    // SAFETY: `ext_ptr` lies inside the permanently reserved writable tail region.
-                    unsafe { &*(ext_ptr as *const protocol::SveRuntimeExt) }.ext_applied()
-                }
-                None => false,
-            }
-        } else {
-            true
-        };
+        let ext_ok = unsafe { locate_sve_ext(base) }.is_none_or(|e| e.ext_applied());
         if ext_ok {
             return true;
         }
@@ -345,15 +326,7 @@ pub(crate) fn state_gates_closed_or_throttled(bypass_throttle: bool) -> bool {
     if bypass_throttle {
         return false;
     }
-    if scratch_size >= REPLAY_CTL_OFFSET + protocol::BootReplayCtl::SIZE as u64 {
-        let Some(ctl_ptr) = ptr.checked_add(REPLAY_CTL_OFFSET) else {
-            return false;
-        };
-        // SAFETY: `ctl_ptr` lies inside the permanently reserved writable tail region.
-        let ctl = unsafe { &*(ctl_ptr as *const protocol::BootReplayCtl) };
-        return ctl.is_throttled_or_busy(now);
-    }
-    false
+    unsafe { locate_replay_ctl(base) }.is_some_and(|ctl| ctl.is_throttled_or_busy(now))
 }
 
 /// Return value of `stub_hit` (two registers, `x0` / `x1` in AAPCS64).
@@ -491,15 +464,11 @@ const _: () = assert!(
 #[cfg(target_arch = "aarch64")]
 pub(crate) unsafe fn init_or_get_state(kernel_base: u64) -> Option<&'static protocol::State> {
     let key = fast_fail_key();
-    let (scratch_rva, scratch_size) = fast_scratch();
-    if key == 0
-        || scratch_rva == 0
-        || !scratch_rva.is_multiple_of(4096)
-        || scratch_size < protocol::State::SIZE as u64
-    {
+    if key == 0 {
         return None;
     }
-    let ptr = kernel_base.checked_add(scratch_rva)?;
+    let ptr = unsafe { locate_scratch_region(kernel_base, 0, protocol::State::SIZE) }?;
+    let (_, scratch_size) = fast_scratch();
     // SAFETY: `ptr` is page-aligned inside the permanently reserved writable tail region.
     unsafe {
         let st = ptr as *mut protocol::State;
@@ -538,32 +507,22 @@ pub(crate) unsafe fn init_or_get_state(kernel_base: u64) -> Option<&'static prot
             if still_stale {
                 (*st).magic.store(0, core::sync::atomic::Ordering::Release);
                 protocol::State::zero_except_init_lock(st);
-                if scratch_size >= REPLAY_CTL_OFFSET + protocol::BootReplayCtl::SIZE as u64 {
+                let clear_end = if scratch_size
+                    >= SVE_UID_EXT_OFFSET + protocol::SveUidExtTable::SIZE as u64
+                {
+                    SVE_UID_EXT_OFFSET + protocol::SveUidExtTable::SIZE as u64
+                } else if scratch_size >= KGSL_TABLE_OFFSET + protocol::KgslTable::SIZE as u64 {
+                    KGSL_TABLE_OFFSET + protocol::KgslTable::SIZE as u64
+                } else if scratch_size >= SVE_EXT_OFFSET + protocol::SveRuntimeExt::SIZE as u64 {
+                    SVE_EXT_OFFSET + protocol::SveRuntimeExt::SIZE as u64
+                } else {
+                    REPLAY_CTL_OFFSET
+                };
+                if clear_end > REPLAY_CTL_OFFSET {
                     core::ptr::write_bytes(
-                        (ptr + REPLAY_CTL_OFFSET) as *mut protocol::BootReplayCtl,
+                        (ptr + REPLAY_CTL_OFFSET) as *mut u8,
                         0,
-                        1,
-                    );
-                }
-                if scratch_size >= SVE_EXT_OFFSET + protocol::SveRuntimeExt::SIZE as u64 {
-                    core::ptr::write_bytes(
-                        (ptr + SVE_EXT_OFFSET) as *mut protocol::SveRuntimeExt,
-                        0,
-                        1,
-                    );
-                }
-                if scratch_size >= KGSL_TABLE_OFFSET + protocol::KgslTable::SIZE as u64 {
-                    core::ptr::write_bytes(
-                        (ptr + KGSL_TABLE_OFFSET) as *mut protocol::KgslTable,
-                        0,
-                        1,
-                    );
-                }
-                if scratch_size >= SVE_UID_EXT_OFFSET + protocol::SveUidExtTable::SIZE as u64 {
-                    core::ptr::write_bytes(
-                        (ptr + SVE_UID_EXT_OFFSET) as *mut protocol::SveUidExtTable,
-                        0,
-                        1,
+                        (clear_end - REPLAY_CTL_OFFSET) as usize,
                     );
                 }
                 (*st)
@@ -612,39 +571,47 @@ fn scratch_state(cfg: &PatchConfig, resume_pc: u64) -> Option<u64> {
     Some(st as *const protocol::State as u64)
 }
 
+/// Shared bounds-checked locator for scratch sub-regions at fixed offsets from `scratch_rva`.
+#[cfg(target_arch = "aarch64")]
+#[inline(never)]
+pub(crate) unsafe fn locate_scratch_region(
+    kernel_base: u64,
+    off: u64,
+    min_len: usize,
+) -> Option<u64> {
+    let (scratch_rva, scratch_size) = fast_scratch();
+    if scratch_rva == 0
+        || !scratch_rva.is_multiple_of(4096)
+        || scratch_size < off.saturating_add(min_len as u64)
+    {
+        return None;
+    }
+    kernel_base.checked_add(scratch_rva)?.checked_add(off)
+}
+
 /// Locate [`protocol::BootReplayCtl`] inside page 0 tail.
 #[cfg(target_arch = "aarch64")]
 pub(crate) unsafe fn locate_replay_ctl(
     kernel_base: u64,
 ) -> Option<&'static protocol::BootReplayCtl> {
-    let (scratch_rva, scratch_size) = fast_scratch();
-    if scratch_rva == 0
-        || !scratch_rva.is_multiple_of(4096)
-        || scratch_size < REPLAY_CTL_OFFSET + protocol::BootReplayCtl::SIZE as u64
-    {
-        return None;
-    }
-    let ctl_ptr = kernel_base
-        .checked_add(scratch_rva)?
-        .checked_add(REPLAY_CTL_OFFSET)?;
-    Some(unsafe { &*(ctl_ptr as *const protocol::BootReplayCtl) })
+    let ptr = unsafe {
+        locate_scratch_region(
+            kernel_base,
+            REPLAY_CTL_OFFSET,
+            protocol::BootReplayCtl::SIZE,
+        )
+    }?;
+    Some(unsafe { &*(ptr as *const protocol::BootReplayCtl) })
 }
 
 /// Locate [`protocol::SveRuntimeExt`] inside page 0 tail.
 #[cfg(target_arch = "aarch64")]
 #[inline(never)]
 pub(crate) unsafe fn locate_sve_ext(kernel_base: u64) -> Option<&'static protocol::SveRuntimeExt> {
-    let (scratch_rva, scratch_size) = fast_scratch();
-    if scratch_rva == 0
-        || !scratch_rva.is_multiple_of(4096)
-        || scratch_size < SVE_EXT_OFFSET + protocol::SveRuntimeExt::SIZE as u64
-    {
-        return None;
-    }
-    let ext_ptr = kernel_base
-        .checked_add(scratch_rva)?
-        .checked_add(SVE_EXT_OFFSET)?;
-    Some(unsafe { &*(ext_ptr as *const protocol::SveRuntimeExt) })
+    let ptr = unsafe {
+        locate_scratch_region(kernel_base, SVE_EXT_OFFSET, protocol::SveRuntimeExt::SIZE)
+    }?;
+    Some(unsafe { &*(ptr as *const protocol::SveRuntimeExt) })
 }
 
 /// Locate [`protocol::SveUidExtTable`] inside page 2 (returns `None` on small-scratch kernels).
@@ -653,17 +620,14 @@ pub(crate) unsafe fn locate_sve_ext(kernel_base: u64) -> Option<&'static protoco
 pub(crate) unsafe fn locate_sve_uid_ext(
     kernel_base: u64,
 ) -> Option<&'static protocol::SveUidExtTable> {
-    let (scratch_rva, scratch_size) = fast_scratch();
-    if scratch_rva == 0
-        || !scratch_rva.is_multiple_of(4096)
-        || scratch_size < SVE_UID_EXT_OFFSET + protocol::SveUidExtTable::SIZE as u64
-    {
-        return None;
-    }
-    let ext_ptr = kernel_base
-        .checked_add(scratch_rva)?
-        .checked_add(SVE_UID_EXT_OFFSET)?;
-    Some(unsafe { &*(ext_ptr as *const protocol::SveUidExtTable) })
+    let ptr = unsafe {
+        locate_scratch_region(
+            kernel_base,
+            SVE_UID_EXT_OFFSET,
+            protocol::SveUidExtTable::SIZE,
+        )
+    }?;
+    Some(unsafe { &*(ptr as *const protocol::SveUidExtTable) })
 }
 
 /// Read-only state locator for auxiliary hooks: verifies `kernel_base` recovered from
@@ -677,18 +641,11 @@ pub(crate) unsafe fn locate_sve_uid_ext(
 #[inline(never)]
 pub(crate) unsafe fn locate_live_state() -> Option<(&'static protocol::State, u64)> {
     let key = fast_fail_key();
-    let (scratch_rva, scratch_size) = fast_scratch();
-    if key == 0
-        || scratch_rva == 0
-        || !scratch_rva.is_multiple_of(4096)
-        || scratch_size < protocol::State::SIZE as u64
-    {
+    if key == 0 {
         return None;
     }
-    // `kernel_base = &__stub_slot - stub_rva`; shared with the stateless init.rc redirect, which
-    // must work before any handshake has initialized `State`.
     let kernel_base = handshake::stub_kernel_base_from(fast_stub_rva())?;
-    let state_ptr = kernel_base.checked_add(scratch_rva)?;
+    let state_ptr = unsafe { locate_scratch_region(kernel_base, 0, protocol::State::SIZE) }?;
     // SAFETY: `state_ptr` points to the permanently reserved writable tail region, aligned for `State`.
     let st = unsafe { &*(state_ptr as *const protocol::State) };
     if !st.is_initialized(key) || st.kernel_base() != kernel_base {

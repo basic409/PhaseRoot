@@ -894,7 +894,7 @@ fn tree_sync_tables(sve_enabled: bool, decoy_su: bool) -> &'static [(u32, &'stat
     }
 }
 
-fn sync_sve_kernel_ext(dir: &Path, session: &client::PhaseRootSession) {
+pub(crate) fn sync_sve_kernel_ext(dir: &Path, session: &client::PhaseRootSession) {
     let cfg = sve::load_config(dir);
     let enabled = sve::is_global_enabled(dir);
     let flags = cfg.kernel_feature_flags(enabled);
@@ -907,11 +907,35 @@ fn sync_sve_kernel_ext(dir: &Path, session: &client::PhaseRootSession) {
         }
         return;
     }
-    let _ = session.clear_hidden_pids();
+    let synced_path = dir.join("run").join("sve.synced.pids");
     if enabled && cfg.pid_clock_isolation {
-        for pid in sve::collect_protected_pids(dir) {
+        let prev: Vec<u32> = std::fs::read_to_string(&synced_path)
+            .ok()
+            .map(|s| {
+                s.lines()
+                    .filter_map(|l| l.trim().parse::<u32>().ok())
+                    .filter(|&p| p > 1)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let next = sve::collect_protected_pids(dir);
+        // Add-before-remove differential sync avoids leaving an unprotected window.
+        for &pid in &next {
             let _ = session.set_hide_pid(pid, true);
         }
+        for pid in prev {
+            if !next.contains(&pid) {
+                let _ = session.set_hide_pid(pid, false);
+            }
+        }
+        if let Some(parent) = synced_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let body: String = next.iter().map(|p| format!("{p}\n")).collect();
+        let _ = safe_fs::write_private_atomic(&synced_path, body.as_bytes());
+    } else {
+        let _ = session.clear_hidden_pids();
+        let _ = std::fs::remove_file(&synced_path);
     }
 }
 
@@ -1616,6 +1640,9 @@ fn cmd_sve(args: &[String]) -> CmdResult {
                 })
                 .map_err(|e| e.message())?
             };
+            if sve::is_global_enabled(&dir) {
+                sync_sve_kernel_ext(&dir, session);
+            }
             let mut privacy_ok = true;
             let mut privacy_error: Option<String> = None;
             if uid >= 10000 {
@@ -3002,6 +3029,12 @@ fn mod_inner(args: &[String]) -> CmdResult {
             let id = args.get(1).ok_or("expected: mod run <id> [--dir <base>]")?;
             let secrets = load_secrets(args)?;
             let (exit_code, out, err) = modules::run_module(&secrets, &dir, id)?;
+            let st_dir = state_dir(args);
+            if sve::is_global_enabled(&st_dir) {
+                if let Ok(sess) = client::PhaseRootSession::open(&secrets) {
+                    sync_sve_kernel_ext(&st_dir, &sess);
+                }
+            }
             if has_flag(args, "--json") {
                 println!(
                     "{{\"id\":\"{}\",\"exit_code\":{},\"pid\":{},\"stdout\":\"{}\",\"stderr\":\"{}\"}}",
@@ -3021,6 +3054,14 @@ fn mod_inner(args: &[String]) -> CmdResult {
                 .get(1)
                 .ok_or("expected: mod stop <id> [--dir <base>]")?;
             let stopped = modules::stop_module(&dir, id)?;
+            let st_dir = state_dir(args);
+            if sve::is_global_enabled(&st_dir) {
+                if let Ok(secrets) = load_secrets(args) {
+                    if let Ok(sess) = client::PhaseRootSession::open(&secrets) {
+                        sync_sve_kernel_ext(&st_dir, &sess);
+                    }
+                }
+            }
             println!("{{\"stopped\":{},\"id\":\"{id}\"}}", stopped);
             Ok(())
         }

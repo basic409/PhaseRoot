@@ -2,7 +2,11 @@
 package com.phaseroot.manager.util
 
 import com.phaseroot.manager.BuildConfig
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.io.InputStream
 import java.net.HttpURLConnection
+import java.net.URI
 import java.net.URL
 
 data class AppUpdateInfo(
@@ -60,6 +64,66 @@ object GitHubUpdateChecker {
     private fun isMirrorableUrl(url: String): Boolean =
         url.startsWith("https://github.com/") || url.startsWith("https://raw.githubusercontent.com/")
 
+    internal fun resolveHttpsRedirect(currentUrl: String, location: String?): String? {
+        val rawLocation = location?.trim().orEmpty()
+        if (rawLocation.isEmpty()) return null
+        val resolved = runCatching { URI(currentUrl).resolve(rawLocation).toString() }.getOrNull() ?: return null
+        return resolved.takeIf { it.startsWith("https://", ignoreCase = true) }
+    }
+
+    internal fun openHttpsConnection(
+        url: String,
+        connectTimeoutMs: Int,
+        readTimeoutMs: Int,
+        headers: Map<String, String> = emptyMap(),
+        maxRedirects: Int = 5,
+    ): HttpURLConnection {
+        var current = url.trim()
+        var redirects = 0
+        while (true) {
+            if (!current.startsWith("https://", ignoreCase = true)) {
+                throw IOException("仅允许 HTTPS 连接")
+            }
+            val conn = (URL(current).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                instanceFollowRedirects = false
+                connectTimeout = connectTimeoutMs
+                readTimeout = readTimeoutMs
+                headers.forEach { (k, v) -> setRequestProperty(k, v) }
+            }
+            val code = conn.responseCode
+            if (code in setOf(301, 302, 303, 307, 308)) {
+                val location = conn.getHeaderField("Location")
+                conn.disconnect()
+                if (redirects >= maxRedirects) {
+                    throw IOException("重定向次数过多")
+                }
+                val next = resolveHttpsRedirect(current, location)
+                    ?: throw IOException("拒绝非 HTTPS 或无效重定向")
+                current = next
+                redirects++
+                continue
+            }
+            return conn
+        }
+    }
+
+    internal fun readBoundedText(input: InputStream, maxBytes: Int): String {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0
+        while (true) {
+            val n = input.read(buf)
+            if (n <= 0) break
+            total += n
+            if (total > maxBytes) {
+                throw IOException("响应体积超过上限 (${maxBytes} B)")
+            }
+            out.write(buf, 0, n)
+        }
+        return out.toString(Charsets.UTF_8.name())
+    }
+
     fun checkLatestRelease(
         currentVersion: String = BuildConfig.VERSION_NAME,
         useMirror: Boolean = false,
@@ -86,17 +150,19 @@ object GitHubUpdateChecker {
         var conn: HttpURLConnection? = null
         var apiCode = -1
         try {
-            conn = (URL(RELEASES_API_URL).openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 7000
-                readTimeout = 7000
-                setRequestProperty("Accept", "application/vnd.github+json")
-                setRequestProperty("X-GitHub-Api-Version", "2022-11-28")
-                setRequestProperty("User-Agent", "PhaseRootManager/$currentVersion")
-            }
+            conn = openHttpsConnection(
+                url = RELEASES_API_URL,
+                connectTimeoutMs = 7000,
+                readTimeoutMs = 7000,
+                headers = mapOf(
+                    "Accept" to "application/vnd.github+json",
+                    "X-GitHub-Api-Version" to "2022-11-28",
+                    "User-Agent" to "PhaseRootManager/$currentVersion",
+                ),
+            )
             apiCode = conn.responseCode
             if (apiCode in 200..299) {
-                val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                val body = conn.inputStream.use { readBoundedText(it, MAX_METADATA_BYTES) }
                 val info = parseReleasesJson(body, currentVersion)
                 if (info != null) return UpdateCheckResult.Success(info)
             }
@@ -130,22 +196,25 @@ object GitHubUpdateChecker {
         return UpdateCheckResult.Error(hint)
     }
 
+    private const val MAX_METADATA_BYTES = 2 * 1024 * 1024
+
     private fun fetchAtom(url: String, currentVersion: String): UpdateCheckResult {
         var conn: HttpURLConnection? = null
         return try {
-            conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                instanceFollowRedirects = true
-                connectTimeout = 7000
-                readTimeout = 7000
-                setRequestProperty("Accept", "application/atom+xml, application/xml, text/xml")
-                setRequestProperty("User-Agent", "PhaseRootManager/$currentVersion")
-            }
+            conn = openHttpsConnection(
+                url = url,
+                connectTimeoutMs = 7000,
+                readTimeoutMs = 7000,
+                headers = mapOf(
+                    "Accept" to "application/atom+xml, application/xml, text/xml",
+                    "User-Agent" to "PhaseRootManager/$currentVersion",
+                ),
+            )
             val code = conn.responseCode
             if (code !in 200..299) {
                 return UpdateCheckResult.Error("HTTP $code")
             }
-            val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val body = conn.inputStream.use { readBoundedText(it, MAX_METADATA_BYTES) }
             val info = parseReleasesAtom(body, currentVersion)
             if (info != null) UpdateCheckResult.Success(info) else UpdateCheckResult.Error("未找到发布版本")
         } catch (t: Throwable) {
@@ -257,8 +326,9 @@ object GitHubUpdateChecker {
             val versionName = tag.removePrefix("v").removePrefix("V")
             val title = (obj["name"] as? String)?.trim().orEmpty().ifEmpty { tag }
             val notes = (obj["body"] as? String)?.trim().orEmpty()
-            val htmlUrl = (obj["html_url"] as? String)?.trim().orEmpty()
-                .ifEmpty { "https://github.com/basic409/PhaseRoot/releases/tag/$tag" }
+            val rawHtmlUrl = (obj["html_url"] as? String)?.trim().orEmpty()
+            val htmlUrl = rawHtmlUrl.takeIf { it.startsWith("https://", ignoreCase = true) }
+                ?: "https://github.com/basic409/PhaseRoot/releases/tag/$tag"
             var apkUrl: String? = null
             var apkSize = 0L
             val assets = obj["assets"] as? List<*>
@@ -267,7 +337,8 @@ object GitHubUpdateChecker {
                     val asset = a as? Map<*, *> ?: continue
                     val name = asset["name"] as? String ?: continue
                     if (name.endsWith(".apk", ignoreCase = true)) {
-                        apkUrl = (asset["browser_download_url"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+                        apkUrl = (asset["browser_download_url"] as? String)?.trim()
+                            ?.takeIf { it.startsWith("https://", ignoreCase = true) }
                         apkSize = (asset["size"] as? Number)?.toLong() ?: 0L
                         break
                     }

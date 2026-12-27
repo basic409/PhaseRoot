@@ -383,7 +383,7 @@ __stub_avc_denied:
     // x0=ssid, w1=tsid, w2=tclass, w3=requested, x4=driver, w5=xperm, w6=flags, x7=avd
     .globl __stub_avc_denied_v64
     .type  __stub_avc_denied_v64,%function
-    .p2align 4
+    .p2align 2
 __stub_avc_denied_v64:
     .inst  0xd503245f                  // bti c
     tbnz   w6, #0, __orig_avc_denied   // AVC_STRICT -> fast pass-through
@@ -405,7 +405,7 @@ __stub_avc_denied_v64:
     // x0=state, w1=ssid, w2=tsid, w3=tclass, w4=requested, x5=driver, w6=xperm, w7=flags, [sp]=avd
     .globl __stub_avc_denied_v61
     .type  __stub_avc_denied_v61,%function
-    .p2align 4
+    .p2align 2
 __stub_avc_denied_v61:
     .inst  0xd503245f                  // bti c
     tbnz   w7, #0, __orig_avc_denied   // AVC_STRICT -> fast pass-through
@@ -446,7 +446,7 @@ __stub_avc_denied_v61:
 
     .globl __orig_avc_denied
     .type  __orig_avc_denied,%function
-    .p2align 4
+    .p2align 2
 __orig_avc_denied:
     .inst  0xd503245f                  // bti c
     .inst  0xd503201f                  // nop
@@ -467,7 +467,7 @@ __cfi_allow_ids:
 
     .globl __stub_cfi_slowpath
     .type  __stub_cfi_slowpath,%function
-    .p2align 4
+    .p2align 2
 __stub_cfi_slowpath:
     .inst  0xd503245f                  // bti c
     adr    x9, __cfi_allow_ids
@@ -492,7 +492,7 @@ __stub_cfi_slowpath:
 
     .globl __orig_cfi_slowpath
     .type  __orig_cfi_slowpath,%function
-    .p2align 4
+    .p2align 2
 __orig_cfi_slowpath:
     .inst  0xd503245f                  // bti c
     .inst  0xd503201f                  // nop
@@ -504,76 +504,128 @@ __orig_cfi_slowpath:
     // Inputs: `x9` = `filename->name`, `w0` = `dfd`, `x11` = return address (`ret x11`, BTI-safe).
     // Output: `w14` = 1 to enter Rust, 0 to pass straight through to `__orig_*`.
     // Preserves `x0..x5` and `x30`.
+    //
+    // Fast-path rules:
+    // - Relative paths (`name[0] != '/'`, both `dfd >= 0` and `AT_FDCWD`) always enter Rust
+    //   so `dirfd`/`cwd` resolution catches every relative bypass.
+    // - Non-canonical absolute paths (`//`, `/.`, or >= 4096 B) always enter Rust.
+    // - Canonical absolute paths match only protected prefixes/suffixes; normal traffic
+    //   (`/data/user/*`, `/proc/self/status`, `/system/lib64/*`, `/apex/*`, etc.)
+    //   returns 0 with zero stack frame.
 .Lpath_prefilter:
     ldrb   w10, [x9]
     cbz    w10, .Lpf_no
     cmp    w10, #0x2f                  // '/'
-    b.eq   .Lpf_abs
-    // Relative path with a real dirfd (`dfd >= 0`) and leading digit -> likely `/proc/<pid>`
-    tbz    w0, #31, .Lpf_chk_digit
-    b      .Lpf_rel
-.Lpf_chk_digit:
-    sub    w12, w10, #0x30             // '0'
-    cmp    w12, #9
-    b.ls   .Lpf_yes
-.Lpf_rel:
-    ldrb   w12, [x9, #1]
-    cbz    w12, .Lpf_no
-    orr    w10, w10, w12, lsl #8
-    adr    x12, .Lpf_rel_tbl
-.Lpf_rel_loop:
-    ldrh   w13, [x12], #2
-    cbz    w13, .Lpf_no
-    cmp    w10, w13
-    b.eq   .Lpf_yes
-    b      .Lpf_rel_loop
-.Lpf_rel_tbl:
-    .byte '.', '/', '.', '.', '.', 'm', '.', 'p'
-    .byte 'a', 'd', 's', 'u', 's', 'y', 's', 'b'
-    .byte 'g', 'p', 'k', 'g', 'k', 'e', 'p', 'e'
-    .byte 'p', 'r', 'u', 's', 'm', 'i', 'm', 'e'
-    .byte 'd', 'a', 'd', 'e', 'v', 'e', 'o', 'd'
-    .short 0
-    .p2align 2
-.Lpf_abs:
-    mov    x10, x9
-    mov    w13, #4096
-.Lpf_skip_slash:
-    ldrb   w14, [x10], #1
-    cmp    w14, #0x2f
-    b.ne   .Lpf_slash_done
-    subs   w13, w13, #1
-    b.ne   .Lpf_skip_slash
-    b      .Lpf_yes
-.Lpf_slash_done:
-    cbz    w14, .Lpf_no
-    cmp    w14, #0x70                  // 'p' /product, /proc
-    b.eq   .Lpf_yes
-    cmp    w14, #0x64                  // 'd' /data, /debug_ramdisk
-    b.eq   .Lpf_yes
-    cmp    w14, #0x73                  // 's' /system, /sbin, /sys
-    b.eq   .Lpf_yes
-    cmp    w14, #0x76                  // 'v' /vendor
-    b.eq   .Lpf_yes
-    cmp    w14, #0x6f                  // 'o' /odm
-    b.eq   .Lpf_yes
-    cmp    w14, #0x6d                  // 'm' /metadata
-    b.eq   .Lpf_yes
-    cmp    w14, #0x2e                  // '.' /./ or /../
-    b.eq   .Lpf_yes
-    mov    w12, w14
+    b.ne   .Lpf_yes                    // Relative paths always enter Rust
+    add    x10, x9, #1
+    mov    w12, #0x2f
+    mov    w13, #1
+    mov    w15, #0x2f
 .Lpf_scan:
     ldrb   w14, [x10], #1
-    cbz    w14, .Lpf_no
-    cmp    w14, #0x2e
-    b.ne   .Lpf_not_dot
-    cmp    w12, #0x2e
+    cbz    w14, .Lpf_canon
+    cmp    w12, #0x2f
+    b.ne   2f
+    cmp    w14, #0x2f                  // "//"
     b.eq   .Lpf_yes
-.Lpf_not_dot:
-    subs   w13, w13, #1
+    cmp    w14, #0x2e                  // "/."
     b.eq   .Lpf_yes
+2:  lsl    w15, w15, #8
+    orr    w15, w15, w14
+    and    w15, w15, #0x00ffffff
     mov    w12, w14
-    b      .Lpf_scan
+    add    w13, w13, #1
+    cmp    w13, #4096
+    b.lo   .Lpf_scan
+    b      .Lpf_yes
+.Lpf_canon:
+    movz   w12, #0x7375
+    movk   w12, #0x002f, lsl #16       // "/su"
+    cmp    w15, w12
+    b.eq   .Lpf_yes
+    ldrb   w10, [x9, #1]
+    cmp    w10, #0x64                  // 'd' /data, /debug_ramdisk
+    b.eq   .Lpf_chk_d
+    cmp    w10, #0x70                  // 'p' /proc
+    b.eq   .Lpf_chk_p
+    cmp    w10, #0x73                  // 's' /su/, /sys/, /system/
+    b.eq   .Lpf_chk_s
+    cmp    w10, #0x6d                  // 'm' /metadata/v*
+    b.ne   .Lpf_no
+    cmp    w13, #11
+    b.lo   .Lpf_no
+    ldrb   w12, [x9, #10]
+    cmp    w12, #0x76
+    b.eq   .Lpf_yes
+    b      .Lpf_no
+.Lpf_chk_d:
+    cmp    w13, #7
+    b.lo   .Lpf_no
+    ldrb   w12, [x9, #2]
+    cmp    w12, #0x65                  // /debug_ramdisk
+    b.eq   .Lpf_yes
+    ldrb   w12, [x9, #5]
+    cmp    w12, #0x2f
+    b.ne   .Lpf_no
+    ldrb   w12, [x9, #6]
+    cmp    w12, #0x61                  // a (adb)
+    b.eq   .Lpf_yes
+    cmp    w12, #0x6c                  // l (local)
+    b.eq   .Lpf_yes
+    cmp    w12, #0x6d                  // m (misc)
+    b.eq   .Lpf_yes
+    cmp    w12, #0x73                  // s (system)
+    b.eq   .Lpf_yes
+    b      .Lpf_no
+.Lpf_chk_p:
+    cmp    w13, #7
+    b.lo   .Lpf_no
+    ldrb   w12, [x9, #5]
+    cmp    w12, #0x2f                  // /proc/
+    b.ne   .Lpf_no
+    ldrb   w12, [x9, #6]
+    sub    w14, w12, #0x30
+    cmp    w14, #9                     // /proc/<pid>
+    b.ls   .Lpf_yes
+    cmp    w12, #0x74                  // /proc/thread-self
+    b.eq   .Lpf_yes
+    cmp    w12, #0x73                  // /proc/self/
+    b.ne   .Lpf_no
+    cmp    w13, #12
+    b.lo   .Lpf_no
+    ldrb   w12, [x9, #11]
+    cmp    w12, #0x72                  // root
+    b.eq   .Lpf_yes
+    cmp    w12, #0x74                  // task
+    b.eq   .Lpf_yes
+    b      .Lpf_no
+.Lpf_chk_s:
+    cmp    w13, #5
+    b.lo   .Lpf_no
+    ldrb   w12, [x9, #2]
+    cmp    w12, #0x75                  // /su/
+    b.eq   .Lpf_yes
+    ldrb   w12, [x9, #4]
+    cmp    w12, #0x2f                  // /sys/
+    b.ne   1f
+    and    w15, w15, #0xff
+    cmp    w15, #0x79                  // gpubusy
+    b.eq   .Lpf_yes
+    cmp    w15, #0x6b                  // gpuclk
+    b.eq   .Lpf_yes
+    cmp    w15, #0x65                  // gpu_busy_percentage
+    b.eq   .Lpf_yes
+    b      .Lpf_no
+1:  cmp    w13, #12
+    b.lo   .Lpf_no
+    ldrb   w12, [x9, #8]
+    cmp    w12, #0x65                  // /system/e*.rc
+    b.ne   .Lpf_no
+    movz   w12, #0x7263
+    movk   w12, #0x002e, lsl #16       // ".rc"
+    cmp    w15, w12
+    b.eq   .Lpf_yes
+    b      .Lpf_no
 .Lpf_yes:
     mov    w14, #1
     ret    x11
@@ -584,7 +636,7 @@ __orig_cfi_slowpath:
     // `filename_lookup` entry hook: delegates path admission to `.Lpath_prefilter`.
     .globl __stub_filename_lookup
     .type  __stub_filename_lookup,%function
-    .p2align 4
+    .p2align 2
 __stub_filename_lookup:
     .inst  0xd503245f                  // bti c
     tbz    x1, #63, __orig_filename_lookup
@@ -628,7 +680,7 @@ __stub_filename_lookup:
     // `do_filp_open` entry hook: delegates path admission to `.Lpath_prefilter`.
     .globl __stub_do_filp_open
     .type  __stub_do_filp_open,%function
-    .p2align 4
+    .p2align 2
 __stub_do_filp_open:
     .inst  0xd503245f                  // bti c
     tbz    x1, #63, __orig_do_filp_open
@@ -672,7 +724,7 @@ __stub_do_filp_open:
     // normally so system-wide auditing is not silenced.
     .globl __stub_slow_avc_audit
     .type  __stub_slow_avc_audit,%function
-    .p2align 4
+    .p2align 2
 __stub_slow_avc_audit:
     .inst  0xd503245f                  // bti c
     mrs    x16, daif
@@ -685,27 +737,20 @@ __stub_slow_avc_audit:
     stp    x4, x5, [sp, #-16]!
     mov    x5, x18                     // saved_x18
     bl     rust_slow_avc_audit
-    cbnz   x0, .Lsav_quiet
+    mov    x17, x0
     ldp    x4, x5, [sp], #16
     ldp    x2, x3, [sp], #16
     ldp    x0, x1, [sp], #16
     ldp    x16, x18, [sp], #16
     ldp    x29, x30, [sp], #16
     msr    daif, x16
-    b      __orig_slow_avc_audit
-.Lsav_quiet:
-    ldp    x4, x5, [sp], #16
-    ldp    x2, x3, [sp], #16
-    ldp    x0, x1, [sp], #16
-    ldp    x16, x18, [sp], #16
-    ldp    x29, x30, [sp], #16
-    msr    daif, x16
+    cbz    x17, __orig_slow_avc_audit
     ret
     .size  __stub_slow_avc_audit, . - __stub_slow_avc_audit
 
     .globl __orig_slow_avc_audit
     .type  __orig_slow_avc_audit,%function
-    .p2align 4
+    .p2align 2
 __orig_slow_avc_audit:
     .inst  0xd503245f                  // bti c
     .inst  0xd503201f                  // nop
@@ -716,7 +761,7 @@ __orig_slow_avc_audit:
     // Stock replay trampoline templates: injector patches displaced[0..2] + `b <resume_rva>` offline
     .globl __orig_filename_lookup
     .type  __orig_filename_lookup,%function
-    .p2align 4
+    .p2align 2
 __orig_filename_lookup:
     .inst  0xd503245f                  // bti c
     .inst  0xd503201f                  // nop
@@ -726,7 +771,7 @@ __orig_filename_lookup:
 
     .globl __orig_do_filp_open
     .type  __orig_do_filp_open,%function
-    .p2align 4
+    .p2align 2
 __orig_do_filp_open:
     .inst  0xd503245f                  // bti c
     .inst  0xd503201f                  // nop
@@ -740,7 +785,7 @@ __orig_do_filp_open:
     // everything else tail-calls stock with zero stack cost.
     .globl __stub_vfs_ioctl
     .type  __stub_vfs_ioctl,%function
-    .p2align 4
+    .p2align 2
 __stub_vfs_ioctl:
     .inst  0xd503245f                  // bti c
     ubfx   w10, w1, #8, #8             // _IOC_TYPE(cmd)
@@ -800,7 +845,7 @@ __stub_vfs_ioctl:
 
     .globl __orig_vfs_ioctl
     .type  __orig_vfs_ioctl,%function
-    .p2align 4
+    .p2align 2
 __orig_vfs_ioctl:
     .inst  0xd503245f                  // bti c
     .inst  0xd503201f                  // nop
@@ -810,11 +855,11 @@ __orig_vfs_ioctl:
 
     // `__arm64_sys_clock_gettime` and `__arm64_sys_clock_getres` entry hooks:
     // skip all positive clocks, FD clocks, and self-process/thread CPU clocks (`pid == 0`)
-    // with zero stack frame. Dynamic cross-PID/TID CPU clocks enter Rust so both syscalls
-    // stay consistent with `/proc/<pid>` hiding. Uses `ret x11` (BTI-exempt).
+    // with zero stack frame. Dynamic cross-PID/TID CPU clocks share `.Lpid_enter` so both
+    // syscalls stay consistent with `/proc/<pid>` hiding. Uses `ret x11` (BTI-exempt).
     .globl __stub_clock_gettime
     .type  __stub_clock_gettime,%function
-    .p2align 4
+    .p2align 2
 __stub_clock_gettime:
     .inst  0xd503245f                  // bti c
     adr    x11, __orig_clock_gettime
@@ -823,7 +868,7 @@ __stub_clock_gettime:
 
     .globl __stub_clock_getres
     .type  __stub_clock_getres,%function
-    .p2align 4
+    .p2align 2
 __stub_clock_getres:
     .inst  0xd503245f                  // bti c
     adr    x11, __orig_clock_getres
@@ -836,34 +881,16 @@ __stub_clock_getres:
     mvn    w10, w9                     // ~which_clock
     lsr    w10, w10, #3                // target pid/tid
     cbz    w10, .Lclk_pass             // pid == 0 (self) -> pass through
-    mrs    x16, daif
-    msr    daifset, #2
-    stp    x29, x30, [sp, #-16]!
-    mov    x29, sp
-    stp    x16, x18, [sp, #-16]!
-    stp    x0, x1, [sp, #-16]!
-    stp    x11, xzr, [sp, #-16]!
-    mov    w0, w10
-    bl     rust_clock_gettime
-    cbnz   x0, .Lclk_deny
-    ldp    x11, xzr, [sp], #16
-    ldp    x0, x1, [sp], #16
-    ldp    x16, x18, [sp], #16
-    ldp    x29, x30, [sp], #16
-    msr    daif, x16
+    mov    w9, #0
+    mov    x12, #-22                   // -EINVAL
+    b      .Lpid_enter
 .Lclk_pass:
     ret    x11
-.Lclk_deny:
-    add    sp, sp, #32
-    ldp    x16, x18, [sp], #16
-    ldp    x29, x30, [sp], #16
-    msr    daif, x16
-    ret
     .size  __stub_clock_getres, . - __stub_clock_getres
 
     .globl __orig_clock_gettime
     .type  __orig_clock_gettime,%function
-    .p2align 4
+    .p2align 2
 __orig_clock_gettime:
     .inst  0xd503245f                  // bti c
     .inst  0xd503201f                  // nop
@@ -873,7 +900,7 @@ __orig_clock_gettime:
 
     .globl __orig_clock_getres
     .type  __orig_clock_getres,%function
-    .p2align 4
+    .p2align 2
 __orig_clock_getres:
     .inst  0xd503245f                  // bti c
     .inst  0xd503201f                  // nop
@@ -885,7 +912,7 @@ __orig_clock_getres:
     // and all codes outside [19, 48, 58, 67, 128]; Rust verifies OEM Parcel UTF-16 interface descriptor.
     .globl __stub_binder_transaction
     .type  __stub_binder_transaction,%function
-    .p2align 4
+    .p2align 2
 __stub_binder_transaction:
     .inst  0xd503245f                  // bti c
     cbnz   x3, __orig_binder_transaction
@@ -926,7 +953,7 @@ __stub_binder_transaction:
 
     .globl __orig_binder_transaction
     .type  __orig_binder_transaction,%function
-    .p2align 4
+    .p2align 2
 __orig_binder_transaction:
     .inst  0xd503245f                  // bti c
     .inst  0xd503201f                  // nop
@@ -939,7 +966,7 @@ __orig_binder_transaction:
     // and Rust gets `x0=regs, x1=orig_va, x2=saved_x18`.
     .globl __stub_init_module
     .type  __stub_init_module,%function
-    .p2align 4
+    .p2align 2
 __stub_init_module:
     .inst  0xd503245f                  // bti c
     adr    x1, __orig_init_module
@@ -948,7 +975,7 @@ __stub_init_module:
 
     .globl __stub_finit_module
     .type  __stub_finit_module,%function
-    .p2align 4
+    .p2align 2
 __stub_finit_module:
     .inst  0xd503245f                  // bti c
     adr    x1, __orig_finit_module
@@ -968,7 +995,7 @@ __stub_finit_module:
 
     .globl __orig_init_module
     .type  __orig_init_module,%function
-    .p2align 4
+    .p2align 2
 __orig_init_module:
     .inst  0xd503245f                  // bti c
     .inst  0xd503201f                  // nop
@@ -978,12 +1005,170 @@ __orig_init_module:
 
     .globl __orig_finit_module
     .type  __orig_finit_module,%function
-    .p2align 4
+    .p2align 2
 __orig_finit_module:
     .inst  0xd503245f                  // bti c
     .inst  0xd503201f                  // nop
     .inst  0xd503201f                  // nop
     .inst  0x14000000                  // b .
     .size  __orig_finit_module, . - __orig_finit_module
+
+    // Shared cross-PID syscall hiding hooks (returns `-ESRCH` = -3 for protected PIDs/TIDs
+    // queried by active SVE subjects, keeping all channels consistent with `/proc/<pid>`).
+    .globl __stub_pid_kill
+    .type  __stub_pid_kill,%function
+    .p2align 2
+__stub_pid_kill:
+    .inst  0xd503245f                  // bti c
+    adr    x11, __orig_pid_kill
+    b      .Lpid_common
+    .size  __stub_pid_kill, . - __stub_pid_kill
+
+    .globl __stub_pid_pidfd_open
+    .type  __stub_pid_pidfd_open,%function
+    .p2align 2
+__stub_pid_pidfd_open:
+    .inst  0xd503245f                  // bti c
+    adr    x11, __orig_pid_pidfd_open
+    b      .Lpid_common
+    .size  __stub_pid_pidfd_open, . - __stub_pid_pidfd_open
+
+    .globl __stub_pid_getpgid
+    .type  __stub_pid_getpgid,%function
+    .p2align 2
+__stub_pid_getpgid:
+    .inst  0xd503245f                  // bti c
+    adr    x11, __orig_pid_getpgid
+    b      .Lpid_common
+    .size  __stub_pid_getpgid, . - __stub_pid_getpgid
+
+    .globl __stub_pid_getsid
+    .type  __stub_pid_getsid,%function
+    .p2align 2
+__stub_pid_getsid:
+    .inst  0xd503245f                  // bti c
+    adr    x11, __orig_pid_getsid
+    b      .Lpid_common
+    .size  __stub_pid_getsid, . - __stub_pid_getsid
+
+    .globl __stub_pid_sched_aff
+    .type  __stub_pid_sched_aff,%function
+    .p2align 2
+__stub_pid_sched_aff:
+    .inst  0xd503245f                  // bti c
+    adr    x11, __orig_pid_sched_aff
+.Lpid_common:
+    ldr    w10, [x0]                   // regs->regs[0] = pid
+    mov    w9, #0
+    mov    x12, #-3                    // -ESRCH
+    tbnz   w10, #31, .Lpid_pass        // negative pid -> pass through
+    cmp    w10, #1
+    b.ls   .Lpid_pass                  // pid <= 1 -> pass through
+.Lpid_enter:
+    mrs    x16, daif
+    msr    daifset, #2
+    stp    x29, x30, [sp, #-16]!
+    mov    x29, sp
+    stp    x16, x18, [sp, #-16]!
+    stp    x0, x1, [sp, #-16]!
+    stp    x11, xzr, [sp, #-16]!
+    mov    w0, w10
+    mov    w1, w9
+    mov    x2, x12
+    bl     rust_pid_check
+    cbnz   x0, .Lpid_deny
+    ldp    x11, xzr, [sp], #16
+    ldp    x0, x1, [sp], #16
+    ldp    x16, x18, [sp], #16
+    ldp    x29, x30, [sp], #16
+    msr    daif, x16
+.Lpid_pass:
+    ret    x11
+.Lpid_deny:
+    add    sp, sp, #32
+    ldp    x16, x18, [sp], #16
+    ldp    x29, x30, [sp], #16
+    msr    daif, x16
+    ret
+    .size  __stub_pid_sched_aff, . - __stub_pid_sched_aff
+
+    .globl __stub_pid_tgkill
+    .type  __stub_pid_tgkill,%function
+    .p2align 2
+__stub_pid_tgkill:
+    .inst  0xd503245f                  // bti c
+    adr    x11, __orig_pid_tgkill
+    ldr    w10, [x0]                   // tgid
+    ldr    w9, [x0, #8]                // tid
+    mov    x12, #-3                    // -ESRCH
+    tbnz   w10, #31, .Ltgk_chk_tid
+    cmp    w10, #1
+    b.hi   .Lpid_enter
+.Ltgk_chk_tid:
+    tbnz   w9, #31, .Lpid_pass
+    cmp    w9, #1
+    b.hi   .Lpid_enter
+    ret    x11
+    .size  __stub_pid_tgkill, . - __stub_pid_tgkill
+
+    .globl __orig_pid_kill
+    .type  __orig_pid_kill,%function
+    .p2align 2
+__orig_pid_kill:
+    .inst  0xd503245f                  // bti c
+    .inst  0xd503201f                  // nop
+    .inst  0xd503201f                  // nop
+    .inst  0x14000000                  // b .
+    .size  __orig_pid_kill, . - __orig_pid_kill
+
+    .globl __orig_pid_tgkill
+    .type  __orig_pid_tgkill,%function
+    .p2align 2
+__orig_pid_tgkill:
+    .inst  0xd503245f                  // bti c
+    .inst  0xd503201f                  // nop
+    .inst  0xd503201f                  // nop
+    .inst  0x14000000                  // b .
+    .size  __orig_pid_tgkill, . - __orig_pid_tgkill
+
+    .globl __orig_pid_pidfd_open
+    .type  __orig_pid_pidfd_open,%function
+    .p2align 2
+__orig_pid_pidfd_open:
+    .inst  0xd503245f                  // bti c
+    .inst  0xd503201f                  // nop
+    .inst  0xd503201f                  // nop
+    .inst  0x14000000                  // b .
+    .size  __orig_pid_pidfd_open, . - __orig_pid_pidfd_open
+
+    .globl __orig_pid_getpgid
+    .type  __orig_pid_getpgid,%function
+    .p2align 2
+__orig_pid_getpgid:
+    .inst  0xd503245f                  // bti c
+    .inst  0xd503201f                  // nop
+    .inst  0xd503201f                  // nop
+    .inst  0x14000000                  // b .
+    .size  __orig_pid_getpgid, . - __orig_pid_getpgid
+
+    .globl __orig_pid_getsid
+    .type  __orig_pid_getsid,%function
+    .p2align 2
+__orig_pid_getsid:
+    .inst  0xd503245f                  // bti c
+    .inst  0xd503201f                  // nop
+    .inst  0xd503201f                  // nop
+    .inst  0x14000000                  // b .
+    .size  __orig_pid_getsid, . - __orig_pid_getsid
+
+    .globl __orig_pid_sched_aff
+    .type  __orig_pid_sched_aff,%function
+    .p2align 2
+__orig_pid_sched_aff:
+    .inst  0xd503245f                  // bti c
+    .inst  0xd503201f                  // nop
+    .inst  0xd503201f                  // nop
+    .inst  0x14000000                  // b .
+    .size  __orig_pid_sched_aff, . - __orig_pid_sched_aff
 "#
 );

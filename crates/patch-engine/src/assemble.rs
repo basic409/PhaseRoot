@@ -191,6 +191,8 @@ pub fn assemble(
         (SymSlot::FilePath, "file_path"),
         (SymSlot::FgetRaw, "fget_raw"),
         (SymSlot::Fput, "fput"),
+        (SymSlot::DPath, "d_path"),
+        (SymSlot::PathPut, "path_put"),
     ];
     for (slot, name) in SYM_NAMES {
         let v = resolve_core_symbol(ks, name).unwrap_or(0);

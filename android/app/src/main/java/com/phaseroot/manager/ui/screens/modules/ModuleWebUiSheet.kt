@@ -296,7 +296,7 @@ fun ModuleWebUiOverlay(
 
                                             @JavascriptInterface
                                             fun exec(cmd: String, @Suppress("UNUSED_PARAMETER") options: String, callback: String) {
-                                                if (callback.isBlank() || callback.length > 128) return
+                                                if (!WEBUI_CALLBACK_RE.matches(callback)) return
                                                 scope.launch(Dispatchers.IO) {
                                                     val urlDeferred = CompletableDeferred<String?>()
                                                     post { urlDeferred.complete(webView.url) }
@@ -469,6 +469,7 @@ fun ModuleWebUiOverlay(
         }
 
 private val ICON_PKG_RE = Regex("^[A-Za-z0-9_.]+$")
+internal val WEBUI_CALLBACK_RE = Regex("^[A-Za-z0-9_$]{1,128}$")
 private val iconCache = LruCache<String, ByteArray>(128)
 
 private fun renderAppIconPng(context: android.content.Context, pkg: String): ByteArray? {

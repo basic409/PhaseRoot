@@ -68,8 +68,8 @@ pub const SVE_HIDE_PIDS_FILE: &str = "sve.hide.pids";
 /// Cold-boot kernel replay file for SVE extension feature flags (`#pr-table v1\n<flags>\n`).
 pub const SVE_EXT_FILE: &str = "sve.ext";
 
-/// Maximum protected PID/TID slots (mirrored with `kernel-stub::protocol::HIDDEN_PID_SLOTS`).
-pub const MAX_HIDDEN_PID_SLOTS: usize = 56;
+/// Maximum protected PID/TID slots (mirrored with `kernel-stub::protocol::HIDDEN_PID_SLOTS + HIDDEN_PID_EXT_SLOTS`).
+pub const MAX_HIDDEN_PID_SLOTS: usize = 181;
 
 /// Kernel feature bitmask values (mirrored with `kernel-stub::protocol::SVE_FEAT_*`).
 pub const FEAT_KGSL: u32 = 1 << 0;
@@ -261,6 +261,31 @@ pub fn collect_protected_pids(state_dir: &Path) -> Vec<u32> {
     }
     for pid in load_manual_hide_pids(state_dir) {
         push_live_pid(&mut out, pid);
+    }
+    #[cfg(unix)]
+    {
+        let self_pid = std::process::id();
+        if let Ok(entries) = std::fs::read_dir("/proc") {
+            for entry in entries.flatten() {
+                if out.len() >= MAX_HIDDEN_PID_SLOTS {
+                    break;
+                }
+                let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+                    continue;
+                };
+                if pid <= 1 || pid == self_pid || out.contains(&pid) {
+                    continue;
+                }
+                if let Ok(target) = std::fs::read_link(entry.path().join("exe")) {
+                    let s = target.to_string_lossy();
+                    if s.starts_with("/data/adb/phaseroot/")
+                        || s.starts_with("/data/local/tmp/.pr_")
+                    {
+                        push_live_pid(&mut out, pid);
+                    }
+                }
+            }
+        }
     }
     let mains = out.clone();
     for pid in mains {

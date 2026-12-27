@@ -62,4 +62,13 @@ class ModuleWebUiSecurityTest {
         assertTrue(shouldBlockWebUiMultiTouch(android.view.MotionEvent.ACTION_MOVE, 2))
         assertTrue(shouldBlockWebUiMultiTouch(android.view.MotionEvent.ACTION_POINTER_UP, 2))
     }
+
+    @Test
+    fun callbackRegexAllowsIdentifiersAndRejectsInjection() {
+        assertTrue(WEBUI_CALLBACK_RE.matches("cb_123\$ok"))
+        assertFalse(WEBUI_CALLBACK_RE.matches(""))
+        assertFalse(WEBUI_CALLBACK_RE.matches("a".repeat(129)))
+        assertFalse(WEBUI_CALLBACK_RE.matches("cb;alert(1)"))
+        assertFalse(WEBUI_CALLBACK_RE.matches("cb\"test"))
+    }
 }

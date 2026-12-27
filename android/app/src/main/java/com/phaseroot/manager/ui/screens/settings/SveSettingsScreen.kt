@@ -254,13 +254,13 @@ fun SveSettingsScreen(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "VFS 与 dirfd 拦截",
+                                    text = "VFS / dirfd 规范化拦截",
                                     style = MaterialTheme.typography.titleSmall,
                                     color = colors.textPrimary,
                                 )
                                 Spacer(modifier = Modifier.height(2.dp))
                                 Text(
-                                    text = "归一化绝对路径、dirfd 相对路径与 /proc/*/root 别名",
+                                    text = "零栈规范化预过滤、dirfd 相对路径与 /proc/*/root 别名",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = colors.textSecondary,
                                 )
@@ -284,7 +284,7 @@ fun SveSettingsScreen(
                         Spacer(modifier = Modifier.height(12.dp))
                         SveToggleRow(
                             title = "KGSL 隔离",
-                            subtitle = "vfs_ioctl 精确命令校验与 sysfs 负载节点限制",
+                            subtitle = "vfs_ioctl O(1) f_op 校验与 sysfs 负载节点限制",
                             checked = status.kgslIsolation,
                             isBusy = isBusy,
                             onCheckedChange = onToggleKgslIsolation,
@@ -293,8 +293,8 @@ fun SveSettingsScreen(
                         HorizontalDivider(color = colors.outlineSubtle, thickness = 1.dp)
                         Spacer(modifier = Modifier.height(12.dp))
                         SveToggleRow(
-                            title = "PID 时钟一致",
-                            subtitle = "同步约束 /proc/<pid> 与 clock_gettime / getres（受保护 ${status.hiddenPidCount}）",
+                            title = "PID 时钟与进程信号一致",
+                            subtitle = "同步约束 /proc/<pid>、clock_* 与 kill/tgkill/pidfd/sched 等跨进程探针（受保护 ${status.hiddenPidCount}）",
                             checked = status.pidClockIsolation,
                             isBusy = isBusy,
                             onCheckedChange = onTogglePidClockIsolation,

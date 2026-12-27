@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
 package com.phaseroot.manager.util
 
+import java.io.ByteArrayInputStream
+import java.io.IOException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -107,5 +110,54 @@ class GitHubUpdateCheckerTest {
             mirrorFirst,
         )
         assertEquals(listOf("https://example.com/a.apk"), GitHubUpdateChecker.candidateUrls("https://example.com/a.apk", useMirror = true))
+    }
+
+    @Test
+    fun resolveHttpsRedirect_allows_https_and_rejects_downgrade() {
+        assertEquals(
+            "https://objects.githubusercontent.com/pkg.apk",
+            GitHubUpdateChecker.resolveHttpsRedirect(
+                "https://github.com/a/b/releases/download/v1/pkg.apk",
+                "https://objects.githubusercontent.com/pkg.apk",
+            ),
+        )
+        assertEquals(
+            "https://github.com/a/b/next.apk",
+            GitHubUpdateChecker.resolveHttpsRedirect(
+                "https://github.com/a/b/releases/download/v1/pkg.apk",
+                "/a/b/next.apk",
+            ),
+        )
+        assertNull(
+            GitHubUpdateChecker.resolveHttpsRedirect(
+                "https://github.com/a/b/pkg.apk",
+                "http://insecure.example.com/pkg.apk",
+            ),
+        )
+        assertNull(GitHubUpdateChecker.resolveHttpsRedirect("https://github.com/a", ""))
+    }
+
+    @Test
+    fun readBoundedText_enforces_size_limit() {
+        assertEquals("hello", GitHubUpdateChecker.readBoundedText(ByteArrayInputStream("hello".toByteArray()), 16))
+        var threw = false
+        try {
+            GitHubUpdateChecker.readBoundedText(ByteArrayInputStream(ByteArray(32)), 16)
+        } catch (_: IOException) {
+            threw = true
+        }
+        assertTrue(threw)
+    }
+
+    @Test
+    fun verifyApkMetadata_checks_package_version_and_signer() {
+        val sigA = setOf("aabbcc")
+        val sigB = setOf("ddeeff")
+        assertNull(AppUpdateManager.verifyApkMetadata("com.phaseroot.manager", "com.phaseroot.manager", 20L, 21L, sigA, sigA))
+        assertNull(AppUpdateManager.verifyApkMetadata("com.phaseroot.manager", "com.phaseroot.manager", 20L, 20L, sigA, sigA))
+        assertNotNull(AppUpdateManager.verifyApkMetadata("com.phaseroot.manager", "com.evil.manager", 20L, 21L, sigA, sigA))
+        assertNotNull(AppUpdateManager.verifyApkMetadata("com.phaseroot.manager", "com.phaseroot.manager", 20L, 19L, sigA, sigA))
+        assertNotNull(AppUpdateManager.verifyApkMetadata("com.phaseroot.manager", "com.phaseroot.manager", 20L, 21L, sigA, sigB))
+        assertNotNull(AppUpdateManager.verifyApkMetadata("com.phaseroot.manager", "com.phaseroot.manager", 20L, 21L, emptySet(), emptySet()))
     }
 }

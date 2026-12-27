@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 package com.phaseroot.manager.ui.components
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -11,7 +12,9 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -20,6 +23,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -29,6 +33,8 @@ import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.em
+import androidx.compose.ui.unit.sp
 import com.phaseroot.manager.ui.theme.PhaseRootMonoStyle
 import com.phaseroot.manager.ui.theme.PhaseRootThemeTokens
 
@@ -209,9 +215,8 @@ internal fun markdownInlineToPlainText(raw: String): String =
 internal fun parseInlineMarkdown(
     text: String,
     textColor: Color,
-    secondaryColor: Color,
     accentColor: Color,
-    codeBgColor: Color,
+    codeColor: Color,
 ): AnnotatedString {
     val specs = parseInlineMarkdownSpecs(text)
     return buildAnnotatedString {
@@ -222,11 +227,12 @@ internal fun parseInlineMarkdown(
             if (end > start) {
                 val color = when {
                     spec.link -> accentColor
-                    spec.code -> textColor
+                    spec.code -> codeColor
                     else -> textColor
                 }
                 val weight = when {
                     spec.bold || spec.link -> FontWeight.SemiBold
+                    spec.code -> FontWeight.Medium
                     else -> null
                 }
                 val decoration = if (spec.strike) TextDecoration.LineThrough else null
@@ -236,8 +242,9 @@ internal fun parseInlineMarkdown(
                         fontWeight = weight,
                         fontStyle = if (spec.italic) FontStyle.Italic else null,
                         fontFamily = if (spec.code) FontFamily.Monospace else null,
+                        fontSize = if (spec.code) 0.92.em else androidx.compose.ui.unit.TextUnit.Unspecified,
+                        letterSpacing = if (spec.code) (-0.15).sp else androidx.compose.ui.unit.TextUnit.Unspecified,
                         textDecoration = decoration,
-                        background = if (spec.code) codeBgColor else Color.Unspecified,
                     ),
                     start,
                     end,
@@ -353,13 +360,14 @@ fun MarkdownText(
     val resolvedText = textColor ?: colors.textPrimary
     val resolvedSecondary = secondaryColor ?: colors.textSecondary
     val resolvedAccent = accentColor ?: colors.statusActive
-    val codeBg = colors.surface1
+    val resolvedCodeColor = if (colors.isDark) Color(0xFF86EFAC) else Color(0xFF166534)
+    val bodyStyle = MaterialTheme.typography.bodySmall.copy(lineHeight = 20.sp)
     val blocks = remember(markdown) { parseMarkdownBlocks(markdown.trim()) }
 
     if (blocks.isEmpty()) {
         Text(
             text = "该版本未附带更新说明，可前往发布页查看。",
-            style = MaterialTheme.typography.bodySmall,
+            style = bodyStyle,
             color = resolvedSecondary,
             modifier = modifier,
         )
@@ -368,51 +376,95 @@ fun MarkdownText(
 
     Column(
         modifier = modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        for (block in blocks) {
+        blocks.forEachIndexed { index, block ->
             when (block) {
                 is MarkdownBlock.Heading -> {
-                    val style = when (block.level) {
-                        1, 2 -> MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
-                        3 -> MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
-                        else -> MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold)
+                    val topSpace = when {
+                        index == 0 -> 0.dp
+                        block.level <= 2 -> 6.dp
+                        else -> 4.dp
                     }
-                    Text(
-                        text = parseInlineMarkdown(
-                            block.text,
-                            textColor = resolvedText,
-                            secondaryColor = resolvedSecondary,
-                            accentColor = resolvedAccent,
-                            codeBgColor = codeBg,
-                        ),
-                        style = style,
-                        color = resolvedText,
-                    )
+                    when (block.level) {
+                        1 -> {
+                            Text(
+                                text = parseInlineMarkdown(
+                                    block.text,
+                                    textColor = resolvedText,
+                                    accentColor = resolvedAccent,
+                                    codeColor = resolvedCodeColor,
+                                ),
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = resolvedText,
+                                modifier = Modifier.padding(top = topSpace),
+                            )
+                        }
+                        2 -> {
+                            Text(
+                                text = parseInlineMarkdown(
+                                    block.text,
+                                    textColor = resolvedText,
+                                    accentColor = resolvedAccent,
+                                    codeColor = resolvedCodeColor,
+                                ),
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = resolvedText,
+                                modifier = Modifier.padding(top = topSpace),
+                            )
+                        }
+                        else -> {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = topSpace),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(7.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .width(3.dp)
+                                        .height(13.dp)
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(resolvedAccent.copy(alpha = 0.85f)),
+                                )
+                                Text(
+                                    text = parseInlineMarkdown(
+                                        block.text,
+                                        textColor = resolvedText,
+                                        accentColor = resolvedAccent,
+                                        codeColor = resolvedCodeColor,
+                                    ),
+                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                    color = resolvedText,
+                                )
+                            }
+                        }
+                    }
                 }
                 is MarkdownBlock.BulletItem -> {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(start = (block.indent / 2 * 10).coerceAtMost(30).dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            .padding(start = (block.indent / 2 * 12).coerceAtMost(28).dp),
+                        horizontalArrangement = Arrangement.spacedBy(9.dp),
                         verticalAlignment = Alignment.Top,
                     ) {
-                        Text(
-                            text = "•",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = resolvedAccent,
-                            modifier = Modifier.padding(top = 1.dp),
+                        Box(
+                            modifier = Modifier
+                                .padding(top = 8.dp)
+                                .size(4.5.dp)
+                                .clip(CircleShape)
+                                .background(resolvedAccent.copy(alpha = 0.78f)),
                         )
                         Text(
                             text = parseInlineMarkdown(
                                 block.text,
                                 textColor = resolvedText,
-                                secondaryColor = resolvedSecondary,
                                 accentColor = resolvedAccent,
-                                codeBgColor = codeBg,
+                                codeColor = resolvedCodeColor,
                             ),
-                            style = MaterialTheme.typography.bodySmall,
+                            style = bodyStyle,
                             color = resolvedText,
                             modifier = Modifier.weight(1f),
                         )
@@ -426,18 +478,17 @@ fun MarkdownText(
                     ) {
                         Text(
                             text = "${block.number}.",
-                            style = PhaseRootMonoStyle,
+                            style = PhaseRootMonoStyle.copy(lineHeight = 20.sp),
                             color = resolvedSecondary,
                         )
                         Text(
                             text = parseInlineMarkdown(
                                 block.text,
                                 textColor = resolvedText,
-                                secondaryColor = resolvedSecondary,
                                 accentColor = resolvedAccent,
-                                codeBgColor = codeBg,
+                                codeColor = resolvedCodeColor,
                             ),
-                            style = MaterialTheme.typography.bodySmall,
+                            style = bodyStyle,
                             color = resolvedText,
                             modifier = Modifier.weight(1f),
                         )
@@ -460,11 +511,10 @@ fun MarkdownText(
                             text = parseInlineMarkdown(
                                 block.text,
                                 textColor = resolvedSecondary,
-                                secondaryColor = resolvedSecondary,
                                 accentColor = resolvedAccent,
-                                codeBgColor = codeBg,
+                                codeColor = resolvedCodeColor,
                             ),
-                            style = MaterialTheme.typography.bodySmall,
+                            style = bodyStyle,
                             color = resolvedSecondary,
                             modifier = Modifier.weight(1f),
                         )
@@ -472,10 +522,11 @@ fun MarkdownText(
                 }
                 is MarkdownBlock.CodeBlock -> {
                     Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = colors.surface1,
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (colors.isDark) colors.surface0 else colors.surface2.copy(alpha = 0.65f),
                         tonalElevation = 0.dp,
                         shadowElevation = 0.dp,
+                        border = BorderStroke(1.dp, colors.outlineSubtle),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Text(
@@ -494,11 +545,10 @@ fun MarkdownText(
                         text = parseInlineMarkdown(
                             block.text,
                             textColor = resolvedText,
-                            secondaryColor = resolvedSecondary,
                             accentColor = resolvedAccent,
-                            codeBgColor = codeBg,
+                            codeColor = resolvedCodeColor,
                         ),
-                        style = MaterialTheme.typography.bodySmall,
+                        style = bodyStyle,
                         color = resolvedText,
                     )
                 }

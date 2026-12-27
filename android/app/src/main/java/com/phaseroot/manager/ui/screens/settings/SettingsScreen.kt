@@ -74,10 +74,10 @@ import com.phaseroot.manager.data.bridge.ClientEnrollmentKey
 import com.phaseroot.manager.data.model.ThemeMode
 import com.phaseroot.manager.ui.components.AntCard
 import com.phaseroot.manager.ui.components.AntDivider
-import com.phaseroot.manager.ui.components.MarkdownText
+import com.phaseroot.manager.ui.components.AppUpdateActionFooter
 import com.phaseroot.manager.ui.components.PhaseRootMark
 import com.phaseroot.manager.ui.components.PhaseRootSegmentedControl
-import com.phaseroot.manager.util.AppUpdatePhase
+import com.phaseroot.manager.ui.components.ReleaseNotesPanel
 import com.phaseroot.manager.util.GitHubUpdateChecker
 import com.phaseroot.manager.ui.components.PhaseRootSnackbarHost
 import com.phaseroot.manager.ui.components.PhaseRootSwitch
@@ -562,157 +562,22 @@ fun SettingsScreen(
                             }
                         }
                         state.updateCheckResult?.takeIf { it.hasUpdate }?.let { info ->
-                            val dl = state.updateDownload
-                            val isDownloading = dl.phase == AppUpdatePhase.DOWNLOADING
-                            val isReadyToInstall = dl.phase == AppUpdatePhase.READY_TO_INSTALL
                             Spacer(modifier = Modifier.height(12.dp))
-                            Surface(
-                                shape = RoundedCornerShape(14.dp),
-                                color = colors.surface2,
-                                tonalElevation = 0.dp,
-                                shadowElevation = 0.dp,
-                                border = null,
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Column(
-                                    modifier = Modifier.padding(12.dp),
-                                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    Text(
-                                        text = "${info.tagName} 更新日志",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = colors.statusActive,
-                                    )
-                                    MarkdownText(
-                                        markdown = info.releaseNotes,
-                                        modifier = Modifier.fillMaxWidth(),
-                                    )
-                                }
-                            }
-                            if (isDownloading) {
-                                val pct = dl.progress?.let { (it * 100f).toInt().coerceIn(0, 100) }
-                                val progressLabel = if (pct != null) {
-                                    "正在下载 $pct% · ${formatSettingsBytes(dl.downloadedBytes)} / ${formatSettingsBytes(dl.totalBytes)}"
-                                } else {
-                                    "正在下载 · ${formatSettingsBytes(dl.downloadedBytes)}"
-                                }
-                                Spacer(modifier = Modifier.height(10.dp))
-                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Text(
-                                        text = progressLabel,
-                                        style = PhaseRootMonoStyle,
-                                        color = colors.textSecondary,
-                                    )
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .height(6.dp)
-                                            .clip(RoundedCornerShape(999.dp))
-                                            .background(colors.surface1),
-                                    ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .fillMaxWidth(dl.progress ?: 0.25f)
-                                                .height(6.dp)
-                                                .clip(RoundedCornerShape(999.dp))
-                                                .background(colors.statusActive),
-                                        )
-                                    }
-                                }
-                            }
-                            if (dl.phase == AppUpdatePhase.READY_TO_INSTALL) {
-                                Spacer(modifier = Modifier.height(10.dp))
-                                Surface(
-                                    shape = RoundedCornerShape(14.dp),
-                                    color = colors.statusActive.copy(alpha = 0.12f),
-                                    tonalElevation = 0.dp,
-                                    shadowElevation = 0.dp,
-                                    border = null,
-                                    modifier = Modifier.fillMaxWidth(),
-                                ) {
-                                    Text(
-                                        text = if (dl.needsInstallPermission) {
-                                            "已下载完成，请在系统页面允许安装未知应用后点击「立即安装」"
-                                        } else {
-                                            "安装包已就绪，点击「立即安装」拉起系统安装器"
-                                        },
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = colors.statusActive,
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                                    )
-                                }
-                            }
-                            if (dl.phase == AppUpdatePhase.ERROR && !dl.errorMessage.isNullOrBlank()) {
-                                Spacer(modifier = Modifier.height(10.dp))
-                                Surface(
-                                    shape = RoundedCornerShape(14.dp),
-                                    color = colors.statusDanger.copy(alpha = 0.12f),
-                                    tonalElevation = 0.dp,
-                                    shadowElevation = 0.dp,
-                                    border = null,
-                                    modifier = Modifier.fillMaxWidth(),
-                                ) {
-                                    Text(
-                                        text = dl.errorMessage,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = colors.statusDanger,
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                                    )
-                                }
-                            }
-                            Spacer(modifier = Modifier.height(10.dp))
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                androidx.compose.material3.OutlinedButton(
-                                    onClick = {
-                                        if (isDownloading) {
-                                            viewModel.cancelAppUpdateDownload()
-                                        } else {
-                                            runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(info.htmlUrl))) }
-                                        }
-                                    },
-                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
-                                    modifier = Modifier.weight(1f).height(44.dp).pressScale(),
-                                    shape = RoundedCornerShape(14.dp),
-                                    border = BorderStroke(1.dp, colors.outlineSubtle),
-                                ) {
-                                    Text(
-                                        text = if (isDownloading) "取消下载" else "发布页",
-                                        style = MaterialTheme.typography.labelLarge,
-                                        color = colors.textPrimary,
-                                        maxLines = 1,
-                                        softWrap = false,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                                Button(
-                                    onClick = {
-                                        if (isReadyToInstall) {
-                                            viewModel.installDownloadedAppUpdate()
-                                        } else {
-                                            viewModel.startAppHotUpdate()
-                                        }
-                                    },
-                                    enabled = !isDownloading,
-                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
-                                    modifier = Modifier.weight(1f).height(44.dp).pressScale(enabled = !isDownloading),
-                                    shape = RoundedCornerShape(14.dp),
-                                ) {
-                                    Text(
-                                        text = when {
-                                            isDownloading -> "下载中…"
-                                            isReadyToInstall -> "立即安装"
-                                            else -> "立即更新"
-                                        },
-                                        style = MaterialTheme.typography.labelLarge,
-                                        maxLines = 1,
-                                        softWrap = false,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                            }
+                            ReleaseNotesPanel(
+                                markdown = info.releaseNotes,
+                                headerLabel = "${info.tagName} 更新日志",
+                                maxHeight = if (isExpandedWidth) 360.dp else 300.dp,
+                            )
+                            Spacer(modifier = Modifier.height(12.dp))
+                            AppUpdateActionFooter(
+                                downloadState = state.updateDownload,
+                                onOpenReleasePage = {
+                                    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(info.htmlUrl))) }
+                                },
+                                onCancelDownload = viewModel::cancelAppUpdateDownload,
+                                onStartDownload = viewModel::startAppHotUpdate,
+                                onInstallReady = viewModel::installDownloadedAppUpdate,
+                            )
                         }
                     }
                 }
@@ -909,8 +774,3 @@ private fun SettingToggleRow(
     }
 }
 
-private fun formatSettingsBytes(bytes: Long): String {
-    if (bytes <= 0L) return "0 B"
-    val mb = bytes / (1024.0 * 1024.0)
-    return if (mb >= 1.0) String.format("%.1f MB", mb) else String.format("%.0f KB", bytes / 1024.0)
-}

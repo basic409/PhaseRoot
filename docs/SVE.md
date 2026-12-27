@@ -13,14 +13,18 @@ PhaseRoot 的隐蔽策略不是全局隐藏，而是**按 UID 分档收敛**：�
 | 表 | 内核容量 | 含义 | 保守侧 |
 | --- | --- | --- | --- |
 | `allow.uids` | 64 槽 | 允许执行 `su` 并获得临时提权的主体 | 不在表内 |
-| `view.uids` | 16 槽（Page 2 溢出后 144 槽） | 重定向至 SVE 入口并接收合成视图的主体 | 不在表内 |
-| `tree.deny` | 16 槽（Page 2 溢出后 144 槽） | 禁止访问真实管理树 `/data/adb`、并对 `/proc` 实施隔离的主体 | 在表内 |
+| `view.uids` | 16 槽（Page 2 位图扩展后 **10,240** App UID + 80 溢出槽） | 重定向至 SVE 入口并接收合成视图的主体 | 不在表内 |
+| `tree.deny` | 16 槽（Page 2 位图扩展后 **10,240** App UID + 80 溢出槽） | 禁止访问真实管理树 `/data/adb`、并对 `/proc` 实施隔离的主体 | 在表内 |
 
 要点：
 
 - 三张表独立维护：`shell`（uid 2000）可被授权 `su`，但可同时列入 `tree.deny`，使普通终端进程看不到模块配置；
 - `uid 0` 永不作为主体写入任何表（写命令返回 `-EINVAL`）；
-- 当 writable scratch 容量 ≥ 9 KiB 时，内核自动启用 Page 2 溢出表（`SveUidExtTable`，`tree.deny` 与 `view.uids` 各扩 128 槽，总容量 **144**）；小 scratch 内核回退至 16 槽；
+- 当 writable scratch 容量 ≥ 11,776 B 时，内核自动启用 Page 2 `SveUidExtTable`（主用户 `10000..=20239` 走 O(1) 原子位图，多用户/平台 UID 走 16+64 溢出槽，并附带 128 槽受保护 PID/TID 扩展表与 **4,096-bit** 原子布隆过滤器，与 Page 0 主表 53 槽合计 **181 槽**）；小 scratch 内核回退至 16 槽；
+- 受保护 PID/TID 变更经 `pid_lock` 串行化，用户态 `sync_sve_kernel_ext` 基于 `<state>/run/sve.synced.pids` 执行先增后删增量同步，避免刷新期间出现可见窗口；
+- 跨进程系统调用钩子覆盖 `clock_gettime`、`clock_getres`、`kill`、`tgkill`、`pidfd_open`、`getpgid`、`getsid`、`sched_getaffinity`（统一经 `rust_pid_check` 判定，同进程工作线程 TID 自豁免）；
+- `normalize_filename_into` 在 `dfd >= 0` 且（非 root 或可写打开）时解析相对路径，覆盖 root 可写 `openat(keystore_dirfd, basename)` 场景；`AT_FDCWD` 不做 `cwd` 解析。
+- 冷启动重放改为 16 KiB（32 × 512 B）流式解析，彻底消除 512 B / 64 UID 截断；
 - 每次变更均走 [ARCHITECTURE.md](ARCHITECTURE.md#8-主体两阶段提交与启动对账) 所述的两阶段提交与回执机制。
 
 ---
@@ -108,7 +112,7 @@ SVE 入口仅作为兼容性外壳，不是提权通道：若调用方按真实�
 
 - **系统工具始终原生执行**：`dumpsys`、`screencap`、`settings`、`wm`、`cmd`、`service` 不再按 `__FMODE_EXEC` 重定向到 `.pr_sve`，因此不存在只读 ELF 与 execve 的语义分裂，OEM/Android 版本差异由原厂二进制处理；
 - **内部路径与产物收敛**：非 root 调用方访问 `/metadata/vendor-helper`（`init.rc` 托管目录）与 `/data/local/tmp/.pr_*` / `.prs.*`（指纹、备份、日志、锁与临时文件）一律返回 `-ENOENT`；`anon_inode_getfd` 句柄名使用中性 `sync_file`；
-- **冷启动 `sve.ext` 重放与 PID/TID 同步**：`prctl` 同步原子写入 `#pr-table v1` 格式的 `/data/adb/phaseroot/sve.ext`，内核 `boottrigger` 在冷启动阶段自动恢复 `SVE_FEAT_*` 开关；`SveRuntimeExt` 受保护 PID/TID 槽扩容至 **56**，同时覆盖守护进程/模块主 PID 及其工作线程 TID；
+- **冷启动 `sve.ext` 重放与 PID/TID 增量同步**：`prctl` 同步原子写入 `#pr-table v1` 格式的 `/data/adb/phaseroot/sve.ext`，内核 `boottrigger` 在冷启动阶段自动恢复 `SVE_FEAT_*` 开关；`SveRuntimeExt` + Page 2 `SveUidExtTable` 合计提供 **181** 个受保护 PID/TID 槽（53 + 128）与 4,096-bit 原子 Bloom 过滤器，同时覆盖守护进程/模块主 PID 及其工作线程 TID；
 - **KGSL 全进程归属追踪**：开启 `SVE_FEAT_KGSL` 后，对全部进程的 `DRAWCTXT`/`TIMELINE` 创建与销毁维护 `KgslTable`（512 槽）归属；仅对活跃 SVE 主体执行跨进程阻断（`owner != 0 && owner != tgid`），包含 `WAITTIMESTAMP_CTXTID`（`0x34`）与 `READTIMESTAMP_CTXTID`（`0x36`），未记录的历史 ID 与能力/sysfs/mmap 查询透传原驱动，避免热开启导致渲染异常；
 - **shim 已退役**：默认不再创建 `/data/local/tmp/.pr_sve_shim`，旧版目录在升级时安全删除；`--shim-dir` / `--no-shim` 仅为兼容参数（deprecated no-op）；
 - 进程名 / init 服务命名收敛，且不监听任何网络端口；
@@ -120,8 +124,8 @@ SVE 入口仅作为兼容性外壳，不是提权通道：若调用方按真实�
 
 | 通道 | 处理手段 | 读回判据 |
 | --- | --- | --- |
-| `MediaProjection` 截屏/录屏 | `appops set <pkg> PROJECT_MEDIA deny` | `appops get` 为 `deny` |
-| 剪贴板读取 | `appops set <pkg> READ_CLIPBOARD deny` | `appops get` 为 `deny` |
+| `MediaProjection` 截屏/录屏 | `appops set <pkg> PROJECT_MEDIA ignore` | `appops get` 为 `ignore` |
+| 剪贴板读取 | `appops set <pkg> READ_CLIPBOARD ignore` | `appops get` 为 `ignore` |
 | 无障碍节点树 | 从 `enabled_accessibility_services` 移除该包组件 | 读回不含该包 |
 | 通知内容 | 从 `enabled_notification_listeners` 移除该包 | 读回不含该包 |
 

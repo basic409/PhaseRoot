@@ -302,10 +302,16 @@ pub const SESSION_COUNT: usize = 16;
 
 /// Session state: free.
 pub const SESS_FREE: u32 = 0;
-/// Session state: claiming in progress (fields not yet populated).
+/// Session state: claiming or final clearing in progress (fields exclusively owned).
 pub const SESS_PENDING: u32 = 1;
-/// Session state: active (handle open).
+/// Session state: active (handle open). Upper bits hold the in-flight ioctl refcount.
 pub const SESS_OPEN: u32 = 2;
+/// Session state: revocation requested while ioctls are in flight; last exiting caller clears.
+pub const SESS_CLOSING: u32 = 3;
+/// Low 2-bit mask selecting the lifecycle state.
+pub const SESS_STATE_MASK: u32 = 3;
+/// Increment representing one in-flight `dispatch_cmd` invocation.
+const SESS_INFLIGHT_ONE: u32 = 4;
 
 /// An established session corresponding to an open handle.
 ///
@@ -377,8 +383,27 @@ impl Session {
     /// Phase 2: populate fields, then release-store `OPEN`.
     ///
     /// Returns `true` on success; `false` if already taken.
+    /// Atomically clears every data field except `state` (caller must hold `SESS_PENDING`).
+    #[inline(never)]
+    fn clear_fields_atomic(&self) {
+        self.tgid.store(0, Ordering::Relaxed);
+        self.uid.store(0, Ordering::Relaxed);
+        self.elevated.store(0, Ordering::Relaxed);
+        self.start_time.store(0, Ordering::Relaxed);
+        self.session_id.store(0, Ordering::Relaxed);
+        self.orig_uid.store(0, Ordering::Relaxed);
+        self.orig_gid.store(0, Ordering::Relaxed);
+        self.orig_cap_prm.store(0, Ordering::Relaxed);
+        self.orig_cap_eff.store(0, Ordering::Relaxed);
+        self.orig_cap_bset.store(0, Ordering::Relaxed);
+        self.orig_osid.store(0, Ordering::Relaxed);
+        self.orig_sid.store(0, Ordering::Relaxed);
+        self.orig_securebits.store(0, Ordering::Relaxed);
+        self.orig_seccomp.store(0, Ordering::Relaxed);
+    }
+
+    /// Claims a free session slot and binds it to `b` with `session_id`.
     pub fn claim(&self, b: &Binding, session_id: u64) -> bool {
-        // Phase 1: claim slot (blocks concurrent claims)
         if self
             .state
             .compare_exchange(
@@ -391,80 +416,106 @@ impl Session {
         {
             return false;
         }
-        // Phase 2: write fields (other threads observe PENDING and will not read uninitialized data)
+        self.clear_fields_atomic();
         self.tgid.store(b.tgid, Ordering::Relaxed);
         self.uid.store(b.uid, Ordering::Relaxed);
-        self.elevated.store(0, Ordering::Relaxed);
         self.start_time.store(b.start_time, Ordering::Relaxed);
         self.session_id.store(session_id, Ordering::Relaxed);
         self.orig_uid.store(b.uid, Ordering::Relaxed);
-        self.orig_gid.store(0, Ordering::Relaxed);
-        self.orig_cap_prm.store(0, Ordering::Relaxed);
-        self.orig_cap_eff.store(0, Ordering::Relaxed);
-        self.orig_cap_bset.store(0, Ordering::Relaxed);
-        self.orig_osid.store(0, Ordering::Relaxed);
-        self.orig_sid.store(0, Ordering::Relaxed);
-        self.orig_securebits.store(0, Ordering::Relaxed);
-        self.orig_seccomp.store(0, Ordering::Relaxed);
-        // Phase 3: publish (all fields written; readers can now observe complete state)
         self.state.store(SESS_OPEN, Ordering::Release);
         true
     }
 
     /// Rolls back a session entry (called when `anon_inode_getfd` fails).
-    ///
-    /// Same guarded transition as [`Session::release`] (GLM Q4 fix): CAS to `PENDING` for exclusive
-    /// ownership, clear fields, then transition to `FREE`, so another thread never sees `FREE` while
-    /// the fields are still being zeroed.
     pub fn rollback(&self) {
         self.release();
     }
 
-    /// Checks whether the session binding matches the current caller (re-checked on every `unlocked_ioctl`).
+    /// Checks whether the session binding matches the current caller.
     pub fn binding_matches(&self, b: &Binding) -> bool {
-        self.state.load(Ordering::Acquire) == SESS_OPEN
+        (self.state.load(Ordering::Acquire) & SESS_STATE_MASK) == SESS_OPEN
             && self.tgid.load(Ordering::Acquire) == b.tgid
             && self.uid.load(Ordering::Acquire) == b.uid
             && self.start_time.load(Ordering::Acquire) == b.start_time
     }
 
-    /// Releases the session entry (called from the `release` callback and the revoke paths).
-    ///
-    /// **Clear fields before setting `FREE`** (Round 14 audit bug 5a): reversing the order would
-    /// let a concurrent `claim` observe `state == FREE` and have its new binding wiped.
-    ///
-    /// The transition itself is a CAS out of `OPEN`, for the same reason: a revoke frees the entry
-    /// while its handle is still open, so the entry can be claimed again, and the later `release`
-    /// from `close` must not wipe the new owner's binding. A `release` that finds the entry `FREE`
-    /// or `PENDING` (mid-claim) is a no-op.
-    pub fn release(&self) {
-        if self
-            .state
-            .compare_exchange(
-                SESS_OPEN,
-                SESS_PENDING,
-                Ordering::Acquire,
-                Ordering::Acquire,
-            )
-            .is_err()
-        {
-            return; // Already released, revoked, or being claimed by another thread
+    /// Acquires one in-flight ioctl reference if the session is `SESS_OPEN` and matches `b`.
+    pub fn try_acquire(&self, b: &Binding) -> bool {
+        let mut cur = self.state.load(Ordering::Acquire);
+        loop {
+            if (cur & SESS_STATE_MASK) != SESS_OPEN {
+                return false;
+            }
+            let Some(next) = cur.checked_add(SESS_INFLIGHT_ONE) else {
+                return false;
+            };
+            match self
+                .state
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => break,
+                Err(obs) => cur = obs,
+            }
         }
-        self.tgid.store(0, Ordering::Release);
-        self.uid.store(0, Ordering::Release);
-        self.elevated.store(0, Ordering::Release);
-        self.start_time.store(0, Ordering::Release);
-        self.session_id.store(0, Ordering::Release);
-        self.orig_uid.store(0, Ordering::Release);
-        self.orig_gid.store(0, Ordering::Release);
-        self.orig_cap_prm.store(0, Ordering::Release);
-        self.orig_cap_eff.store(0, Ordering::Release);
-        self.orig_cap_bset.store(0, Ordering::Release);
-        self.orig_osid.store(0, Ordering::Release);
-        self.orig_sid.store(0, Ordering::Release);
-        self.orig_securebits.store(0, Ordering::Release);
-        self.orig_seccomp.store(0, Ordering::Release);
-        self.state.store(SESS_FREE, Ordering::Release);
+        if self.tgid.load(Ordering::Acquire) == b.tgid
+            && self.uid.load(Ordering::Acquire) == b.uid
+            && self.start_time.load(Ordering::Acquire) == b.start_time
+        {
+            true
+        } else {
+            self.release_inflight();
+            false
+        }
+    }
+
+    /// Shared transition loop for `release` (`is_inflight = false`) and `release_inflight` (`true`).
+    #[inline(never)]
+    fn release_step(&self, is_inflight: bool) {
+        let mut cur = self.state.load(Ordering::Acquire);
+        loop {
+            let next = if is_inflight {
+                if cur < SESS_INFLIGHT_ONE {
+                    return;
+                }
+                if cur == (SESS_CLOSING | SESS_INFLIGHT_ONE) {
+                    SESS_PENDING
+                } else {
+                    cur - SESS_INFLIGHT_ONE
+                }
+            } else {
+                if (cur & SESS_STATE_MASK) != SESS_OPEN {
+                    return;
+                }
+                if cur == SESS_OPEN {
+                    SESS_PENDING
+                } else {
+                    (cur & !SESS_STATE_MASK) | SESS_CLOSING
+                }
+            };
+            match self
+                .state
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => {
+                    if next == SESS_PENDING {
+                        self.clear_fields_atomic();
+                        self.state.store(SESS_FREE, Ordering::Release);
+                    }
+                    return;
+                }
+                Err(obs) => cur = obs,
+            }
+        }
+    }
+
+    /// Drops one in-flight ioctl reference; last caller exiting a `SESS_CLOSING` session clears it.
+    pub fn release_inflight(&self) {
+        self.release_step(true);
+    }
+
+    /// Releases or marks closing the session entry without spinning (safe under self-revoke).
+    pub fn release(&self) {
+        self.release_step(false);
     }
 }
 
@@ -705,11 +756,42 @@ pub const SVE_FEAT_OEM_BINDER: u32 = 1 << 2;
 /// Bitmask of all known runtime SVE kernel extension feature flags.
 pub const SVE_FEAT_KNOWN_MASK: u32 = SVE_FEAT_KGSL | SVE_FEAT_PID_CLOCK | SVE_FEAT_OEM_BINDER;
 
-/// Capacity of the protected-PID/TID table inside [`SveRuntimeExt`].
-pub const HIDDEN_PID_SLOTS: usize = 56;
+/// Capacity of the primary protected-PID/TID table inside [`SveRuntimeExt`].
+pub const HIDDEN_PID_SLOTS: usize = 53;
 
-/// Capacity of each overflow UID table inside [`SveUidExtTable`].
-pub const SVE_UID_EXT_SLOTS: usize = 128;
+/// Number of `AtomicU64` words in the page-2 4,096-bit PID/TID Bloom filter (`512 B`).
+pub const PID_BLOOM_WORDS: usize = 64;
+
+/// Start of the primary-user Android app UID range covered by the O(1) bitmap.
+pub const APP_UID_BASE: u32 = 10_000;
+
+/// Number of `AtomicU64` words in each O(1) app UID bitmap (`160 * 64 = 10,240` UIDs).
+pub const APP_UID_BITMAP_WORDS: usize = 160;
+
+/// Total number of primary-user Android app UIDs covered by the O(1) bitmap (`10000..=20239`).
+pub const APP_UID_BITMAP_BITS: usize = APP_UID_BITMAP_WORDS * 64;
+
+/// Capacity of each overflow UID table (multi-user / clone / platform UIDs) inside [`SveUidExtTable`].
+pub const SVE_UID_OVERFLOW_SLOTS: usize = 64;
+
+/// Capacity of the extended protected-PID/TID table inside [`SveUidExtTable`].
+pub const HIDDEN_PID_EXT_SLOTS: usize = 128;
+
+/// Atomically zeroes every slot in an `AtomicU32` slice.
+#[inline(never)]
+pub(crate) fn zero_u32_slice(slots: &[AtomicU32]) {
+    for s in slots.iter() {
+        s.store(0, Ordering::Release);
+    }
+}
+
+/// Atomically zeroes every slot in an `AtomicU64` slice.
+#[inline(never)]
+pub(crate) fn zero_u64_slice(slots: &[AtomicU64]) {
+    for s in slots.iter() {
+        s.store(0, Ordering::Release);
+    }
+}
 
 /// Linear membership scan shared by all fixed-capacity `AtomicU32` tables (`0` = empty slot).
 #[inline(never)]
@@ -743,22 +825,75 @@ pub(crate) fn u32_table_update(slots: &[AtomicU32], val: u32, on: bool) -> bool 
     }
 }
 
+/// Unified O(1) bitmap read/write helper for primary-user Android app UIDs (`10000..=20239`).
+/// When `write == false`, returns whether the bit is set; when `write == true`, returns whether
+/// `uid` fell inside the bitmap range.
+#[inline(never)]
+pub(crate) fn bitmap_op(words: &[AtomicU64], uid: u32, write: bool, on: bool) -> bool {
+    let Some(idx) = uid.checked_sub(APP_UID_BASE) else {
+        return false;
+    };
+    let Some(w) = words.get((idx / 64) as usize) else {
+        return false;
+    };
+    let mask = 1u64 << (idx & 63);
+    if !write {
+        return (w.load(Ordering::Acquire) & mask) != 0;
+    }
+    if on {
+        w.fetch_or(mask, Ordering::AcqRel);
+    } else {
+        w.fetch_and(!mask, Ordering::AcqRel);
+    }
+    true
+}
+
+/// Tests or sets `pid` inside the 4,096-bit page-2 PID/TID Bloom filter.
+#[inline(never)]
+pub(crate) fn bloom4k_op(words: &[AtomicU64; PID_BLOOM_WORDS], pid: u32, set: bool) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let (b1, b2) = (
+        (pid.wrapping_mul(0x9E37_79B1) >> 20) as usize,
+        (pid.wrapping_mul(0x85EB_CA6B) >> 20) as usize,
+    );
+    let m1 = 1u64 << (b1 & 63);
+    let m2 = 1u64 << (b2 & 63);
+    let (Some(w1), Some(w2)) = (words.get(b1 / 64), words.get(b2 / 64)) else {
+        return false;
+    };
+    if set {
+        w1.fetch_or(m1, Ordering::AcqRel);
+        w2.fetch_or(m2, Ordering::AcqRel);
+        true
+    } else {
+        (w1.load(Ordering::Acquire) & m1) != 0 && (w2.load(Ordering::Acquire) & m2) != 0
+    }
+}
+
 /// Compact runtime state for SVE kernel extensions, placed at page-0 tail (`scratch_rva + 3856`)
-/// between [`BootReplayCtl`] and page 1 ([`KgslTable`]).
+/// between [`BootReplayCtl`] and page 1 ([`KgslTable`]). Total size is strictly `240 B`.
 #[repr(C, align(8))]
 pub struct SveRuntimeExt {
     /// Bitmask of enabled `SVE_FEAT_*` features (`0` = all disabled).
     pub feat_flags: AtomicU32,
     /// Cold-boot `sve.ext` replay gate (`0` = not yet established, `1` = established).
     pub ext_applied: AtomicU32,
-    /// Alignment padding to keep header 16-byte aligned (total struct size = 240 B).
-    pub pad: [AtomicU32; 2],
-    /// Protected PIDs/TIDs hidden consistently from `/proc/<pid>` and cross-PID `clock_gettime` (`0` = free).
+    /// Cached `struct file_operations *` of `/dev/kgsl*` for O(1) `vfs_ioctl` device checks.
+    pub kgsl_fops: AtomicU64,
+    /// 64-bit Bloom filter (also acts as non-empty fast gate when page-2 4,096-bit Bloom is active).
+    pub hidden_pid_bloom: AtomicU64,
+    /// Bounded spin lock serializing PID/TID mutations and Bloom rebuilds (`0` = unlocked).
+    pub pid_lock: AtomicU32,
+    /// Protected PIDs/TIDs hidden consistently from `/proc/<pid>` and cross-PID probes (`0` = free).
     pub hidden_pids: [AtomicU32; HIDDEN_PID_SLOTS],
 }
 
+const _: () = assert!(SveRuntimeExt::SIZE == 240);
+
 impl SveRuntimeExt {
-    /// Size of this extension block in bytes.
+    /// Size of this extension block in bytes (240 B).
     pub const SIZE: usize = core::mem::size_of::<Self>();
 
     /// Empty default extension block.
@@ -766,9 +901,62 @@ impl SveRuntimeExt {
         Self {
             feat_flags: AtomicU32::new(0),
             ext_applied: AtomicU32::new(0),
-            pad: [const { AtomicU32::new(0) }; 2],
+            kgsl_fops: AtomicU64::new(0),
+            hidden_pid_bloom: AtomicU64::new(0),
+            pid_lock: AtomicU32::new(0),
             hidden_pids: [const { AtomicU32::new(0) }; HIDDEN_PID_SLOTS],
         }
+    }
+
+    /// Computes the 2-bit Bloom filter mask for `pid`.
+    #[inline]
+    pub const fn pid_bloom_mask(pid: u32) -> u64 {
+        let h = pid.wrapping_mul(0x9E37_79B1);
+        (1u64 << (h >> 26)) | (1u64 << ((h >> 20) & 63))
+    }
+
+    /// Fast O(1) Bloom check: returns `false` when `pid` is definitely not protected.
+    #[inline]
+    pub fn bloom_might_contain(&self, pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        let b = self.hidden_pid_bloom.load(Ordering::Acquire);
+        if b == 0 {
+            return false;
+        }
+        let m = Self::pid_bloom_mask(pid);
+        (b & m) == m
+    }
+
+    /// Returns whether any protected PID/TID is currently registered in the Bloom filter.
+    #[inline]
+    pub fn has_hidden_pids(&self) -> bool {
+        self.hidden_pid_bloom.load(Ordering::Acquire) != 0
+    }
+
+    /// Sets the Bloom filter mask verbatim (used when rebuilding after removal).
+    pub fn set_bloom(&self, mask: u64) {
+        self.hidden_pid_bloom.store(mask, Ordering::Release);
+    }
+
+    /// Adds bits for `pid` into the Bloom filter.
+    pub fn or_bloom(&self, pid: u32) {
+        if pid != 0 {
+            self.hidden_pid_bloom
+                .fetch_or(Self::pid_bloom_mask(pid), Ordering::AcqRel);
+        }
+    }
+
+    /// Returns the cached `/dev/kgsl*` `struct file_operations *` (`0` = not yet cached).
+    #[inline]
+    pub fn kgsl_fops(&self) -> u64 {
+        self.kgsl_fops.load(Ordering::Acquire)
+    }
+
+    /// Caches the verified `/dev/kgsl*` `struct file_operations *`.
+    pub fn set_kgsl_fops(&self, ptr: u64) {
+        self.kgsl_fops.store(ptr, Ordering::Release);
     }
 
     /// Replaces the enabled feature bitmask (masked to [`SVE_FEAT_KNOWN_MASK`]) and closes the
@@ -799,21 +987,42 @@ impl SveRuntimeExt {
         (self.feat_flags.load(Ordering::Acquire) & bit) != 0
     }
 
-    /// Adds or removes a protected PID (`pid == 0` is always rejected).
-    pub fn set_hidden_pid(&self, pid: u32, hide: bool) -> bool {
-        u32_table_update(&self.hidden_pids, pid, hide)
-    }
-
-    /// Clears all protected PID slots.
-    pub fn clear_hidden_pids(&self) {
+    /// Recomputes the Bloom filter bitmask across the primary `hidden_pids` table.
+    pub fn primary_bloom_mask(&self) -> u64 {
+        let mut mask = 0u64;
         for slot in self.hidden_pids.iter() {
-            slot.store(0, Ordering::Release);
+            let p = slot.load(Ordering::Acquire);
+            if p != 0 {
+                mask |= Self::pid_bloom_mask(p);
+            }
         }
+        mask
     }
 
     /// Returns whether `pid` is currently protected (`pid == 0` is always `false`).
     pub fn is_hidden_pid(&self, pid: u32) -> bool {
-        u32_table_contains(&self.hidden_pids, pid)
+        self.bloom_might_contain(pid) && u32_table_contains(&self.hidden_pids, pid)
+    }
+
+    /// Adds or removes `pid` in the primary table and updates the Bloom filter.
+    #[cfg(test)]
+    pub fn set_hidden_pid(&self, pid: u32, hide: bool) -> bool {
+        let ok = u32_table_update(&self.hidden_pids, pid, hide);
+        if ok {
+            if hide {
+                self.or_bloom(pid);
+            } else {
+                self.set_bloom(self.primary_bloom_mask());
+            }
+        }
+        ok
+    }
+
+    /// Clears all protected PID slots and resets the Bloom filter to zero.
+    #[cfg(test)]
+    pub fn clear_hidden_pids(&self) {
+        zero_u32_slice(&self.hidden_pids);
+        self.hidden_pid_bloom.store(0, Ordering::Release);
     }
 
     /// Returns the number of active protected PID entries.
@@ -831,57 +1040,147 @@ impl Default for SveRuntimeExt {
     }
 }
 
-/// Overflow UID tables for SVE `TABLE_TREE` and `TABLE_VIEW`, placed at page 2
-/// (`scratch_rva + 8192`). Combined with `State`'s primary 16-slot arrays, total capacity
-/// expands to 144 UIDs per table on kernels with >= 9 KiB scratch.
+/// Page-2 SVE extension tables (`scratch_rva + 8192`, total `4,096 B`).
+///
+/// Combines O(1) atomic bitmaps covering all primary-user Android app UIDs (`10000..=20239`),
+/// 64-slot overflow arrays for multi-user/clone/platform UIDs, 128 extended protected PID/TID
+/// slots (53 + 128 = 181 total), and a 4,096-bit Bloom filter (~0.72% false-positive rate at
+/// full 181-entry capacity). Automatically enabled on kernels with >= 12,288 B scratch.
 #[repr(C, align(8))]
 pub struct SveUidExtTable {
-    /// Overflow `tree.deny` UIDs (0 = free slot).
-    pub tree_denied_uids: [AtomicU32; SVE_UID_EXT_SLOTS],
-    /// Overflow `view.uids` UIDs (0 = free slot).
-    pub emulated_uids: [AtomicU32; SVE_UID_EXT_SLOTS],
+    /// O(1) `tree.deny` bitmap for primary-user app UIDs (`10000..=20239`).
+    pub tree_app_bitmap: [AtomicU64; APP_UID_BITMAP_WORDS],
+    /// O(1) `view.uids` bitmap for primary-user app UIDs (`10000..=20239`).
+    pub view_app_bitmap: [AtomicU64; APP_UID_BITMAP_WORDS],
+    /// Overflow `tree.deny` UIDs outside the primary bitmap (0 = free slot).
+    pub tree_overflow_uids: [AtomicU32; SVE_UID_OVERFLOW_SLOTS],
+    /// Overflow `view.uids` UIDs outside the primary bitmap (0 = free slot).
+    pub view_overflow_uids: [AtomicU32; SVE_UID_OVERFLOW_SLOTS],
+    /// Extended protected PID/TID slots (0 = free slot).
+    pub hidden_pids_ext: [AtomicU32; HIDDEN_PID_EXT_SLOTS],
+    /// 4,096-bit Bloom filter covering primary (53) and extended (128) protected PID/TID slots.
+    pub pid_bloom: [AtomicU64; PID_BLOOM_WORDS],
 }
 
+const _: () = assert!(SveUidExtTable::SIZE == 4096);
+
 impl SveUidExtTable {
-    /// Size of the overflow UID table block in bytes (1024 B).
+    /// Size of the page-2 extension table block in bytes (4,096 B).
     pub const SIZE: usize = core::mem::size_of::<Self>();
 
-    /// Empty overflow UID table.
+    /// Empty page-2 extension table.
     pub const fn new() -> Self {
         Self {
-            tree_denied_uids: [const { AtomicU32::new(0) }; SVE_UID_EXT_SLOTS],
-            emulated_uids: [const { AtomicU32::new(0) }; SVE_UID_EXT_SLOTS],
+            tree_app_bitmap: [const { AtomicU64::new(0) }; APP_UID_BITMAP_WORDS],
+            view_app_bitmap: [const { AtomicU64::new(0) }; APP_UID_BITMAP_WORDS],
+            tree_overflow_uids: [const { AtomicU32::new(0) }; SVE_UID_OVERFLOW_SLOTS],
+            view_overflow_uids: [const { AtomicU32::new(0) }; SVE_UID_OVERFLOW_SLOTS],
+            hidden_pids_ext: [const { AtomicU32::new(0) }; HIDDEN_PID_EXT_SLOTS],
+            pid_bloom: [const { AtomicU64::new(0) }; PID_BLOOM_WORDS],
         }
     }
 
-    /// Whether `uid` is present in the overflow `tree.deny` table.
+    /// Whether `uid` is present in the page-2 `tree.deny` (`is_view=false`) or `view.uids` (`is_view=true`) table.
+    #[inline(never)]
+    pub fn contains_uid(&self, is_view: bool, uid: u32) -> bool {
+        if uid == 0 {
+            return false;
+        }
+        let (bm, ov) = if is_view {
+            (&self.view_app_bitmap, &self.view_overflow_uids)
+        } else {
+            (&self.tree_app_bitmap, &self.tree_overflow_uids)
+        };
+        if (APP_UID_BASE..APP_UID_BASE + APP_UID_BITMAP_BITS as u32).contains(&uid) {
+            bitmap_op(bm, uid, false, false)
+        } else {
+            u32_table_contains(ov, uid)
+        }
+    }
+
+    /// Adds or removes `uid` in the page-2 `tree.deny` (`is_view=false`) or `view.uids` (`is_view=true`) table.
+    #[inline(never)]
+    pub fn set_uid(&self, is_view: bool, uid: u32, on: bool) -> bool {
+        if uid == 0 {
+            return false;
+        }
+        let (bm, ov) = if is_view {
+            (&self.view_app_bitmap, &self.view_overflow_uids)
+        } else {
+            (&self.tree_app_bitmap, &self.tree_overflow_uids)
+        };
+        if bitmap_op(bm, uid, true, on) {
+            true
+        } else {
+            u32_table_update(ov, uid, on)
+        }
+    }
+
+    /// Whether `uid` is present in the page-2 `tree.deny` bitmap or overflow table.
+    #[inline(always)]
     pub fn is_tree_denied(&self, uid: u32) -> bool {
-        u32_table_contains(&self.tree_denied_uids, uid)
+        self.contains_uid(false, uid)
     }
 
-    /// Adds or removes `uid` in the overflow `tree.deny` table.
+    /// Adds or removes `uid` in the page-2 `tree.deny` bitmap or overflow table.
+    #[inline(always)]
     pub fn set_tree_denied(&self, uid: u32, denied: bool) -> bool {
-        u32_table_update(&self.tree_denied_uids, uid, denied)
+        self.set_uid(false, uid, denied)
     }
 
-    /// Whether `uid` is present in the overflow `view.uids` table.
+    /// Whether `uid` is present in the page-2 `view.uids` bitmap or overflow table.
+    #[inline(always)]
     pub fn is_emulated_uid(&self, uid: u32) -> bool {
-        u32_table_contains(&self.emulated_uids, uid)
+        self.contains_uid(true, uid)
     }
 
-    /// Adds or removes `uid` in the overflow `view.uids` table.
+    /// Adds or removes `uid` in the page-2 `view.uids` bitmap or overflow table.
+    #[inline(always)]
     pub fn set_view_uid(&self, uid: u32, on: bool) -> bool {
-        u32_table_update(&self.emulated_uids, uid, on)
+        self.set_uid(true, uid, on)
     }
 
-    /// Clears every entry in both overflow tables.
+    /// Whether `pid` is present in the extended protected PID/TID table.
+    pub fn is_hidden_pid(&self, pid: u32) -> bool {
+        u32_table_contains(&self.hidden_pids_ext, pid)
+    }
+
+    /// Adds or removes `pid` in the extended protected PID/TID table.
+    pub fn set_hidden_pid(&self, pid: u32, hide: bool) -> bool {
+        u32_table_update(&self.hidden_pids_ext, pid, hide)
+    }
+
+    /// Clears every entry in the extended protected PID/TID table.
+    pub fn clear_hidden_pids(&self) {
+        zero_u32_slice(&self.hidden_pids_ext);
+    }
+
+    /// Computes the Bloom filter bitmask across the extended protected PID/TID table.
+    pub fn ext_bloom_mask(&self) -> u64 {
+        let mut mask = 0u64;
+        for s in self.hidden_pids_ext.iter() {
+            let p = s.load(Ordering::Acquire);
+            if p != 0 {
+                mask |= SveRuntimeExt::pid_bloom_mask(p);
+            }
+        }
+        mask
+    }
+
+    /// Number of active entries in the extended protected PID/TID table.
+    pub fn hidden_pid_count(&self) -> usize {
+        self.hidden_pids_ext
+            .iter()
+            .filter(|s| s.load(Ordering::Acquire) != 0)
+            .count()
+    }
+
+    /// Clears every UID entry in both bitmaps and both overflow tables.
     pub fn clear_all(&self) {
-        for s in self.tree_denied_uids.iter() {
-            s.store(0, Ordering::Release);
-        }
-        for s in self.emulated_uids.iter() {
-            s.store(0, Ordering::Release);
-        }
+        zero_u64_slice(&self.tree_app_bitmap);
+        zero_u64_slice(&self.view_app_bitmap);
+        zero_u32_slice(&self.tree_overflow_uids);
+        zero_u32_slice(&self.view_overflow_uids);
     }
 }
 
@@ -1353,21 +1652,15 @@ impl State {
             // payload zeroed from here (see `Slot::revoke`).
             sl.revoke();
         }
-        for u in self.tree_denied_uids.iter() {
-            u.store(0, Ordering::Release);
-        }
-        for u in self.allowed_uids.iter() {
-            u.store(0, Ordering::Release);
-        }
-        for t in self.emulated_uids.iter() {
-            t.store(0, Ordering::Release);
-        }
+        zero_u32_slice(&self.tree_denied_uids);
+        zero_u32_slice(&self.allowed_uids);
+        zero_u32_slice(&self.emulated_uids);
     }
 
     /// Revokes a single session by session ID.
     pub fn revoke_session_by_id(&self, id: u64) -> bool {
         for s in self.sessions.iter() {
-            if s.state.load(Ordering::Acquire) == SESS_OPEN
+            if (s.state.load(Ordering::Acquire) & SESS_STATE_MASK) == SESS_OPEN
                 && s.session_id.load(Ordering::Acquire) == id
             {
                 s.release();
@@ -1380,7 +1673,7 @@ impl State {
     /// Finds an open session by session ID.
     pub fn find_session_by_id(&self, id: u64) -> Option<&Session> {
         self.sessions.iter().find(|s| {
-            s.state.load(Ordering::Acquire) == SESS_OPEN
+            (s.state.load(Ordering::Acquire) & SESS_STATE_MASK) == SESS_OPEN
                 && s.session_id.load(Ordering::Acquire) == id
         })
     }
@@ -2169,27 +2462,100 @@ mod tests {
     }
 
     #[test]
-    fn sve_uid_ext_table_supports_128_slots_and_clears() {
-        const { assert!(SveUidExtTable::SIZE == 1024) };
+    fn sve_uid_ext_table_bitmap_overflow_and_pids() {
+        const { assert!(SveUidExtTable::SIZE == 4096) };
         let ext = SveUidExtTable::new();
         assert!(!ext.set_tree_denied(0, true));
         assert!(!ext.set_view_uid(0, true));
-        for i in 0..SVE_UID_EXT_SLOTS as u32 {
-            assert!(ext.set_tree_denied(10_000 + i, true));
-            assert!(ext.set_view_uid(20_000 + i, true));
+        for uid in [10_000u32, 10_300, 15_555, 20_239] {
+            assert!(ext.set_tree_denied(uid, true));
+            assert!(ext.set_view_uid(uid, true));
+            assert!(ext.is_tree_denied(uid));
+            assert!(ext.is_emulated_uid(uid));
         }
-        assert!(!ext.set_tree_denied(99_999, true));
-        assert!(!ext.set_view_uid(99_999, true));
-        assert!(ext.is_tree_denied(10_000));
-        assert!(ext.is_tree_denied(10_000 + SVE_UID_EXT_SLOTS as u32 - 1));
-        assert!(ext.is_emulated_uid(20_000));
-        assert!(ext.set_tree_denied(10_000, false));
-        assert!(!ext.is_tree_denied(10_000));
-        assert!(ext.set_tree_denied(99_999, true));
-        assert!(ext.is_tree_denied(99_999));
+        assert!(!ext.is_tree_denied(9_999));
+        assert!(!ext.is_tree_denied(20_240));
+        assert!(ext.set_tree_denied(9_999, true));
+        assert!(ext.is_tree_denied(9_999));
+        for i in 0..(SVE_UID_OVERFLOW_SLOTS as u32 - 1) {
+            assert!(ext.set_tree_denied(20_240 + i, true));
+        }
+        assert!(!ext.set_tree_denied(99910300, true));
+        assert!(ext.set_tree_denied(9_999, false));
+        assert!(!ext.is_tree_denied(9_999));
+        assert!(ext.set_tree_denied(99910300, true));
+        assert!(ext.is_tree_denied(99910300));
+        for i in 0..HIDDEN_PID_EXT_SLOTS as u32 {
+            assert!(ext.set_hidden_pid(30_000 + i, true));
+        }
+        assert!(!ext.set_hidden_pid(99_999, true));
+        assert_eq!(ext.hidden_pid_count(), HIDDEN_PID_EXT_SLOTS);
+        assert!(ext.is_hidden_pid(30_000));
+        assert_ne!(ext.ext_bloom_mask(), 0);
+        for p in 1000u32..(1000 + 181) {
+            assert!(bloom4k_op(&ext.pid_bloom, p, true));
+            assert!(bloom4k_op(&ext.pid_bloom, p, false));
+        }
+        let fp = (2000u32..4000u32)
+            .filter(|&p| bloom4k_op(&ext.pid_bloom, p, false))
+            .count();
+        assert!(fp < 100, "4096-bit bloom FP too high: {fp}/2000");
         ext.clear_all();
-        assert!(!ext.is_tree_denied(99_999));
-        assert!(!ext.is_emulated_uid(20_000));
+        assert!(!ext.is_tree_denied(10_300));
+        assert!(!ext.is_tree_denied(99910300));
+        assert!(!ext.is_emulated_uid(20_239));
+        ext.clear_hidden_pids();
+        assert_eq!(ext.hidden_pid_count(), 0);
+        assert_eq!(ext.ext_bloom_mask(), 0);
+    }
+
+    #[test]
+    fn session_inflight_refcount_defers_release_and_prevents_self_revoke_deadlock() {
+        let s = Session::new();
+        let b = Binding {
+            tgid: 0,
+            start_time: 0xABCD,
+            uid: 1000,
+        };
+        assert!(s.claim(&b, 42));
+        assert!(s.try_acquire(&b));
+        assert!(!s.try_acquire(&Binding { uid: 999, ..b }));
+        s.release();
+        assert_eq!(
+            s.state.load(Ordering::Acquire) & SESS_STATE_MASK,
+            SESS_CLOSING
+        );
+        assert_eq!(s.uid.load(Ordering::Acquire), 1000);
+        assert_eq!(s.session_id.load(Ordering::Acquire), 42);
+        assert!(!s.try_acquire(&b));
+        s.release_inflight();
+        assert_eq!(s.state.load(Ordering::Acquire), SESS_FREE);
+        assert_eq!(s.uid.load(Ordering::Acquire), 0);
+        assert_eq!(s.session_id.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn sve_runtime_ext_bloom_filter_and_kgsl_fops() {
+        const { assert!(SveRuntimeExt::SIZE == 240) };
+        let ext = SveRuntimeExt::new();
+        assert!(!ext.has_hidden_pids());
+        assert!(!ext.bloom_might_contain(1234));
+        assert_eq!(ext.kgsl_fops(), 0);
+        ext.set_kgsl_fops(0xFFFF_8000_0123_4000);
+        assert_eq!(ext.kgsl_fops(), 0xFFFF_8000_0123_4000);
+        for p in 100u32..(100 + HIDDEN_PID_SLOTS as u32) {
+            assert!(ext.set_hidden_pid(p, true));
+            assert!(ext.bloom_might_contain(p));
+            assert!(ext.is_hidden_pid(p));
+        }
+        assert!(ext.has_hidden_pids());
+        assert_eq!(ext.hidden_pid_count(), HIDDEN_PID_SLOTS);
+        assert!(ext.set_hidden_pid(100, false));
+        assert!(!ext.is_hidden_pid(100));
+        assert!(ext.is_hidden_pid(101));
+        ext.clear_hidden_pids();
+        assert!(!ext.has_hidden_pids());
+        assert_eq!(ext.hidden_pid_count(), 0);
     }
 
     #[test]

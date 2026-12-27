@@ -1299,6 +1299,36 @@ fn cmd_patch(args: &[String]) -> CmdResult {
             hook_offs.orig_clock_getres,
         ),
         (
+            "__arm64_sys_kill",
+            hook_offs.stub_pid_kill,
+            hook_offs.orig_pid_kill,
+        ),
+        (
+            "__arm64_sys_tgkill",
+            hook_offs.stub_pid_tgkill,
+            hook_offs.orig_pid_tgkill,
+        ),
+        (
+            "__arm64_sys_pidfd_open",
+            hook_offs.stub_pid_pidfd_open,
+            hook_offs.orig_pid_pidfd_open,
+        ),
+        (
+            "__arm64_sys_getpgid",
+            hook_offs.stub_pid_getpgid,
+            hook_offs.orig_pid_getpgid,
+        ),
+        (
+            "__arm64_sys_getsid",
+            hook_offs.stub_pid_getsid,
+            hook_offs.orig_pid_getsid,
+        ),
+        (
+            "__arm64_sys_sched_getaffinity",
+            hook_offs.stub_pid_sched_aff,
+            hook_offs.orig_pid_sched_aff,
+        ),
+        (
             "slow_avc_audit",
             hook_offs.stub_slow_avc_audit,
             hook_offs.orig_slow_avc_audit,

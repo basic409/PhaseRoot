@@ -23,7 +23,7 @@
 
 PhaseRoot 不是 Magisk / KernelSU 的变种，而是一种独立的内核 Root 实现范式：**离线符号与结构偏移推导 + Rust `no_std` 原生 EL1 载荷 + 按 UID 解耦的主体视图隔离 + 无端口直连鉴权**。
 
-- **Subject View Emulation (SVE) 主体视图隔离**：授权表（64 槽）、视图表（144 槽）与管理树拒绝表（144 槽）按 UID 完全解耦，并支持 `sve.ext` 冷启动内核自动重放。对未授权主体同步收敛 `/data/adb`、`/metadata/vendor-helper`、`/data/local/tmp/.pr_*`、`/proc/<pid>` 与跨进程/线程 `clock_gettime`（56 槽 PID/TID）及 KGSL `DrawContext`/`Timeline` 所有权；系统工具始终原生执行，保持 `readdir`、`lookup`、`ioctl` 与原厂基线一致。
+- **Subject View Emulation (SVE) 主体视图隔离**：授权表（64 槽）、视图表与管理树拒绝表（主用户 `10000..=20239` 采用 **O(1) 10,240 位原子位图**，多用户/平台 UID 配 80 槽溢出）按 UID 解耦，配合 **16 KiB 流式 `sve.ext` 冷启动重放**与规范化零栈 `.Lpath_prefilter`。对未授权主体同步收敛 `/data/adb`、`/metadata/vendor-helper`、`/data/local/tmp/.pr_*`、`/proc/<pid>`、`clock_gettime`/`clock_getres` 及 `kill`/`tgkill`/`pidfd_open`/`getpgid`/`getsid`/`sched_getaffinity`（**181 槽 PID/TID + 4,096-bit 原子布隆过滤器 + 先增后删增量同步**）与 **O(1) `kgsl_fops` 缓存**的 KGSL `DrawContext`/`Timeline` 所有权；系统工具始终原生执行，保持与原厂基线一致。
 - **独立双密钥树与无端口直连鉴权**：由设备密钥与盐派生两条独立密钥树（签名私钥仅驻留内存，内核握手材料封装于 512 B `PatchConfig`）。Manager 通过 4 syscall 直连 EL1，无需监听 TCP/UDP 端口；握手采用两阶段寄存器 HMAC-SHA256 挑战—应答、短 TTL 单次槽与 `(start_time, uid)` 线程绑定，`ADMIN` 通道叠加 root peer 校验与持久化回执防重放，默认 fail-closed。
 - **纯离线指令级 EL1 内核载荷**：无 `.ko` 模块、不改动 `init_boot`/ramdisk、无常驻内核线程。`patch-engine` 直接解析原厂 `boot.img`（支持裸镜像 / gzip / LZ4），跨 GKI `5.10 / 5.15 / 6.1 / 6.6 / 6.12 / 6.18` 自动适配 kCFI / Jump-Table CFI、BTI 着陆垫、`__bss_stop` 可写区与 `FileOps` 布局，并支持无备份精确 `unpatch` 回滚。
 - **最小内核面与无状态 SELinux 放行**：零 `policydb` 改写。通过 `cred->securebits` 保留位标记受信任凭据（随 `fork`/`execve` 继承、随任务退出回收），配合双 ABI `avc_denied` 与 `slow_avc_audit` 协同放行与审计抑制，避免产生 `avc: denied` 内核日志泄露；策略、账本与模块运行期完全收口至用户态。

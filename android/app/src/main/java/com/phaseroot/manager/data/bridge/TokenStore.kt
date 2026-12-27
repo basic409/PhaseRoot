@@ -159,7 +159,16 @@ class TokenStore(context: Context) {
                     }
                 },
                 fallback = { appContext.getSharedPreferences(FALLBACK_PREFS_FILE, Context.MODE_PRIVATE) },
+                onPrimarySuccess = { purgeFallbackPrefs(appContext) },
             )
+        }
+
+        private fun purgeFallbackPrefs(context: Context) {
+            runCatching { context.deleteSharedPreferences(FALLBACK_PREFS_FILE) }
+            runCatching {
+                val xml = File(File(context.applicationInfo.dataDir, "shared_prefs"), "$FALLBACK_PREFS_FILE.xml")
+                if (xml.exists()) xml.delete()
+            }
         }
 
         private fun createEncryptedPrefsOnce(context: Context): SharedPreferences {
@@ -183,15 +192,16 @@ class TokenStore(context: Context) {
             primary: () -> SharedPreferences,
             resetCorruptStore: () -> Unit,
             fallback: () -> SharedPreferences,
+            onPrimarySuccess: () -> Unit = {},
         ): SharedPreferences {
             return try {
-                primary()
+                primary().also { runCatching { onPrimarySuccess() } }
             } catch (first: Throwable) {
                 runCatching { Log.w(TAG, "EncryptedSharedPreferences open failed, resetting corrupt store: ${first.message}") }
                 runCatching { resetCorruptStore() }
                     .onFailure { err -> runCatching { Log.w(TAG, "resetCorruptStore failed: ${err.message}") } }
                 try {
-                    primary()
+                    primary().also { runCatching { onPrimarySuccess() } }
                 } catch (second: Throwable) {
                     runCatching { Log.w(TAG, "EncryptedSharedPreferences retry failed, using fallback prefs: ${second.message}") }
                     fallback()

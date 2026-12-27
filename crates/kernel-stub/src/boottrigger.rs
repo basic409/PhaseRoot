@@ -84,35 +84,29 @@ unsafe fn klog(kernel_base: u64, saved_x18: u64, fmt: &[u8], arg: i64) {
     };
 }
 
-/// Path of the controlled-view subject list replayed at boot (NUL-terminated kernel string).
-///
-/// Same one-UID-per-line text format as the allowlist: the operator writes it with the CLI, and the
-/// kernel restores the view policy by itself, so a fed subject keeps its view across a reboot.
+/// Shared state directory prefix for kernel-side replay/policy files.
 #[cfg(target_arch = "aarch64")]
-const VIEW_UIDS_PATH: &[u8] = b"/data/adb/phaseroot/view.uids\0";
+const STATE_DIR_PREFIX: &[u8] = b"/data/adb/phaseroot/";
 
-/// Path of the tree-deny list replayed at boot (NUL-terminated kernel string).
-///
-/// Same one-UID-per-line format: the operator records which identities are convenient for su but must
-/// not hand every process of that uid the module list.
-const TREE_DENY_PATH: &[u8] = b"/data/adb/phaseroot/tree.deny\0";
-
-/// Path of the UID allowlist replayed at boot (NUL-terminated kernel string).
+/// Filename of the controlled-view subject list replayed at boot (NUL-terminated).
 #[cfg(target_arch = "aarch64")]
-const ALLOW_UIDS_PATH: &[u8] = b"/data/adb/phaseroot/allow.uids\0";
+const VIEW_UIDS_PATH: &[u8] = b"view.uids\0";
 
-/// Path of the SVE kernel extension feature flags replayed at boot (NUL-terminated kernel string).
+/// Filename of the tree-deny list replayed at boot (NUL-terminated).
 #[cfg(target_arch = "aarch64")]
-const SVE_EXT_PATH: &[u8] = b"/data/adb/phaseroot/sve.ext\0";
+const TREE_DENY_PATH: &[u8] = b"tree.deny\0";
 
-/// Hard cap on the number of bytes read from the allowlist file (single-shot budget).
+/// Filename of the UID allowlist replayed at boot (NUL-terminated).
 #[cfg(target_arch = "aarch64")]
-/// Replay guard written by the operator side while any revocation is unconfirmed.
-///
-/// While this file exists the kernel must not rebuild any subject table from its derived file: the
-/// derived file is a snapshot of a policy whose revocation has not been confirmed, and replaying it
-/// is how an accepted revocation comes back.
-const REPLAY_BLOCK_PATH: &[u8] = b"/data/adb/phaseroot/replay.block\0";
+const ALLOW_UIDS_PATH: &[u8] = b"allow.uids\0";
+
+/// Filename of the SVE kernel extension feature flags replayed at boot (NUL-terminated).
+#[cfg(target_arch = "aarch64")]
+const SVE_EXT_PATH: &[u8] = b"sve.ext\0";
+
+/// Replay guard filename written by the operator side while any revocation is unconfirmed.
+#[cfg(target_arch = "aarch64")]
+const REPLAY_BLOCK_PATH: &[u8] = b"replay.block\0";
 
 /// Header every derived table carries. A file without it was not written by the current publisher
 /// (an older build, a hand edit, a half-finished migration) and is not a replay source.
@@ -136,97 +130,116 @@ const ENOSYS: i64 = -38;
 #[cfg(target_arch = "aarch64")]
 const EIO: i64 = -5;
 
-/// Maximum number of UID entries replayed into State (matches the su-channel table size).
-const MAX_REPLAY_UIDS: usize = crate::protocol::POLICY_UID_SLOTS;
+/// Maximum number of streaming `kernel_read` rounds during boot replay (32 * 512 B = 16 KiB).
+#[cfg(target_arch = "aarch64")]
+const MAX_STREAM_READ_ROUNDS: u32 = 32;
 
-/// Stack-resident UID list parsed from the allowlist file.
+/// Streaming chunk-safe parser for `#pr-table v1` UID files.
 ///
-/// Fixed capacity, no allocation: the parser writes in place and stops at MAX_REPLAY_UIDS entries,
-/// which is exactly the number of slots the kernel table holds.
-#[derive(Clone, Copy)]
-struct UidList {
-    uids: [u32; MAX_REPLAY_UIDS],
-    len: usize,
-}
-
-impl UidList {
-    /// Empty list.
-    const fn new() -> Self {
-        Self {
-            uids: [0; MAX_REPLAY_UIDS],
-            len: 0,
-        }
-    }
-
-    /// Filled prefix of the backing array.
-    fn as_slice(&self) -> &[u32] {
-        self.uids.get(..self.len).unwrap_or_default()
-    }
-
-    /// Appends one validated UID, skipping duplicates and silently overflowing past capacity.
-    fn push_token(&mut self, value: u64, overflow: bool) {
-        // uid 0 is rejected by the kernel table itself; drop it here so the counter stays truthful.
-        if overflow || value == 0 || value > u64::from(u32::MAX) {
-            return;
-        }
-        let uid = value as u32;
-        if self.as_slice().contains(&uid) {
-            return;
-        }
-        if let Some(slot) = self.uids.get_mut(self.len) {
-            *slot = uid;
-            self.len += 1;
-        }
-    }
-}
-
-/// Parses the allow.uids text format without allocating.
-///
-/// One decimal UID per line; any non-digit byte terminates a token, so CRLF, blank lines, and
-/// trailing whitespace are tolerated. '#' starts a comment that runs to the next newline (or to the
-/// end of the buffer). Out-of-range values (> u32::MAX) and 0 are dropped, duplicates are collapsed,
-/// and at most MAX_REPLAY_UIDS entries are kept.
+/// Reuses zero heap and O(1) stack so arbitrarily large UID lists (2,500+ entries across 16 KiB)
+/// replay cleanly across 512-byte read boundaries without truncating mid-number.
 #[cfg(any(target_arch = "aarch64", test))]
-fn parse_uid_list(text: &[u8]) -> UidList {
-    let mut list = UidList::new();
-    let mut cur: u64 = 0;
-    let mut in_number = false;
-    let mut overflow = false;
-    let mut in_comment = false;
-    for &b in text {
-        if in_comment {
-            if b == b'\n' {
-                in_comment = false;
-            }
-            continue;
+pub(crate) struct StreamUidParser {
+    cur: u64,
+    in_number: bool,
+    overflow: bool,
+    in_comment: bool,
+    header_matched: u8,
+    header_checked: bool,
+    trusted: bool,
+}
+
+#[cfg(any(target_arch = "aarch64", test))]
+impl StreamUidParser {
+    pub(crate) const fn new() -> Self {
+        Self {
+            cur: 0,
+            in_number: false,
+            overflow: false,
+            in_comment: false,
+            header_matched: 0,
+            header_checked: false,
+            trusted: false,
         }
-        match b {
-            b'0'..=b'9' => {
-                in_number = true;
-                // Saturating arithmetic: a 30-digit run must not become a panic in kernel context.
-                cur = cur.saturating_mul(10).saturating_add(u64::from(b - b'0'));
-                if cur > u64::from(u32::MAX) {
-                    overflow = true;
+    }
+
+    pub(crate) fn is_untrusted(&self) -> bool {
+        self.header_checked && !self.trusted
+    }
+
+    pub(crate) fn feed_byte(&mut self, b: u8) -> Option<u32> {
+        if !self.header_checked {
+            if TABLE_HEADER.get(self.header_matched as usize) == Some(&b) {
+                self.header_matched += 1;
+                if self.header_matched as usize == TABLE_HEADER.len() {
+                    self.header_checked = true;
+                    self.trusted = true;
+                    self.in_comment = true;
                 }
+            } else {
+                self.header_checked = true;
+                self.trusted = false;
             }
-            b'#' if !in_number => in_comment = true,
-            _ => {
-                if in_number {
-                    list.push_token(cur, overflow);
-                    cur = 0;
-                    in_number = false;
-                    overflow = false;
-                }
-                if b == b'#' {
-                    in_comment = true;
-                }
+            return None;
+        }
+        if !self.trusted {
+            return None;
+        }
+        if self.in_comment {
+            self.in_comment = b != b'\n';
+            return None;
+        }
+        let d = b.wrapping_sub(b'0');
+        if d <= 9 {
+            self.in_number = true;
+            self.cur = self.cur.saturating_mul(10).saturating_add(u64::from(d));
+            if self.cur > u64::from(u32::MAX) {
+                self.overflow = true;
+            }
+            return None;
+        }
+        let mut out = None;
+        if self.in_number {
+            out = (!self.overflow && self.cur != 0).then_some(self.cur as u32);
+            self.cur = 0;
+            self.in_number = false;
+            self.overflow = false;
+        }
+        if b == b'#' {
+            self.in_comment = true;
+        }
+        out
+    }
+
+    pub(crate) fn finish_byte(&mut self) -> Option<u32> {
+        if !self.header_checked {
+            self.header_checked = true;
+            self.trusted = false;
+            return None;
+        }
+        let out = (self.trusted && self.in_number && !self.overflow && self.cur != 0)
+            .then_some(self.cur as u32);
+        self.cur = 0;
+        self.in_number = false;
+        self.overflow = false;
+        out
+    }
+
+    #[cfg(test)]
+    pub(crate) fn feed(&mut self, chunk: &[u8], mut on_uid: impl FnMut(u32)) {
+        for &b in chunk {
+            if let Some(uid) = self.feed_byte(b) {
+                on_uid(uid);
             }
         }
     }
-    if in_number {
-        list.push_token(cur, overflow);
+
+    #[cfg(test)]
+    pub(crate) fn finish(&mut self, mut on_uid: impl FnMut(u32)) {
+        if let Some(uid) = self.finish_byte() {
+            on_uid(uid);
+        }
     }
-    list
 }
 
 /// Locates the writable State, initializing it if this is the first use of the boot.
@@ -255,12 +268,17 @@ pub(crate) unsafe fn ensure_state() -> Option<(&'static protocol::State, u64)> {
 /// `name_ptr` must be a validated kernel string pointer.
 #[cfg(target_arch = "aarch64")]
 pub(crate) unsafe fn is_internal_replay_path(name_ptr: u64) -> bool {
+    const PFX: &[u8] = b"/data/adb/phaseroot/";
+    if !unsafe { handshake::cstr_starts_with(name_ptr, PFX) } {
+        return false;
+    }
+    let tail = name_ptr + PFX.len() as u64;
     unsafe {
-        handshake::cstr_eq(name_ptr, ALLOW_UIDS_PATH)
-            || handshake::cstr_eq(name_ptr, VIEW_UIDS_PATH)
-            || handshake::cstr_eq(name_ptr, TREE_DENY_PATH)
-            || handshake::cstr_eq(name_ptr, SVE_EXT_PATH)
-            || handshake::cstr_eq(name_ptr, REPLAY_BLOCK_PATH)
+        handshake::cstr_eq(tail, b"allow.uids\0")
+            || handshake::cstr_eq(tail, b"view.uids\0")
+            || handshake::cstr_eq(tail, b"tree.deny\0")
+            || handshake::cstr_eq(tail, b"sve.ext\0")
+            || handshake::cstr_eq(tail, b"replay.block\0")
     }
 }
 
@@ -390,7 +408,7 @@ pub(crate) unsafe fn note_su_deny(saved_x18: u64, uid: u32, empty: bool) {
 ///
 /// The header check is the whole trust boundary: only a file the current single writer produced
 /// carries it, so a stale or hand-written list cannot restore an authorization on its own.
-#[cfg(any(target_arch = "aarch64", test))]
+#[cfg(test)]
 pub(crate) fn table_is_trusted(text: &[u8]) -> bool {
     text.starts_with(TABLE_HEADER)
 }
@@ -519,16 +537,167 @@ unsafe fn replay_blocked(kernel_base: u64, saved_x18: u64) -> bool {
     true
 }
 
+/// Handle returned by [`open_trusted_file`] for symmetric close/revert/put cleanup.
 #[cfg(target_arch = "aarch64")]
 #[inline(never)]
-unsafe fn replay_table_unblocked(
+unsafe fn read_trusted_file(
     kernel_base: u64,
-    state: &protocol::State,
     saved_x18: u64,
-    kind: u8,
     path: &[u8],
-) -> usize {
-    let mark_done = |unavail: bool| match kind {
+    buf: &mut [u8],
+    max_rounds: u32,
+    mut replay: Option<&mut ReplayCtx<'_>>,
+) -> i64 {
+    let filp = crate::fast_fileio_rva(0);
+    let kread_rva = crate::fast_fileio_rva(1);
+    let fclose_rva = crate::fast_fileio_rva(2);
+    let prep_cred_rva = crate::fast_cred_rva(0);
+    let put_cred_rva = crate::fast_cred_rva(1);
+    if filp == 0 || kread_rva == 0 || fclose_rva == 0 || prep_cred_rva == 0 || put_cred_rva == 0 {
+        return ENOSYS;
+    }
+    let (Some(override_creds), Some(revert_creds)) = (
+        crate::fast_sym_va(SymSlot::OverrideCreds, kernel_base),
+        crate::fast_sym_va(SymSlot::RevertCreds, kernel_base),
+    ) else {
+        return ENOSYS;
+    };
+    extern "C" {
+        fn call_kernel(target: u64, saved_x18: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> i64;
+    }
+    let cred = unsafe { prepare_trusted_cred(kernel_base, saved_x18) };
+    if cred == 0 {
+        return -12;
+    }
+    let old_cred = unsafe { call_kernel(override_creds, saved_x18, cred, 0, 0, 0) } as u64;
+    let mut full_path = [0u8; 48];
+    let mut pos = 0usize;
+    for &b in STATE_DIR_PREFIX {
+        if let Some(slot) = full_path.get_mut(pos) {
+            *slot = b;
+            pos += 1;
+        }
+    }
+    for &b in path {
+        if let Some(slot) = full_path.get_mut(pos) {
+            *slot = b;
+            pos += 1;
+        }
+        if b == 0 {
+            break;
+        }
+    }
+    let file = unsafe {
+        call_kernel(
+            kernel_base + filp,
+            saved_x18,
+            full_path.as_ptr() as u64,
+            0,
+            0,
+            0,
+        )
+    } as u64;
+    let mut total: i64 = 0;
+    let mut err: i64 = 0;
+    if handshake::is_valid_kernel_ptr(file) {
+        let mut pos: i64 = 0;
+        let kread_va = kernel_base + kread_rva;
+        for _ in 0..max_rounds {
+            let (dst, want) = if replay.is_some() {
+                (buf.as_mut_ptr() as u64, buf.len())
+            } else {
+                let done = total as usize;
+                let Some(w) = buf.len().checked_sub(done) else {
+                    break;
+                };
+                if w == 0 {
+                    break;
+                }
+                (unsafe { buf.as_mut_ptr().add(done) } as u64, w)
+            };
+            let n = unsafe {
+                call_kernel(
+                    kread_va,
+                    saved_x18,
+                    file,
+                    dst,
+                    want as u64,
+                    &mut pos as *mut i64 as u64,
+                )
+            };
+            if n <= 0 {
+                if n < 0 && total == 0 {
+                    err = n;
+                }
+                break;
+            }
+            let got = (n as usize).min(want);
+            total = total.saturating_add(got as i64);
+            if let Some(ctx) = replay.as_deref_mut() {
+                if let Some(chunk) = buf.get(..got) {
+                    for &b in chunk {
+                        if let Some(uid) = ctx.parser.feed_byte(b) {
+                            unsafe { ctx.apply_uid(uid) };
+                        }
+                    }
+                    if ctx.parser.is_untrusted() {
+                        break;
+                    }
+                }
+            } else if got < want {
+                break;
+            }
+        }
+        let _ = unsafe { call_kernel(kernel_base + fclose_rva, saved_x18, file, 0, 0, 0) };
+    } else {
+        let raw = file as i64;
+        err = if raw < 0 { raw } else { EIO };
+    }
+    if old_cred != 0 {
+        let _ = unsafe { call_kernel(revert_creds, saved_x18, old_cred, 0, 0, 0) };
+    }
+    let _ = unsafe { call_kernel(kernel_base + put_cred_rva, saved_x18, cred, 0, 0, 0) };
+    if total == 0 && err != 0 {
+        err
+    } else {
+        total
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+struct ReplayCtx<'a> {
+    kernel_base: u64,
+    state: &'a protocol::State,
+    kind: u8,
+    parser: StreamUidParser,
+    applied: usize,
+    complete: bool,
+    ext_seen: bool,
+    ext_flags: u32,
+}
+
+#[cfg(target_arch = "aarch64")]
+impl ReplayCtx<'_> {
+    #[inline(never)]
+    unsafe fn apply_uid(&mut self, uid: u32) {
+        if self.kind == 4 {
+            if !self.ext_seen {
+                self.ext_flags = uid;
+                self.ext_seen = true;
+            }
+        } else if unsafe {
+            handshake::state_table_set(self.state, self.kernel_base, self.kind, uid, true)
+        } {
+            self.applied += 1;
+        } else {
+            self.complete = false;
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn mark_table_done(kernel_base: u64, state: &protocol::State, kind: u8, unavail: bool) {
+    match kind {
         1 => state.mark_allow_applied(),
         2 => state.mark_view_applied(),
         3 => {
@@ -544,63 +713,77 @@ unsafe fn replay_table_unblocked(
                 ext.mark_ext_applied();
             }
         }
-    };
-    let mut buf = [0u8; MAX_READ_BYTES];
-    // SAFETY: EL1 hook context, stack buffer bounded by MAX_READ_BYTES.
-    let bytes = unsafe { read_uids_file(kernel_base, saved_x18, path, &mut buf) };
-    if bytes == -2 {
-        // Clean /data or early boot before phaseroot files exist: leave the gate open so a later
-        // retry (throttled by BootReplayCtl) can establish it once /data is mounted.
-        return 0;
     }
-    if bytes < 0 || bytes as usize >= buf.len() {
-        if kind >= 3 {
-            mark_done(true);
-        }
-        return 0;
-    }
-    let Some(text) = buf.get(..bytes as usize) else {
-        if kind >= 3 {
-            mark_done(true);
-        }
-        return 0;
-    };
-    if !table_is_trusted(text) {
-        mark_done(true);
-        return 0;
-    }
-    let list = parse_uid_list(text);
-    if kind == 4 {
-        if let Some(ext) = unsafe { crate::locate_sve_ext(kernel_base) } {
-            let flags = list.as_slice().first().copied().unwrap_or(0);
-            ext.set_feat_flags(flags);
-        }
-        return 0;
-    }
-    let mut applied = 0usize;
-    let mut complete = true;
-    for uid in list.as_slice() {
-        let ok = unsafe { handshake::state_table_set(state, kernel_base, kind, *uid, true) };
-        if ok {
-            applied += 1;
-        } else {
-            complete = false;
-        }
-    }
-    mark_done(!complete);
-    applied
 }
 
-/// Opens /data/adb/phaseroot/allow.uids under a trusted temporary root cred and reads at most buf.len()
-/// bytes.
-///
-/// Returns the number of bytes written into buf (> 0) or a negative errno. Every failure is logged
-/// here with its reason, so the caller only has to act on the result: revert_creds and put_cred run
-/// on all paths, after the file is closed and before returning.
-///
-/// # Safety
-///
-/// Must run at EL1 from the do_filp_open hook with a valid saved_x18 SCS pointer.
+#[cfg(target_arch = "aarch64")]
+#[inline(never)]
+unsafe fn replay_table_unblocked(
+    kernel_base: u64,
+    state: &protocol::State,
+    saved_x18: u64,
+    kind: u8,
+    path: &[u8],
+) -> usize {
+    let mut ctx = ReplayCtx {
+        kernel_base,
+        state,
+        kind,
+        parser: StreamUidParser::new(),
+        applied: 0,
+        complete: true,
+        ext_seen: false,
+        ext_flags: 0,
+    };
+    let mut buf = [0u8; MAX_READ_BYTES];
+    let total = unsafe {
+        read_trusted_file(
+            kernel_base,
+            saved_x18,
+            path,
+            &mut buf,
+            MAX_STREAM_READ_ROUNDS,
+            Some(&mut ctx),
+        )
+    };
+    if total == -2 {
+        return 0;
+    }
+    if total < 0 {
+        if kind >= 3 {
+            unsafe { mark_table_done(kernel_base, state, kind, true) };
+        }
+        return 0;
+    }
+    if total == 0 {
+        unsafe { mark_table_done(kernel_base, state, kind, false) };
+        return 0;
+    }
+    if let Some(uid) = ctx.parser.finish_byte() {
+        unsafe { ctx.apply_uid(uid) };
+    }
+    if kind == 4 && !ctx.parser.is_untrusted() {
+        if let Some(ext) = unsafe { crate::locate_sve_ext(kernel_base) } {
+            ext.set_feat_flags(ctx.ext_flags);
+        }
+        return 0;
+    }
+    unsafe {
+        mark_table_done(
+            kernel_base,
+            state,
+            kind,
+            ctx.parser.is_untrusted() || !ctx.complete,
+        )
+    };
+    if ctx.parser.is_untrusted() {
+        0
+    } else {
+        ctx.applied
+    }
+}
+
+/// Opens a file under a trusted temporary root cred and reads at most `buf.len()` bytes.
 #[cfg(target_arch = "aarch64")]
 pub(crate) unsafe fn read_uids_file(
     kernel_base: u64,
@@ -608,134 +791,7 @@ pub(crate) unsafe fn read_uids_file(
     path: &[u8],
     buf: &mut [u8],
 ) -> i64 {
-    let filp = crate::fast_fileio_rva(0);
-    let kread = crate::fast_fileio_rva(1);
-    let fclose = crate::fast_fileio_rva(2);
-    if filp == 0 || kread == 0 || fclose == 0 {
-        unsafe { kdiag(kernel_base, saved_x18, b"no fileio symbols\0", 0) };
-        return ENOSYS;
-    }
-    let prep_cred_rva = crate::fast_cred_rva(0);
-    let put_cred_rva = crate::fast_cred_rva(1);
-    if prep_cred_rva == 0 || put_cred_rva == 0 {
-        unsafe { kdiag(kernel_base, saved_x18, b"no cred helpers\0", 0) };
-        return ENOSYS;
-    }
-    let Some(override_creds) = crate::fast_sym_va(SymSlot::OverrideCreds, kernel_base) else {
-        unsafe { kdiag(kernel_base, saved_x18, b"no override_creds\0", 0) };
-        return ENOSYS;
-    };
-    let Some(revert_creds) = crate::fast_sym_va(SymSlot::RevertCreds, kernel_base) else {
-        unsafe { kdiag(kernel_base, saved_x18, b"no revert_creds\0", 0) };
-        return ENOSYS;
-    };
-    let Some(secbits_off) = cred_securebits_offset_fast() else {
-        unsafe { kdiag(kernel_base, saved_x18, b"no securebits off\0", 0) };
-        return ENOSYS;
-    };
-    extern "C" {
-        fn call_kernel(target: u64, saved_x18: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> i64;
-    }
-
-    // A temporary root cred instead of init_cred: init_cred carries the kernel domain SID, and the
-    // kernel domain is denied adb_data_file / metadata_file reads outright (observed err=13 on
-    // device). The temporary cred inherits the same SID, but we mark it trusted so our stateless
-    // avc_denied hook allows the denial instead. prepare_kernel_cred allocates with GFP_KERNEL, which
-    // is fine here: do_filp_open runs in process context, never in an atomic section.
-    // Prefer `&init_task` so the cloned cred is guaranteed uid 0 regardless of which process
-    // triggered boot replay; fall back to `current` only when legacy configs omit slot 25.
-    let task = crate::fast_sym_va(SymSlot::InitTask, kernel_base)
-        .unwrap_or_else(|| unsafe { handshake::current_task_ptr() });
-    let cred = unsafe { call_kernel(kernel_base + prep_cred_rva, saved_x18, task, 0, 0, 0) } as u64;
-    if !handshake::is_valid_kernel_ptr(cred) {
-        unsafe { kdiag(kernel_base, saved_x18, b"cred prep failed\0", 0) };
-        return -12; // -ENOMEM
-    }
-    // SAFETY: cred is a freshly allocated struct cred owned by this thread; securebits is a plain
-    // 4-byte field, so a single aligned read-modify-write is sufficient.
-    unsafe {
-        let bits = handshake::read_u32_at(cred, secbits_off);
-        handshake::write_u32_at(cred, secbits_off, bits | protocol::TRUSTED_AVC_SECUREBIT);
-    }
-
-    // SAFETY: override_creds takes its own reference; it is dropped by revert_creds below.
-    let old_cred = unsafe { call_kernel(override_creds, saved_x18, cred, 0, 0, 0) } as u64;
-    // SAFETY: path is a NUL-terminated kernel string supplied by this module; O_RDONLY is 0.
-    let file =
-        unsafe { call_kernel(kernel_base + filp, saved_x18, path.as_ptr() as u64, 0, 0, 0) } as u64;
-
-    let mut total: i64 = 0;
-    let mut err: i64 = 0;
-    if handshake::is_valid_kernel_ptr(file) {
-        let mut pos: i64 = 0;
-        let mut rounds = 0u32;
-        while rounds < MAX_READ_ROUNDS {
-            rounds += 1;
-            let done = total as usize;
-            let Some(want) = buf.len().checked_sub(done) else {
-                break;
-            };
-            if want == 0 {
-                break;
-            }
-            let dst = unsafe { buf.as_mut_ptr().add(done) } as u64;
-            let pos_ptr = &mut pos as *mut i64 as u64;
-            // SAFETY: file is a live struct file * opened above; dst is inside buf
-            // (done + want == buf.len()); pos is a stack loff_t.
-            let n = unsafe {
-                call_kernel(
-                    kernel_base + kread,
-                    saved_x18,
-                    file,
-                    dst,
-                    want as u64,
-                    pos_ptr,
-                )
-            };
-            if n <= 0 {
-                // 0 is EOF; a negative value is an errno for the first round only.
-                if n < 0 && total == 0 {
-                    err = n;
-                }
-                break;
-            }
-            match total.checked_add(n) {
-                Some(next) if next as usize <= buf.len() => total = next,
-                // A driver that claims more than we asked for: keep what we trust and stop.
-                _ => break,
-            }
-            if (n as usize) < want {
-                break;
-            }
-        }
-        // SAFETY: same live struct file *; filp_close drops the reference (id unused).
-        let _ = unsafe { call_kernel(kernel_base + fclose, saved_x18, file, 0, 0, 0) };
-    } else {
-        let raw = file as i64;
-        err = if raw < 0 { raw } else { EIO };
-    }
-    if old_cred != 0 {
-        // SAFETY: symmetrically restores the caller's credentials, exactly once, on every path.
-        let _ = unsafe { call_kernel(revert_creds, saved_x18, old_cred, 0, 0, 0) };
-    }
-    // Drop the prepare_kernel_cred reference exactly once, on every path. It runs after revert_creds
-    // (which releases the reference override_creds took) and after filp_close (the open file held its
-    // own reference through f_cred), so the last put is ours alone.
-    let _ = unsafe { call_kernel(kernel_base + put_cred_rva, saved_x18, cred, 0, 0, 0) };
-
-    if total == 0 {
-        if err == 0 && handshake::is_valid_kernel_ptr(file) {
-            // Opened successfully and reached EOF immediately: a legitimately empty file. This has
-            // to be distinguishable from a failure, because "the derived list is empty" is a
-            // decision that must close the replay gate, while "the file did not open" must leave it
-            // open for a later attempt.
-            return 0;
-        }
-        let err = if err == 0 { -2 } else { err }; // -ENOENT: exists but yielded no bytes.
-        unsafe { kdiag(kernel_base, saved_x18, b"read failed err=%d\0", -err) };
-        return err;
-    }
-    total
+    unsafe { read_trusted_file(kernel_base, saved_x18, path, buf, MAX_READ_ROUNDS, None) }
 }
 
 /// Runs the allowlist replay once per boot.
@@ -790,13 +846,6 @@ pub unsafe fn maybe_trigger(filename_ptr: u64, saved_x18: u64) {
     let Some((state, kernel_base)) = (unsafe { ensure_state() }) else {
         return;
     };
-    // Idempotence gate: once every table (and sve.ext when available) has been established this
-    // boot, every later /data open is a no-op and stays silent.
-    let ext_done = unsafe { crate::locate_sve_ext(kernel_base) }
-        .is_none_or(protocol::SveRuntimeExt::ext_applied);
-    if state.allow_applied() && state.view_applied() && state.tree_applied() && ext_done {
-        return;
-    }
     let ctl = unsafe { crate::locate_replay_ctl(kernel_base) };
     if let Some(ctl) = ctl {
         let entered = if is_entry {
@@ -819,62 +868,66 @@ pub unsafe fn maybe_trigger(filename_ptr: u64, saved_x18: u64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_uid_list, table_is_trusted, MAX_REPLAY_UIDS};
+    use super::{table_is_trusted, StreamUidParser};
+
+    fn parse_stream_chunks(chunks: &[&[u8]]) -> (Vec<u32>, bool) {
+        let mut p = StreamUidParser::new();
+        let mut out = Vec::new();
+        for c in chunks {
+            p.feed(c, |u| out.push(u));
+        }
+        p.finish(|u| out.push(u));
+        (out, p.is_untrusted())
+    }
 
     #[test]
     fn only_a_header_carrying_table_is_a_replay_source() {
         assert!(table_is_trusted(b"#pr-table v1\n2000\n"));
         assert!(table_is_trusted(b"#pr-table v1\n"));
         assert!(table_is_trusted(b"#pr-table v1 gen=53\n2000\n"));
-        // A file from an older writer (or a hand edit) has no header and must not restore anything.
         assert!(!table_is_trusted(b"2000\n10315\n"));
         assert!(!table_is_trusted(b""));
-        // A different format version is not this parser's input, and neither is a lookalike.
         assert!(!table_is_trusted(b"#pr-table v2 gen=7\n2000\n"));
         assert!(!table_is_trusted(b"#pr-tableX v1\n2000\n"));
     }
 
     #[test]
-    fn parses_the_documented_one_uid_per_line_format() {
-        let list = parse_uid_list(b"2000\n10315\n");
-        assert_eq!(list.as_slice(), &[2000, 10315]);
-    }
+    fn stream_parser_handles_chunk_boundaries_and_large_lists() {
+        let (uids, bad) =
+            parse_stream_chunks(&[b"#pr-tab", b"le v1 gen=3\n103", b"00\n2000\r\n10", b"400"]);
+        assert!(!bad);
+        assert_eq!(uids, vec![10300, 2000, 10400]);
 
-    #[test]
-    fn tolerates_crlf_blanks_and_missing_trailing_newline() {
-        let list = parse_uid_list(b"\r\n2000\r\n\r\n  10315 \r\n\n7");
-        assert_eq!(list.as_slice(), &[2000, 10315, 7]);
-    }
-
-    #[test]
-    fn comment_lines_are_ignored_to_the_next_newline() {
-        let list = parse_uid_list(b"# header 999\n2000 # trailing\n#10315\n42\n");
-        assert_eq!(list.as_slice(), &[2000, 42]);
-    }
-
-    #[test]
-    fn rejects_zero_and_out_of_range_values() {
-        // 0 is dropped, u32::MAX is kept, u32::MAX + 1 and a 20-digit run overflow, and "0x10"
-        // is two tokens ("0" dropped, "10" kept) because hex notation is not part of the format.
-        let list = parse_uid_list(b"0\n4294967295\n4294967296\n99999999999999999999\n0x10\n");
-        assert_eq!(list.as_slice(), &[u32::MAX, 10]);
-    }
-
-    #[test]
-    fn collapses_duplicates_and_caps_at_the_table_size() {
-        let mut text = Vec::new();
-        for i in 0..(MAX_REPLAY_UIDS + 20) {
-            text.extend_from_slice(format!("{}\n", 200_000 + i).as_bytes());
+        // Over 180 UIDs (> 1024 bytes) streamed in 512-byte chunks without truncation.
+        let mut body = String::from("#pr-table v1\n");
+        for i in 0..180u32 {
+            body.push_str(&format!("{}\n", 10_000 + i));
         }
-        // A duplicate of the first entry must not consume another slot.
-        text.extend_from_slice(b"200000\n");
-        let list = parse_uid_list(&text);
-        assert_eq!(list.as_slice().len(), MAX_REPLAY_UIDS);
-        assert_eq!(list.as_slice().first(), Some(&200_000));
-        assert_eq!(
-            list.as_slice().last(),
-            Some(&(200_000 + MAX_REPLAY_UIDS as u32 - 1))
-        );
+        assert!(body.len() > 1024);
+        let bytes = body.as_bytes();
+        let mut p = StreamUidParser::new();
+        let mut got = Vec::new();
+        for chunk in bytes.chunks(512) {
+            p.feed(chunk, |u| got.push(u));
+        }
+        p.finish(|u| got.push(u));
+        assert!(!p.is_untrusted());
+        assert_eq!(got.len(), 180);
+        assert_eq!(got.first(), Some(&10_000));
+        assert_eq!(got.last(), Some(&10_179));
+    }
+
+    #[test]
+    fn stream_parser_rejects_bad_headers_and_invalid_values() {
+        let (uids, bad) = parse_stream_chunks(&[b"2000\n10315\n"]);
+        assert!(bad);
+        assert!(uids.is_empty());
+
+        let (uids, bad) = parse_stream_chunks(&[
+            b"#pr-table v1\n# comment 999\n0\n4294967295\n4294967296\n99999999999999999999\n0x10\n",
+        ]);
+        assert!(!bad);
+        assert_eq!(uids, vec![u32::MAX, 10]);
     }
 
     /// Guards the in-place zeroing used by the kernel-side State initializer: the read-only
@@ -958,11 +1011,15 @@ mod tests {
 
     #[test]
     fn empty_or_garbage_input_yields_no_entries() {
-        assert!(parse_uid_list(b"").as_slice().is_empty());
-        assert!(parse_uid_list(b"#only a comment\n\n   ")
-            .as_slice()
+        assert!(parse_stream_chunks(&[b"#pr-table v1\n"]).0.is_empty());
+        assert!(
+            parse_stream_chunks(&[b"#pr-table v1\n#only a comment\n\n   "])
+                .0
+                .is_empty()
+        );
+        assert!(parse_stream_chunks(&[b"#pr-table v1\nabc-def"])
+            .0
             .is_empty());
-        assert!(parse_uid_list(b"abc-def").as_slice().is_empty());
     }
 
     #[test]
@@ -971,16 +1028,16 @@ mod tests {
         assert!(!table_is_trusted(b"3\n"));
         assert!(table_is_trusted(b"#pr-table v1\n"));
         assert_eq!(
-            parse_uid_list(b"#pr-table v1\n0\n")
-                .as_slice()
+            parse_stream_chunks(&[b"#pr-table v1\n0\n"])
+                .0
                 .first()
                 .copied()
                 .unwrap_or(0),
             0
         );
         assert_eq!(
-            parse_uid_list(b"#pr-table v1\n3\n")
-                .as_slice()
+            parse_stream_chunks(&[b"#pr-table v1\n3\n"])
+                .0
                 .first()
                 .copied()
                 .unwrap_or(0)
@@ -988,8 +1045,8 @@ mod tests {
             SVE_FEAT_KGSL | SVE_FEAT_PID_CLOCK
         );
         assert_eq!(
-            parse_uid_list(b"#pr-table v1\n65535\n")
-                .as_slice()
+            parse_stream_chunks(&[b"#pr-table v1\n65535\n"])
+                .0
                 .first()
                 .copied()
                 .unwrap_or(0)

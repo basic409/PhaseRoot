@@ -100,18 +100,18 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.phaseroot.manager.BuildConfig
 import com.phaseroot.manager.data.model.KernelStatus
 import com.phaseroot.manager.data.model.SelfTestResult
-import com.phaseroot.manager.util.AppUpdatePhase
 import com.phaseroot.manager.util.GitHubUpdateChecker
 import com.phaseroot.manager.util.KernelUpdateState
 import com.phaseroot.manager.ui.components.AnimatedMetricText
 import com.phaseroot.manager.ui.components.AntCard
 import com.phaseroot.manager.ui.components.AntDivider
+import com.phaseroot.manager.ui.components.AppUpdateActionFooter
 import com.phaseroot.manager.ui.components.KernelRingState
-import com.phaseroot.manager.ui.components.MarkdownText
 import com.phaseroot.manager.ui.components.MigrationDialog
 import com.phaseroot.manager.ui.components.PhaseRootMark
 import com.phaseroot.manager.ui.components.PhaseRootPullToRefreshBox
 import com.phaseroot.manager.ui.components.PhaseRootSnackbarHost
+import com.phaseroot.manager.ui.components.ReleaseNotesPanel
 import com.phaseroot.manager.ui.components.ShimmerCard
 import com.phaseroot.manager.ui.components.StaggeredEntrance
 import com.phaseroot.manager.ui.components.StatusPulseRing
@@ -336,14 +336,17 @@ fun HomeScreen(
                                     val ctx = LocalContext.current
                                     val notesExpanded = state.appUpdateNotesExpanded
                                     val dl = state.appUpdateDownload
-                                    val isDownloading = dl.phase == AppUpdatePhase.DOWNLOADING
-                                    val isReadyToInstall = dl.phase == AppUpdatePhase.READY_TO_INSTALL
                                     val headInteraction = remember { MutableInteractionSource() }
                                     val headPressed by headInteraction.collectIsPressedAsState()
                                     val headPressBg by animateColorAsState(
                                         targetValue = if (headPressed) colors.surface2.copy(alpha = if (colors.isDark) 0.75f else 0.65f) else colors.surface2.copy(alpha = 0f),
                                         animationSpec = tween(if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else 140),
                                         label = "app_update_head_press",
+                                    )
+                                    val chevronRotation by animateFloatAsState(
+                                        targetValue = if (notesExpanded) 180f else 0f,
+                                        animationSpec = tween(if (reducedMotion) MotionSpecs.REDUCED_FADE_MS else 220),
+                                        label = "app_update_chevron",
                                     )
                                     AntCard(
                                         shape = RoundedCornerShape(18.dp),
@@ -357,7 +360,7 @@ fun HomeScreen(
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .padding(14.dp),
-                                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                                            verticalArrangement = Arrangement.spacedBy(12.dp),
                                         ) {
                                             Row(
                                                 modifier = Modifier
@@ -376,33 +379,61 @@ fun HomeScreen(
                                             ) {
                                                 Surface(
                                                     shape = RoundedCornerShape(12.dp),
-                                                    color = colors.surface2,
+                                                    color = colors.statusActive.copy(alpha = 0.12f),
                                                     tonalElevation = 0.dp,
                                                     shadowElevation = 0.dp,
                                                     border = null,
-                                                    modifier = Modifier.size(34.dp),
+                                                    modifier = Modifier.size(36.dp),
                                                 ) {
                                                     Box(contentAlignment = Alignment.Center) {
                                                         Icon(
                                                             imageVector = Icons.Rounded.SystemUpdateAlt,
                                                             contentDescription = null,
-                                                            tint = colors.textPrimary,
+                                                            tint = colors.statusActive,
                                                             modifier = Modifier.size(18.dp),
                                                         )
                                                     }
                                                 }
-                                                Column(modifier = Modifier.weight(1f)) {
-                                                    Text(
-                                                        text = "新版本 ${appUpdate.tagName}",
-                                                        style = MaterialTheme.typography.titleSmall,
-                                                        color = colors.textPrimary,
-                                                    )
+                                                Column(
+                                                    modifier = Modifier.weight(1f),
+                                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                                ) {
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                    ) {
+                                                        Text(
+                                                            text = "发现新版本",
+                                                            style = MaterialTheme.typography.titleSmall,
+                                                            color = colors.textPrimary,
+                                                        )
+                                                        Surface(
+                                                            shape = RoundedCornerShape(999.dp),
+                                                            color = colors.statusActive.copy(alpha = 0.12f),
+                                                            border = null,
+                                                        ) {
+                                                            Text(
+                                                                text = appUpdate.tagName,
+                                                                style = PhaseRootMonoStyle,
+                                                                color = colors.statusActive,
+                                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 1.dp),
+                                                            )
+                                                        }
+                                                    }
                                                     Text(
                                                         text = if (notesExpanded) "点击收起更新日志" else "点击展开更新日志",
                                                         style = MaterialTheme.typography.labelSmall,
-                                                        color = colors.primaryText,
+                                                        color = colors.textSecondary,
                                                     )
                                                 }
+                                                Icon(
+                                                    imageVector = Icons.Rounded.ExpandMore,
+                                                    contentDescription = if (notesExpanded) "收起更新日志" else "展开更新日志",
+                                                    tint = colors.textSecondary,
+                                                    modifier = Modifier
+                                                        .size(20.dp)
+                                                        .graphicsLayer { rotationZ = chevronRotation },
+                                                )
                                                 Surface(
                                                     onClick = viewModel::dismissAppUpdateBanner,
                                                     shape = CircleShape,
@@ -424,144 +455,20 @@ fun HomeScreen(
                                                 enter = fadeIn(MotionSpecs.standardTween(160)) + expandVertically(MotionSpecs.drawerTween(200)),
                                                 exit = fadeOut(MotionSpecs.fastExitTween()) + shrinkVertically(MotionSpecs.drawerTween(160)),
                                             ) {
-                                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                                    Surface(
-                                                        shape = RoundedCornerShape(14.dp),
-                                                        color = colors.surface2,
-                                                        tonalElevation = 0.dp,
-                                                        shadowElevation = 0.dp,
-                                                        border = null,
-                                                        modifier = Modifier.fillMaxWidth(),
-                                                    ) {
-                                                        MarkdownText(
-                                                            markdown = appUpdate.releaseNotes,
-                                                            modifier = Modifier.padding(12.dp),
-                                                        )
-                                                    }
-                                                    if (isDownloading) {
-                                                        val pct = dl.progress?.let { (it * 100f).toInt().coerceIn(0, 100) }
-                                                        val progressLabel = if (pct != null) {
-                                                            "正在下载 $pct% · ${formatBytes(dl.downloadedBytes)} / ${formatBytes(dl.totalBytes)}"
-                                                        } else {
-                                                            "正在下载 · ${formatBytes(dl.downloadedBytes)}"
-                                                        }
-                                                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                                            Text(
-                                                                text = progressLabel,
-                                                                style = PhaseRootMonoStyle,
-                                                                color = colors.textSecondary,
-                                                            )
-                                                            Box(
-                                                                modifier = Modifier
-                                                                    .fillMaxWidth()
-                                                                    .height(6.dp)
-                                                                    .clip(RoundedCornerShape(999.dp))
-                                                                    .background(colors.surface2),
-                                                            ) {
-                                                                Box(
-                                                                    modifier = Modifier
-                                                                        .fillMaxWidth(dl.progress ?: 0.25f)
-                                                                        .height(6.dp)
-                                                                        .clip(RoundedCornerShape(999.dp))
-                                                                        .background(colors.statusActive),
-                                                                )
-                                                            }
-                                                        }
-                                                    }
-                                                    if (dl.phase == AppUpdatePhase.READY_TO_INSTALL) {
-                                                        Surface(
-                                                            shape = RoundedCornerShape(14.dp),
-                                                            color = colors.statusActive.copy(alpha = 0.12f),
-                                                            tonalElevation = 0.dp,
-                                                            shadowElevation = 0.dp,
-                                                            border = null,
-                                                            modifier = Modifier.fillMaxWidth(),
-                                                        ) {
-                                                            Text(
-                                                                text = if (dl.needsInstallPermission) {
-                                                                    "已下载完成，请在系统页面允许安装未知应用后点击「立即安装」"
-                                                                } else {
-                                                                    "安装包已就绪，点击「立即安装」拉起系统安装器"
-                                                                },
-                                                                style = MaterialTheme.typography.bodySmall,
-                                                                color = colors.statusActive,
-                                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                                                            )
-                                                        }
-                                                    }
-                                                    if (dl.phase == AppUpdatePhase.ERROR && !dl.errorMessage.isNullOrBlank()) {
-                                                        Surface(
-                                                            shape = RoundedCornerShape(14.dp),
-                                                            color = colors.statusDanger.copy(alpha = 0.12f),
-                                                            tonalElevation = 0.dp,
-                                                            shadowElevation = 0.dp,
-                                                            border = null,
-                                                            modifier = Modifier.fillMaxWidth(),
-                                                        ) {
-                                                            Text(
-                                                                text = dl.errorMessage,
-                                                                style = MaterialTheme.typography.bodySmall,
-                                                                color = colors.statusDanger,
-                                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                                                            )
-                                                        }
-                                                    }
-                                                    Row(
-                                                        modifier = Modifier.fillMaxWidth(),
-                                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                                    ) {
-                                                        androidx.compose.material3.OutlinedButton(
-                                                            onClick = {
-                                                                if (isDownloading) {
-                                                                    viewModel.cancelAppUpdateDownload()
-                                                                } else {
-                                                                    runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(appUpdate.htmlUrl))) }
-                                                                }
-                                                            },
-                                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
-                                                            modifier = Modifier.weight(1f).height(44.dp).pressScale(),
-                                                            shape = RoundedCornerShape(14.dp),
-                                                            border = BorderStroke(1.dp, colors.outlineSubtle),
-                                                        ) {
-                                                            Text(
-                                                                text = if (isDownloading) "取消下载" else "发布页",
-                                                                style = MaterialTheme.typography.labelLarge,
-                                                                color = colors.textPrimary,
-                                                                maxLines = 1,
-                                                                softWrap = false,
-                                                                overflow = TextOverflow.Ellipsis,
-                                                            )
-                                                        }
-                                                        Button(
-                                                            onClick = {
-                                                                if (isReadyToInstall) {
-                                                                    viewModel.installDownloadedAppUpdate()
-                                                                } else {
-                                                                    viewModel.startAppHotUpdate()
-                                                                }
-                                                            },
-                                                            enabled = !isDownloading,
-                                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
-                                                            modifier = Modifier.weight(1f).height(44.dp).pressScale(enabled = !isDownloading),
-                                                            shape = RoundedCornerShape(14.dp),
-                                                            colors = ButtonDefaults.buttonColors(
-                                                                containerColor = colors.primary,
-                                                                contentColor = colors.onPrimary,
-                                                            ),
-                                                        ) {
-                                                            Text(
-                                                                text = when {
-                                                                    isDownloading -> "下载中…"
-                                                                    isReadyToInstall -> "立即安装"
-                                                                    else -> "立即更新"
-                                                                },
-                                                                style = MaterialTheme.typography.labelLarge,
-                                                                maxLines = 1,
-                                                                softWrap = false,
-                                                                overflow = TextOverflow.Ellipsis,
-                                                            )
-                                                        }
-                                                    }
+                                                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                                    ReleaseNotesPanel(
+                                                        markdown = appUpdate.releaseNotes,
+                                                        maxHeight = if (isExpandedWidth) 360.dp else 300.dp,
+                                                    )
+                                                    AppUpdateActionFooter(
+                                                        downloadState = dl,
+                                                        onOpenReleasePage = {
+                                                            runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(appUpdate.htmlUrl))) }
+                                                        },
+                                                        onCancelDownload = viewModel::cancelAppUpdateDownload,
+                                                        onStartDownload = viewModel::startAppHotUpdate,
+                                                        onInstallReady = viewModel::installDownloadedAppUpdate,
+                                                    )
                                                 }
                                             }
                                         }
@@ -1428,10 +1335,4 @@ private fun HashCopyRow(
             )
         }
     }
-}
-
-private fun formatBytes(bytes: Long): String {
-    if (bytes <= 0L) return "0 B"
-    val mb = bytes / (1024.0 * 1024.0)
-    return if (mb >= 1.0) String.format("%.1f MB", mb) else String.format("%.0f KB", bytes / 1024.0)
 }

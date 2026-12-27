@@ -625,6 +625,30 @@ pub struct HookElfOffsets {
     pub stub_clock_getres: usize,
     /// `__orig_clock_getres` offset (stock resume trampoline; 0 when absent).
     pub orig_clock_getres: usize,
+    /// `__stub_pid_kill` offset (cross-PID signal consistency; 0 when absent).
+    pub stub_pid_kill: usize,
+    /// `__orig_pid_kill` offset (stock resume trampoline; 0 when absent).
+    pub orig_pid_kill: usize,
+    /// `__stub_pid_tgkill` offset (cross-PID/TID signal consistency; 0 when absent).
+    pub stub_pid_tgkill: usize,
+    /// `__orig_pid_tgkill` offset (stock resume trampoline; 0 when absent).
+    pub orig_pid_tgkill: usize,
+    /// `__stub_pid_pidfd_open` offset (cross-PID pidfd consistency; 0 when absent).
+    pub stub_pid_pidfd_open: usize,
+    /// `__orig_pid_pidfd_open` offset (stock resume trampoline; 0 when absent).
+    pub orig_pid_pidfd_open: usize,
+    /// `__stub_pid_getpgid` offset (cross-PID pgid consistency; 0 when absent).
+    pub stub_pid_getpgid: usize,
+    /// `__orig_pid_getpgid` offset (stock resume trampoline; 0 when absent).
+    pub orig_pid_getpgid: usize,
+    /// `__stub_pid_getsid` offset (cross-PID sid consistency; 0 when absent).
+    pub stub_pid_getsid: usize,
+    /// `__orig_pid_getsid` offset (stock resume trampoline; 0 when absent).
+    pub orig_pid_getsid: usize,
+    /// `__stub_pid_sched_aff` offset (cross-PID sched_getaffinity consistency; 0 when absent).
+    pub stub_pid_sched_aff: usize,
+    /// `__orig_pid_sched_aff` offset (stock resume trampoline; 0 when absent).
+    pub orig_pid_sched_aff: usize,
     /// `__stub_init_module` offset (module blacklist hook; 0 when absent).
     pub stub_init_module: usize,
     /// `__orig_init_module` offset (stock resume trampoline; 0 when absent).
@@ -696,6 +720,18 @@ pub fn find_hook_symbols(elf_path: &Path) -> Result<HookElfOffsets, BlobError> {
     let mut orig_clock_gettime = None;
     let mut stub_clock_getres = None;
     let mut orig_clock_getres = None;
+    let mut stub_pid_kill = None;
+    let mut orig_pid_kill = None;
+    let mut stub_pid_tgkill = None;
+    let mut orig_pid_tgkill = None;
+    let mut stub_pid_pidfd_open = None;
+    let mut orig_pid_pidfd_open = None;
+    let mut stub_pid_getpgid = None;
+    let mut orig_pid_getpgid = None;
+    let mut stub_pid_getsid = None;
+    let mut orig_pid_getsid = None;
+    let mut stub_pid_sched_aff = None;
+    let mut orig_pid_sched_aff = None;
     let mut orig_slow_avc_audit = None;
     let mut stub_init_module = None;
     let mut orig_init_module = None;
@@ -744,6 +780,18 @@ pub fn find_hook_symbols(elf_path: &Path) -> Result<HookElfOffsets, BlobError> {
                             "__orig_clock_gettime" => orig_clock_gettime = Some(st_value),
                             "__stub_clock_getres" => stub_clock_getres = Some(st_value),
                             "__orig_clock_getres" => orig_clock_getres = Some(st_value),
+                            "__stub_pid_kill" => stub_pid_kill = Some(st_value),
+                            "__orig_pid_kill" => orig_pid_kill = Some(st_value),
+                            "__stub_pid_tgkill" => stub_pid_tgkill = Some(st_value),
+                            "__orig_pid_tgkill" => orig_pid_tgkill = Some(st_value),
+                            "__stub_pid_pidfd_open" => stub_pid_pidfd_open = Some(st_value),
+                            "__orig_pid_pidfd_open" => orig_pid_pidfd_open = Some(st_value),
+                            "__stub_pid_getpgid" => stub_pid_getpgid = Some(st_value),
+                            "__orig_pid_getpgid" => orig_pid_getpgid = Some(st_value),
+                            "__stub_pid_getsid" => stub_pid_getsid = Some(st_value),
+                            "__orig_pid_getsid" => orig_pid_getsid = Some(st_value),
+                            "__stub_pid_sched_aff" => stub_pid_sched_aff = Some(st_value),
+                            "__orig_pid_sched_aff" => orig_pid_sched_aff = Some(st_value),
                             "__stub_slow_avc_audit" => stub_slow_avc_audit = Some(st_value),
                             "__orig_slow_avc_audit" => orig_slow_avc_audit = Some(st_value),
                             "__stub_init_module" => stub_init_module = Some(st_value),
@@ -798,6 +846,18 @@ pub fn find_hook_symbols(elf_path: &Path) -> Result<HookElfOffsets, BlobError> {
         orig_clock_gettime: orig_clock_gettime.unwrap_or(0),
         stub_clock_getres: stub_clock_getres.unwrap_or(0),
         orig_clock_getres: orig_clock_getres.unwrap_or(0),
+        stub_pid_kill: stub_pid_kill.unwrap_or(0),
+        orig_pid_kill: orig_pid_kill.unwrap_or(0),
+        stub_pid_tgkill: stub_pid_tgkill.unwrap_or(0),
+        orig_pid_tgkill: orig_pid_tgkill.unwrap_or(0),
+        stub_pid_pidfd_open: stub_pid_pidfd_open.unwrap_or(0),
+        orig_pid_pidfd_open: orig_pid_pidfd_open.unwrap_or(0),
+        stub_pid_getpgid: stub_pid_getpgid.unwrap_or(0),
+        orig_pid_getpgid: orig_pid_getpgid.unwrap_or(0),
+        stub_pid_getsid: stub_pid_getsid.unwrap_or(0),
+        orig_pid_getsid: orig_pid_getsid.unwrap_or(0),
+        stub_pid_sched_aff: stub_pid_sched_aff.unwrap_or(0),
+        orig_pid_sched_aff: orig_pid_sched_aff.unwrap_or(0),
         stub_init_module: stub_init_module.unwrap_or(0),
         orig_init_module: orig_init_module.unwrap_or(0),
         stub_finit_module: stub_finit_module.unwrap_or(0),

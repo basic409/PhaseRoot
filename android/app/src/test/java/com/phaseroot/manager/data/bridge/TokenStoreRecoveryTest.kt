@@ -28,13 +28,16 @@ class TokenStoreRecoveryTest {
     fun normal_open_returns_primary_without_reset() {
         val primary = StubPrefs()
         var resets = 0
+        var purged = 0
         val opened = TokenStore.createPrefsWithRecovery(
             primary = { primary },
             resetCorruptStore = { resets++ },
             fallback = { StubPrefs() },
+            onPrimarySuccess = { purged++ },
         )
         assertSame(primary, opened)
         assertEquals(0, resets)
+        assertEquals(1, purged)
     }
 
     @Test
@@ -42,6 +45,7 @@ class TokenStoreRecoveryTest {
         val recovered = StubPrefs()
         var attempts = 0
         var resets = 0
+        var purged = 0
         val opened = TokenStore.createPrefsWithRecovery(
             primary = {
                 attempts++
@@ -49,23 +53,28 @@ class TokenStoreRecoveryTest {
             },
             resetCorruptStore = { resets++ },
             fallback = { StubPrefs() },
+            onPrimarySuccess = { purged++ },
         )
         assertSame(recovered, opened)
         assertEquals(2, attempts)
         assertEquals(1, resets)
+        assertEquals(1, purged)
     }
 
     @Test
     fun persistent_keystore_failure_falls_back_to_plain_prefs() {
         val fallback = StubPrefs()
         var resets = 0
+        var purged = 0
         val opened = TokenStore.createPrefsWithRecovery(
             primary = { throw IllegalStateException("KeyStore unusable") },
             resetCorruptStore = { resets++ },
             fallback = { fallback },
+            onPrimarySuccess = { purged++ },
         )
         assertSame(fallback, opened)
         assertEquals(1, resets)
+        assertEquals(0, purged)
         assertTrue(opened is StubPrefs)
     }
 }
