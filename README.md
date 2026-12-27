@@ -2,7 +2,7 @@
 
 # PhaseRoot
 
-**面向 AArch64 GKI 的全新离线指令级 EL1 内核 Root 实现**
+**面向 AArch64 GKI 的全新指令级 EL1 内核 Root 实现**
 
 [简体中文](README.md) | [English](README_EN.md)
 
