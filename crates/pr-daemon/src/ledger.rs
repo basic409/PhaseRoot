@@ -85,7 +85,14 @@ fn read_ledger_text(policy_path: &Path, name: &str) -> Result<Option<String>, St
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if meta.uid() != 0 || (meta.mode() & 0o077) != 0 {
+        // Production daemon runs as root (expected_uid = 0); unit tests on non-root CI runners
+        // validate owner/permission gates against the test process euid.
+        let expected_uid = if cfg!(test) {
+            unsafe { libc::geteuid() }
+        } else {
+            0
+        };
+        if meta.uid() != expected_uid || (meta.mode() & 0o077) != 0 {
             return Err(format!(
                 "{}: untrusted owner/mode (uid={} mode={:o})",
                 path.display(),
@@ -361,6 +368,16 @@ mod tests {
         (dir, policy, rules)
     }
 
+    fn write_ledger_file(path: &Path, body: &str) {
+        std::fs::write(path, body).expect("write ledger");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                .expect("chmod ledger 0600");
+        }
+    }
+
     fn publish(dir: &Path, gen: u64, rules: &[RuleView]) -> Result<(), String> {
         publish_allow_uids(&dir.join("policy.json"), gen, rules)
     }
@@ -386,16 +403,33 @@ mod tests {
     #[test]
     fn pending_uid_is_subtracted_from_the_published_set() {
         let (dir, policy, rules) = fixture("pending");
-        std::fs::write(dir.join(PENDING_FILE), "10316\n").expect("write pending");
+        write_ledger_file(&dir.join(PENDING_FILE), "10316\n");
         let excluded = read_ledger(&policy).expect("ledger readable");
         assert!(excluded.contains(&10316));
         assert_eq!(excluded.len(), 1);
         publish(&dir, 4, &rules).expect("publish");
         assert_eq!(table(&dir), "#pr-table v1 gen=4\n2000\n10318\n");
         // A ledger UID that is not in the allow set is a no-op: no error, no extra entry.
-        std::fs::write(dir.join(PENDING_FILE), "10316\n424242\n").expect("write pending");
+        write_ledger_file(&dir.join(PENDING_FILE), "10316\n424242\n");
         publish(&dir, 5, &rules).expect("publish");
         assert_eq!(table(&dir), "#pr-table v1 gen=5\n2000\n10318\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn group_readable_ledger_is_rejected() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, policy, _rules) = fixture("group-readable");
+        let path = dir.join(PENDING_FILE);
+        std::fs::write(&path, "10316\n").expect("write pending");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod 0644");
+        let err = read_ledger(&policy).expect_err("group-readable ledger must be rejected");
+        assert!(
+            err.contains("untrusted owner/mode"),
+            "expected owner/mode rejection, got: {err}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -406,11 +440,10 @@ mod tests {
         let (dir, _policy, rules) = fixture("corrupt-journal");
         publish(&dir, 1, &rules).expect("first publish");
         let before = table(&dir);
-        std::fs::write(
-            dir.join(JOURNAL_FILE),
+        write_ledger_file(
+            &dir.join(JOURNAL_FILE),
             "10316|pkg|1|intent|1700000000000|t-1\nnot-a-record\n",
-        )
-        .expect("write journal");
+        );
         let err = publish(&dir, 2, &rules).expect_err("a corrupt ledger must refuse the publish");
         assert!(
             err.contains("ledger unreadable"),
@@ -432,16 +465,14 @@ mod tests {
     #[test]
     fn journal_and_subject_txn_records_are_subtracted() {
         let (dir, policy, rules) = fixture("journal-subject");
-        std::fs::write(
-            dir.join(JOURNAL_FILE),
+        write_ledger_file(
+            &dir.join(JOURNAL_FILE),
             "10316|bin.mt.plus|1|runtime-pending|1700000000000|txn-7\n",
-        )
-        .expect("write journal");
-        std::fs::write(
-            dir.join(SUBJECT_TXN_FILE),
+        );
+        write_ledger_file(
+            &dir.join(SUBJECT_TXN_FILE),
             "gen=8 table=1 uid=2000 on=1 phase=disk before=0011aabb at=1700000001 txn=txn-8\n",
-        )
-        .expect("write subject.txn");
+        );
         let excluded = read_ledger(&policy).expect("ledger readable");
         assert_eq!(
             excluded.iter().copied().collect::<Vec<_>>(),
@@ -456,11 +487,10 @@ mod tests {
     #[test]
     fn subject_txn_records_for_other_tables_are_ignored() {
         let (dir, policy, rules) = fixture("other-tables");
-        std::fs::write(
-            dir.join(SUBJECT_TXN_FILE),
+        write_ledger_file(
+            &dir.join(SUBJECT_TXN_FILE),
             "gen=2 table=2 uid=10316 on=1 phase=prepared before=dead at=1 txn=t2\n             gen=2 table=3 uid=2000 on=0 phase=conservative before=beef at=2 txn=t3\n",
-        )
-        .expect("write subject.txn");
+        );
         assert!(read_ledger(&policy).expect("ledger readable").is_empty());
         publish(&dir, 2, &rules).expect("publish");
         assert_eq!(table(&dir), "#pr-table v1 gen=2\n2000\n10316\n10318\n");
@@ -490,7 +520,7 @@ mod tests {
         ];
         for (name, body) in cases {
             let (dir, policy, rules) = fixture(name);
-            std::fs::write(dir.join(name), body).expect("write ledger");
+            write_ledger_file(&dir.join(name), body);
             assert!(
                 read_ledger(&policy).is_err(),
                 "a bad record in {name} must be reported unreadable: {body:?}"
