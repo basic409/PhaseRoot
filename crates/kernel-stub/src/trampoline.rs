@@ -967,7 +967,7 @@ __orig_finit_module:
     // getpriority/setpriority, prlimit64, ioprio_get/set, process_vm_*, kcmp, ptrace and
     // perf_event_open. Returning NULL for protected IDs makes all of those fail with their
     // own native "no such process" errno instead of leaking the task's existence via the
-    // remaining unhooked interfaces (the 13/3/22/13 cross-syscall side channel).
+    // remaining unhooked interfaces (cross-syscall PID state inconsistency).
     .globl __stub_find_task_by_vpid
     .type  __stub_find_task_by_vpid,%function
     .p2align 2
