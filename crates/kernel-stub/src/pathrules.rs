@@ -15,22 +15,114 @@ const MAX_INPUT_BYTES: usize = 4096;
 /// Cap on nested `/proc/.../root` prefixes stripped during alias resolution.
 const MAX_PROC_ROOT_STRIPS: usize = 32;
 
+// Encoded path fragments (no plaintext sensitive strings in `.rodata`).
+const ENC_PROC_SELF: &[u8] = &crate::obf::encode(b"/proc/self");
+const ENC_PROC_THREAD_SELF: &[u8] = &crate::obf::encode(b"/proc/thread-self");
+#[allow(dead_code)]
+const ENC_PROC: &[u8] = &crate::obf::encode(b"/proc");
+const ENC_PROC_SLASH: &[u8] = &crate::obf::encode(b"/proc/");
+const ENC_ROOT: &[u8] = &crate::obf::encode(b"/root");
+const ENC_TASK: &[u8] = &crate::obf::encode(b"/task/");
+#[allow(dead_code)]
+const ENC_DATA_LOCAL_TMP: &[u8] = &crate::obf::encode(b"/data/local/tmp/");
+#[allow(dead_code)]
+const ENC_PRS_DOT: &[u8] = &crate::obf::encode(b".prs.");
+#[allow(dead_code)]
+const ENC_PR_UNDER: &[u8] = &crate::obf::encode(b".pr_");
+#[allow(dead_code)]
+const ENC_SU: &[u8] = &crate::obf::encode(b"su");
+#[allow(dead_code)]
+const ENC_SVE: &[u8] = &crate::obf::encode(b"sve");
+#[allow(dead_code)]
+const ENC_SVE_SHIM: &[u8] = &crate::obf::encode(b"sve_shim");
+#[allow(dead_code)]
+const ENC_SVE_VIEW: &[u8] = &crate::obf::encode(b"sve_view");
+#[allow(dead_code)]
+const ENC_TEESIM: &[u8] = &crate::obf::encode(b".teesim");
+#[allow(dead_code)]
+const ENC_TEESIM_CTL: &[u8] = &crate::obf::encode(b".teesim-ctl");
+#[allow(dead_code)]
+const ENC_MISC: &[u8] = &crate::obf::encode(b"misc/");
+#[allow(dead_code)]
+const ENC_KEYSTORE: &[u8] = &crate::obf::encode(b"keystore/");
+#[allow(dead_code)]
+const ENC_PERSISTENT: &[u8] = &crate::obf::encode(b"persistent.sqlite");
+#[allow(dead_code)]
+const ENC_PERBOOT: &[u8] = &crate::obf::encode(b"perboot.sqlite");
+#[allow(dead_code)]
+const ENC_MASTERKEY: &[u8] = &crate::obf::encode(b".masterkey");
+#[allow(dead_code)]
+const ENC_USER_UNDER: &[u8] = &crate::obf::encode(b"user_");
+#[allow(dead_code)]
+const ENC_METADATA: &[u8] = &crate::obf::encode(b"/metadata/vendor-helper");
+#[allow(dead_code)]
+const ENC_SYS: &[u8] = &crate::obf::encode(b"/sys/");
+#[allow(dead_code)]
+const ENC_GPUBUSY: &[u8] = &crate::obf::encode(b"gpubusy");
+#[allow(dead_code)]
+const ENC_GPUCLK: &[u8] = &crate::obf::encode(b"gpuclk");
+#[allow(dead_code)]
+const ENC_GPU_BUSY_PCT: &[u8] = &crate::obf::encode(b"gpu_busy_percentage");
+#[allow(dead_code)]
+const ENC_KGSL_3D0: &[u8] = &crate::obf::encode(b"/kgsl-3d0/");
+
+/// Checks whether `s` starts with an encoded prefix and returns the remainder.
+#[inline(never)]
+fn strip_enc_prefix<'a>(s: &'a [u8], enc: &[u8]) -> Option<&'a [u8]> {
+    if crate::obf::slice_starts_with(s, enc) {
+        s.get(enc.len()..)
+    } else {
+        None
+    }
+}
+
+/// Strips an encoded suffix from `s`, returning the remainder.
+#[allow(dead_code)]
+#[inline(never)]
+fn strip_enc_suffix<'a>(s: &'a [u8], enc: &[u8]) -> Option<&'a [u8]> {
+    if crate::obf::slice_ends_with(s, enc) {
+        s.get(..s.len().wrapping_sub(enc.len()))
+    } else {
+        None
+    }
+}
+
+/// Checks whether `s` equals an encoded slice.
+#[allow(dead_code)]
+#[inline(always)]
+fn eq_enc(s: &[u8], enc: &[u8]) -> bool {
+    crate::obf::slice_eq(s, enc)
+}
+
+/// Strips a single leading `/` from `s`.
+#[allow(dead_code)]
+#[inline(always)]
+fn strip_slash(s: &[u8]) -> Option<&[u8]> {
+    if s.first() == Some(&b'/') {
+        s.get(1..)
+    } else {
+        None
+    }
+}
+
 /// Strips an optional `/task/<digits>` segment followed by `/root` from `after` (the bytes
 /// immediately following `/proc/self`, `/proc/thread-self`, or `/proc/<digits>`).
 fn strip_proc_root_suffix(after: &[u8]) -> Option<&[u8]> {
     let is_boundary = |s: &[u8]| s.is_empty() || s.first() == Some(&b'/');
-    if let Some(rest) = after.strip_prefix(b"/root") {
+    if let Some(rest) = strip_enc_prefix(after, ENC_ROOT) {
         if is_boundary(rest) {
             return Some(if rest.is_empty() { b"/" } else { rest });
         }
         return None;
     }
-    let task = after.strip_prefix(b"/task/")?;
+    let task = strip_enc_prefix(after, ENC_TASK)?;
     let digits = task.iter().take_while(|b| b.is_ascii_digit()).count();
     if digits == 0 {
         return None;
     }
-    let rest = task.get(digits..)?.strip_prefix(b"/root")?;
+    let rest = task
+        .get(digits..)
+        .and_then(|s| strip_enc_prefix(s, ENC_ROOT))?;
     if is_boundary(rest) {
         Some(if rest.is_empty() { b"/" } else { rest })
     } else {
@@ -211,11 +303,36 @@ pub unsafe fn normalize_path(name_ptr: u64, out: &mut [u8]) -> Option<usize> {
     (!normalized.truncated).then_some(normalized.len)
 }
 
+/// Offset of the management-tree tail inside a normalized path (encoded prefix), or None when it
+/// does not address it.
+///
+/// Same semantics as [`tree_tail_offset`] but takes the obfuscated prefix directly so callers on
+/// `aarch64` never need a plaintext stack buffer.
+pub fn tree_tail_offset_enc(enc_prefix: &[u8], norm: &[u8]) -> Option<usize> {
+    let mut cur = norm.split(|b| *b == 0).next().unwrap_or_default();
+    let mut offset = 0usize;
+    let is_tail = |s: &[u8]| s.is_empty() || s.first() == Some(&b'/');
+    for _ in 0..=MAX_PROC_ROOT_STRIPS + 1 {
+        if let Some(rest) = strip_enc_prefix(cur, enc_prefix) {
+            if is_tail(rest) {
+                return Some(offset + enc_prefix.len());
+            }
+        }
+        let Some(after) = strip_one_proc_root(cur) else {
+            break;
+        };
+        offset += cur.len().saturating_sub(after.len());
+        cur = after;
+    }
+    None
+}
+
 /// Offset of the management-tree tail inside a normalized path, or None when it does not address it.
 ///
 /// Accepted forms: the tree itself, the tree reached through the caller's own process root, and
 /// through any other PID's root (`/proc/<pid>/root/data/adb`). Lookalikes such as /data/adbd or
 /// /proc/1/rootx/data/adb are rejected, so the rule cannot be widened by a similar prefix.
+#[cfg(test)]
 pub fn tree_tail_offset(prefix: &[u8], norm: &[u8]) -> Option<usize> {
     let mut cur = norm.split(|b| *b == 0).next().unwrap_or_default();
     let mut offset = 0usize;
@@ -274,13 +391,13 @@ pub fn build_view_path_from_tail(
 ///
 /// Leaves lookalikes such as `/proc/1/rootx/...` untouched.
 fn strip_one_proc_root(text: &[u8]) -> Option<&[u8]> {
-    if let Some(after) = text.strip_prefix(b"/proc/self") {
+    if let Some(after) = strip_enc_prefix(text, ENC_PROC_SELF) {
         return strip_proc_root_suffix(after);
     }
-    if let Some(after) = text.strip_prefix(b"/proc/thread-self") {
+    if let Some(after) = strip_enc_prefix(text, ENC_PROC_THREAD_SELF) {
         return strip_proc_root_suffix(after);
     }
-    if let Some(rest) = text.strip_prefix(b"/proc/") {
+    if let Some(rest) = strip_enc_prefix(text, ENC_PROC_SLASH) {
         let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
         if digits > 0 {
             if let Some(after) = rest.get(digits..) {
@@ -337,30 +454,31 @@ pub(crate) fn is_su_target_path(norm: &[u8]) -> bool {
 #[cfg(any(target_arch = "aarch64", test))]
 #[inline(never)]
 pub(crate) fn classify_tmp_path(stripped: &[u8]) -> u8 {
-    let prefix = b"/data/local/tmp/";
-    if stripped.len() <= prefix.len() || !stripped.starts_with(prefix) {
+    if stripped.len() <= ENC_DATA_LOCAL_TMP.len() {
         return 0;
     }
-    let name = stripped.get(prefix.len()..).unwrap_or_default();
-    if name.starts_with(b".prs.") {
-        return 4;
-    }
-    let Some(rest) = name.strip_prefix(b".pr_") else {
+    let Some(name) = strip_enc_prefix(stripped, ENC_DATA_LOCAL_TMP) else {
         return 0;
     };
-    if rest == b"su" {
+    if crate::obf::slice_starts_with(name, ENC_PRS_DOT) {
+        return 4;
+    }
+    let Some(rest) = strip_enc_prefix(name, ENC_PR_UNDER) else {
+        return 0;
+    };
+    if eq_enc(rest, ENC_SU) {
         return 1;
     }
-    if rest == b"sve" {
+    if eq_enc(rest, ENC_SVE) {
         return 2;
     }
-    if rest.starts_with(b"sve_shim") {
+    if crate::obf::slice_starts_with(rest, ENC_SVE_SHIM) {
         let tail = rest.get(8..).unwrap_or_default();
         if tail.is_empty() || tail.first() == Some(&b'/') {
             return 3;
         }
     }
-    if rest.starts_with(b"sve_view") {
+    if crate::obf::slice_starts_with(rest, ENC_SVE_VIEW) {
         let tail = rest.get(8..).unwrap_or_default();
         if tail.is_empty() || tail.first() == Some(&b'/') {
             return 3;
@@ -384,17 +502,20 @@ pub(crate) fn is_real_backing_path(norm: &[u8]) -> bool {
 /// categories, causing stock `keystore2` (uid 1017, no `CAP_DAC_OVERRIDE`) to fail on next boot.
 #[cfg(any(target_arch = "aarch64", test))]
 pub(crate) fn is_protected_keystore_db_path(norm: &[u8]) -> bool {
+    const KS_DB_ENC: &[u8] = &crate::obf::encode(b"/data/misc/keystore");
     let p = strip_proc_root(norm);
-    let Some(rest) = p.strip_prefix(b"/data/misc/keystore") else {
+    let Some(rest) = strip_enc_prefix(p, KS_DB_ENC) else {
         return false;
     };
     if rest.is_empty() {
         return true;
     }
-    let Some(rest) = rest.strip_prefix(b"/") else {
+    let Some(rest) = strip_slash(rest) else {
         return false;
     };
-    !(rest == b".teesim-ctl" || rest == b".teesim" || rest.starts_with(b".teesim/"))
+    !(eq_enc(rest, ENC_TEESIM_CTL)
+        || eq_enc(rest, ENC_TEESIM)
+        || strip_enc_prefix(rest, ENC_TEESIM).is_some_and(|t| t.starts_with(b"/")))
 }
 
 /// Whether a normalized relative path (e.g. after `chdir("/data/misc/keystore")` or
@@ -406,25 +527,19 @@ pub(crate) fn is_protected_keystore_relative_path(norm: &[u8]) -> bool {
     if p.is_empty() || p.first() == Some(&b'/') {
         return false;
     }
-    let r = p.strip_prefix(b"misc/").unwrap_or(p);
-    let r = r.strip_prefix(b"keystore/").unwrap_or(r);
-    if r.starts_with(b"persistent.sqlite")
-        || r.starts_with(b"perboot.sqlite")
-        || r.starts_with(b".masterkey")
+    let r = strip_enc_prefix(p, ENC_MISC).unwrap_or(p);
+    let r = strip_enc_prefix(r, ENC_KEYSTORE).unwrap_or(r);
+    if crate::obf::slice_starts_with(r, ENC_PERSISTENT)
+        || crate::obf::slice_starts_with(r, ENC_PERBOOT)
+        || crate::obf::slice_starts_with(r, ENC_MASTERKEY)
     {
         return true;
     }
-    let Some(after) = r.strip_prefix(b"user_") else {
+    let Some(after) = strip_enc_prefix(r, ENC_USER_UNDER) else {
         return false;
     };
-    let mut i = 0usize;
-    while let Some(&b) = after.get(i) {
-        if !b.is_ascii_digit() {
-            return i > 0 && b == b'/';
-        }
-        i += 1;
-    }
-    i > 0
+    let digits = after.iter().take_while(|b| b.is_ascii_digit()).count();
+    digits > 0 && after.get(digits).is_none_or(|&b| b == b'/')
 }
 
 /// Whether a normalized path points to the SVE emulation entry binary.
@@ -445,8 +560,7 @@ pub(crate) fn is_raw_fb_path(norm: &[u8]) -> bool {
 /// Whether a normalized path targets the staged `init.rc` artifact under `/metadata/vendor-helper`.
 pub(crate) fn is_hidden_initrc_artifact(norm: &[u8]) -> bool {
     let p = strip_proc_root(norm);
-    p.strip_prefix(b"/metadata/vendor-helper")
-        .is_some_and(|r| r.is_empty() || r.first() == Some(&b'/'))
+    strip_enc_prefix(p, ENC_METADATA).is_some_and(|r| r.is_empty() || r.first() == Some(&b'/'))
 }
 
 #[cfg(test)]
@@ -466,21 +580,20 @@ pub(crate) fn is_decoy_runtime_dir(norm: &[u8]) -> bool {
 #[inline(never)]
 pub(crate) fn is_kgsl_sysfs_telemetry_path(norm: &[u8]) -> bool {
     let p = strip_proc_root(norm);
-    if !p.starts_with(b"/sys/") {
+    if !crate::obf::slice_starts_with(p, ENC_SYS) {
         return false;
     }
-    let base = p
-        .strip_suffix(b"gpubusy")
-        .or_else(|| p.strip_suffix(b"gpuclk"))
-        .or_else(|| p.strip_suffix(b"gpu_busy_percentage"));
-    base.is_some_and(|b| b.ends_with(b"/kgsl-3d0/"))
+    let base = strip_enc_suffix(p, ENC_GPUBUSY)
+        .or_else(|| strip_enc_suffix(p, ENC_GPUCLK))
+        .or_else(|| strip_enc_suffix(p, ENC_GPU_BUSY_PCT));
+    base.is_some_and(|b| crate::obf::slice_ends_with(b, ENC_KGSL_3D0))
 }
 
 /// Parses a numeric `/proc/<pid>` or `/proc/<pid>/...` path after stripping `/proc/.../root`.
 #[cfg(any(target_arch = "aarch64", test))]
 #[inline(never)]
 pub(crate) fn parse_proc_pid_path(norm: &[u8]) -> Option<u32> {
-    let rest = strip_proc_root(norm).strip_prefix(b"/proc/")?;
+    let rest = strip_enc_prefix(strip_proc_root(norm), ENC_PROC_SLASH)?;
     let mut pid: u32 = 0;
     let mut digits = 0usize;
     for &b in rest {
@@ -578,10 +691,10 @@ pub(crate) fn parcel_has_oem_vendor_descriptor(buf: &[u8]) -> bool {
 /// keeps readdir and lookup consistent for an isolated subject.
 pub(crate) fn proc_state_is_someone_elses(text: &[u8]) -> bool {
     let text = strip_proc_root(text);
-    if text == b"/proc" {
+    if eq_enc(text, ENC_PROC) {
         return true;
     }
-    let Some(rest) = text.strip_prefix(b"/proc/".as_slice()) else {
+    let Some(rest) = strip_enc_prefix(text, ENC_PROC_SLASH) else {
         return false;
     };
     if rest == b"self"
@@ -673,6 +786,27 @@ mod tests {
     }
 
     #[test]
+    fn tree_tail_offset_enc_matches_plaintext_rule() {
+        let enc = crate::obf::encode(b"/data/adb");
+        for text in [
+            "/data/adb",
+            "/data/adb/ksu",
+            "/proc/self/root/data/adb/ksu",
+            "/proc/1/root/data/adb/ksu",
+            "/proc/thread-self/root/data//adb",
+            "/data/adbd",
+            "/proc/1/rootx/data/adb",
+        ] {
+            let n = norm_of(text);
+            assert_eq!(
+                super::tree_tail_offset_enc(&enc, &n),
+                tree_tail_offset(b"/data/adb", &n),
+                "mismatch for {text}"
+            );
+        }
+    }
+
+    #[test]
     fn debug_dump() {
         for t in [
             "/proc/thread-self/root/data//adb",
@@ -742,6 +876,8 @@ mod tests {
         assert_eq!(norm_text(".."), b"");
         assert_eq!(norm_text("a/../b"), b"b");
         assert_eq!(norm_text("a/../../b"), b"b");
+        assert_eq!(norm_text("../data/adb"), b"data/adb");
+        assert_eq!(norm_text("a/../../data/adb"), b"data/adb");
         // Trailing separators are collapsed, which keeps the view-path build byte-identical.
         assert_eq!(norm_text("/data/adb/"), b"/data/adb");
     }

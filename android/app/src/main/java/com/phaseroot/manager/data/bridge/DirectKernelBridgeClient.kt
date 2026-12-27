@@ -132,6 +132,26 @@ class DirectKernelBridgeClient(
     @Volatile
     private var bootHooksSynced = false
 
+    private fun logWarn(tag: String, msg: String) {
+        if (com.phaseroot.manager.BuildConfig.DEBUG) Log.w(tag, msg)
+    }
+
+    private fun logInfo(tag: String, msg: String) {
+        if (com.phaseroot.manager.BuildConfig.DEBUG) Log.i(tag, msg)
+    }
+
+    private fun logDebug(tag: String, msg: String) {
+        if (com.phaseroot.manager.BuildConfig.DEBUG) Log.d(tag, msg)
+    }
+
+    private fun logVerbose(tag: String, msg: String) {
+        if (com.phaseroot.manager.BuildConfig.DEBUG) Log.v(tag, msg)
+    }
+
+    private fun logError(tag: String, msg: String) {
+        if (com.phaseroot.manager.BuildConfig.DEBUG) Log.e(tag, msg)
+    }
+
     /** Clears cached partition hashes so the next status() reads fresh data after a flash/restore. */
     fun invalidatePartitionHashCache() {
         cachedBootBSha = null
@@ -426,7 +446,7 @@ class DirectKernelBridgeClient(
     ): SyncReport {
         val ledger = readLedger()
         if (ledger is LedgerState.Corrupt) {
-            Log.w("PhaseRootPolicy", "ledger corrupt: ${ledger.reason}; aborting reconcile")
+            logWarn("PhaseRootPolicy", "ledger corrupt: ${ledger.reason}; aborting reconcile")
             return SyncReport(0, 0, 0, 0, 0, "corrupt", false, true, emptyMap(), emptyMap())
         }
         val ledgerUids = ledger.uids()
@@ -435,14 +455,14 @@ class DirectKernelBridgeClient(
         val pendingState = readPending()
         if (pendingState is PendingState.Corrupt) {
             // Unreadable pending file must not be treated as empty: otherwise failed grants would be re-applied.
-            Log.w("PhaseRootPolicy", "pending corrupt: ${pendingState.reason}; aborting reconcile")
+            logWarn("PhaseRootPolicy", "pending corrupt: ${pendingState.reason}; aborting reconcile")
             return SyncReport(0, 0, 0, 0, 0, ledger.label(), false, true, emptyMap(), emptyMap())
         }
         val pendingFirst = pendingState.uids()
         // Unconverged transactions also block re-granting: otherwise a reboot after interruption would re-allow a revoke intent.
         val journal = journalRead()
         if (journal is Journal.Corrupt) {
-            Log.w("PhaseRootPolicy", "journal corrupt: ${journal.reason}; aborting reconcile")
+            logWarn("PhaseRootPolicy", "journal corrupt: ${journal.reason}; aborting reconcile")
             return SyncReport(0, 0, 0, 0, 0, ledger.label(), false, true, emptyMap(), emptyMap())
         }
         val journalEntries = (journal as? Journal.Valid)?.entries ?: emptyList()
@@ -515,7 +535,7 @@ class DirectKernelBridgeClient(
                 rejected += 1
                 states[r.uid] = "rejected"
                 reasons[r.uid] = reason
-                Log.w("PhaseRootPolicy", "replay rejected for ${r.packageName}: $reason")
+                logWarn("PhaseRootPolicy", "replay rejected for ${r.packageName}: $reason")
                 continue
             }
             val arg = (1L shl 32) or (r.uid.toLong() and 0xFFFF_FFFFL)
@@ -573,7 +593,7 @@ class DirectKernelBridgeClient(
                 keep += uid
                 states[uid] = "failed"
                 reasons[uid] = "intent_revoke_failed:" + rc
-                Log.w("PhaseRootPolicy", "intent revoke failed for uid " + uid + " (rc=" + rc + ")")
+                logWarn("PhaseRootPolicy", "intent revoke failed for uid " + uid + " (rc=" + rc + ")")
                 continue
             }
             revoked += 1
@@ -587,7 +607,7 @@ class DirectKernelBridgeClient(
                 states[uid] = "failed"
                 reasons[uid] =
                     if (member == null) "runtime_readback_unknown" else "runtime_readback_still_allowed"
-                Log.w(
+                logWarn(
                     "PhaseRootPolicy",
                     "uid " + uid + " runtime readback " + (if (member == null) "unknown" else "still allowed") + " after revoke",
                 )
@@ -600,7 +620,7 @@ class DirectKernelBridgeClient(
                     keep += uid
                     states[uid] = "unconfirmed"
                     reasons[uid] = "durable_allow_remains"
-                    Log.w(
+                    logWarn(
                         "PhaseRootPolicy",
                         "撤销意图持续占优，持久拒绝未确立（uid=" + uid + "）：保留意图与 pending，本轮不下发允许",
                     )
@@ -670,7 +690,7 @@ class DirectKernelBridgeClient(
                 keep += uid
                 states[uid] = "failed"
                 reasons[uid] = "reconcile_revoke_failed:" + rc
-                Log.w("PhaseRootPolicy", "reconcile revoke failed for uid " + uid + " (rc=" + rc + ")")
+                logWarn("PhaseRootPolicy", "reconcile revoke failed for uid " + uid + " (rc=" + rc + ")")
             }
         }
         val ledgerSaved = saveLedger(keep.toList())
@@ -703,7 +723,7 @@ class DirectKernelBridgeClient(
         }
         val openIntents = intents.size - closedIntents.size
         if (openIntents > 0) {
-            Log.w(
+            logWarn(
                 "PhaseRootPolicy",
                 "reconcile kept " + openIntents + " unconverged revoke intent(s); no allow re-granted for them",
             )
@@ -849,7 +869,7 @@ class DirectKernelBridgeClient(
                     entryError = entry.error,
                 ).also {
                     if (!entry.ok) {
-                        Log.w("PhaseRootPolicy", "entry not prepared: ${entry.error}")
+                        logWarn("PhaseRootPolicy", "entry not prepared: ${entry.error}")
                     }
                 }
             }
@@ -1190,7 +1210,7 @@ class DirectKernelBridgeClient(
             is PolicyCliOutcome.NotStarted -> {
                 // 子进程没有创建：本侧刚写的意图也撤回，不留下没有写入者的事务行。
                 journalClearTxn(txn, uid)
-                Log.w("PhaseRootPolicy", "policy CLI 未启动（" + outcome.reason + "）：回退直写兼容路径")
+                logWarn("PhaseRootPolicy", "policy CLI 未启动（" + outcome.reason + "）：回退直写兼容路径")
                 return null
             }
             // 进程已创建但结果读不出来：先按同一 txn 查询守护/回执；仍未知才保留 pending 并报错。
@@ -1242,7 +1262,7 @@ class DirectKernelBridgeClient(
                 val after = runCatching { loadRulesRaw().firstOrNull { it.uid == uid } }.getOrNull()
                 if (after == existing) {
                     journalClearTxn(txn, uid)
-                    Log.w(
+                    logWarn(
                         "PhaseRootPolicy",
                         "policy CLI identity probe failed before mutation (rc=${res.first}): ${res.third.trim().take(200)}; falling back to direct-write",
                     )
@@ -1420,7 +1440,7 @@ class DirectKernelBridgeClient(
             is PolicyCliOutcome.NotStarted -> {
                 // 子进程没有创建：本侧刚写的意图也撤回，不留下没有写入者的事务行。
                 journalClearTxn(txn, uid)
-                Log.w("PhaseRootPolicy", "policy CLI 未启动（" + outcome.reason + "）：回退直写兼容路径")
+                logWarn("PhaseRootPolicy", "policy CLI 未启动（" + outcome.reason + "）：回退直写兼容路径")
                 return null
             }
             // 进程已创建但结果读不出来：CLI 可能已经提交，绝不再直写同一次撤销。
@@ -2122,23 +2142,11 @@ class DirectKernelBridgeClient(
         return null
     }
 
-    private fun writePrivatePassFile(file: File, passphrase: String) {
-        // Restrict before writing: chmod-after-write leaves a window where the plaintext is
-        // readable by the app's other processes / backup tooling.
-        if (file.exists()) file.delete()
-        file.createNewFile()
-        file.setReadable(false, false)
-        file.setWritable(false, false)
-        file.setReadable(true, true)
-        file.setWritable(true, true)
-        file.writeText(passphrase)
-    }
-
     /**
      * Start the authorization daemon.
      *
-     * The passphrase is passed strictly via a 0600 temporary file (deleted immediately after the daemon reads it),
-     * never in argv and never persisted in plaintext. Initializes the salt once per device if missing, then reuses it.
+     * The passphrase is piped over stdin (line 1: derived key64 for elevation, line 2: passphrase),
+     * never written to disk and never placed in argv.
      */
     suspend fun startDaemon(passphrase: String): BridgeResult<Boolean> = withContext(kernelDispatcher) {
         if (passphrase.isEmpty()) {
@@ -2151,10 +2159,11 @@ class DirectKernelBridgeClient(
         val sealedPassPath = "/data/adb/phaseroot/pass.sealed"
         val stagedDaemonPath = "/data/adb/phaseroot/bin/pr-daemon"
         val socketPath = "/data/adb/phaseroot/run/core.sock"
-        // Avoid cacheDir (can be cleared/backed up); noBackupFilesDir stays app-private and is deleted + checked in finally.
-        val passFile = File(ctx.noBackupFilesDir, "pass.tmp")
+        // Clean up any legacy plaintext passphrase temp files left by older builds.
+        for (legacy in listOf("pass.tmp", "pass.config.tmp", "pass.seal.tmp")) {
+            runCatching { File(ctx.noBackupFilesDir, legacy).delete() }
+        }
         try {
-            writePrivatePassFile(passFile, passphrase)
             // Initialize salt if missing (over the same elevated channel).
             val initRes = runPrctlWithKey("key", "init", "--salt-out", saltPath, "--if-missing")
             if (initRes.first != 0) {
@@ -2183,86 +2192,53 @@ class DirectKernelBridgeClient(
                 if (stageRes != null && stageRes.first == 0) {
                     stagedDaemonPath
                 } else {
-                    Log.w("PhaseRootVault", "stage pr-daemon failed (rc=${stageRes?.first}): ${stageRes?.third}")
+                    logWarn("PhaseRootVault", "stage pr-daemon failed (rc=${stageRes?.first}): ${stageRes?.third}")
                     bundledDaemonBin.absolutePath
                 }
             } else {
                 null
             }
-            val prctlBin = resolvePrctlBinary()
             // Ensure /data/adb/phaseroot/secrets exists so ADMIN channel is always enabled on daemon start.
             var secretsReady = runCatching {
                 runPrctlWithKey("exec", "--", "/system/bin/sh", "-c", "[ -f '$secretsPath' ]").first == 0
             }.getOrDefault(false)
-            if (!secretsReady && prctlBin != null) {
-                val configPassFile = File(ctx.noBackupFilesDir, "pass.config.tmp")
-                try {
-                    writePrivatePassFile(configPassFile, passphrase)
-                    val cfgRes = runPrctlWithKey(
-                        "exec", "--", prctlBin,
-                        "key", "config",
-                        "--in", configPassFile.absolutePath,
-                        "--out", secretsPath,
-                    )
-                    secretsReady = cfgRes.first == 0
-                    if (!secretsReady) {
-                        Log.w("PhaseRootVault", "key config failed (rc=${cfgRes.first}): ${cfgRes.third}")
-                    }
-                } catch (e: Exception) {
-                    Log.w("PhaseRootVault", "key config failed: ${e.message}")
-                } finally {
-                    configPassFile.delete()
+            if (!secretsReady) {
+                val cfgRes = runPrctlWithKeyAndStdin(
+                    passphrase,
+                    "key", "config",
+                    "--in-stdin",
+                    "--out", secretsPath,
+                )
+                secretsReady = cfgRes.first == 0
+                if (!secretsReady) {
+                    logWarn("PhaseRootVault", "key config failed (rc=${cfgRes.first}): ${cfgRes.third}")
                 }
             }
             // Ensure /data/adb/phaseroot/pass.sealed exists so boot.sh can auto-start the daemon after reboot.
             val sealedExists = runCatching {
                 runPrctlWithKey("exec", "--", "/system/bin/sh", "-c", "[ -f '$sealedPassPath' ]").first == 0
             }.getOrDefault(false)
-            if (!sealedExists && secretsReady && prctlBin != null) {
-                val sealPassFile = File(ctx.noBackupFilesDir, "pass.seal.tmp")
-                try {
-                    writePrivatePassFile(sealPassFile, passphrase)
-                    val sealRes = runPrctlWithKey(
-                        "exec", "--", prctlBin,
-                        "daemon", "seal",
-                        "--pass-file", sealPassFile.absolutePath,
-                        "--out", sealedPassPath,
-                        "--secrets", secretsPath,
-                    )
-                    if (sealRes.first != 0) {
-                        Log.w("PhaseRootVault", "daemon seal failed (rc=${sealRes.first}): ${sealRes.third}")
-                    }
-                } catch (e: Exception) {
-                    Log.w("PhaseRootVault", "daemon seal failed: ${e.message}")
-                } finally {
-                    sealPassFile.delete()
+            if (!sealedExists && secretsReady) {
+                val sealRes = runPrctlWithKeyAndStdin(
+                    passphrase,
+                    "daemon", "seal",
+                    "--pass-stdin",
+                    "--out", sealedPassPath,
+                )
+                if (sealRes.first != 0) {
+                    logWarn("PhaseRootVault", "daemon seal failed (rc=${sealRes.first}): ${sealRes.third}")
                 }
             }
-            val res = if (secretsReady && prctlBin != null) {
-                val execArgs = mutableListOf(
-                    "exec", "--", prctlBin,
-                    "daemon", "start",
-                    "--salt", saltPath,
-                    "--pass-file", passFile.absolutePath,
-                    "--socket", socketPath,
-                    "--secrets", secretsPath,
-                )
-                if (effectiveDaemonBin != null) {
-                    execArgs += listOf("--daemon-bin", effectiveDaemonBin)
-                }
-                runPrctlWithKey(*execArgs.toTypedArray())
-            } else {
-                val daemonArgs = mutableListOf(
-                    "daemon", "start",
-                    "--salt", saltPath,
-                    "--pass-file", passFile.absolutePath,
-                    "--socket", socketPath,
-                )
-                if (effectiveDaemonBin != null) {
-                    daemonArgs += listOf("--daemon-bin", effectiveDaemonBin)
-                }
-                runPrctlWithKey(*daemonArgs.toTypedArray())
+            val daemonArgs = mutableListOf(
+                "daemon", "start",
+                "--salt", saltPath,
+                "--pass-stdin",
+                "--socket", socketPath,
+            )
+            if (effectiveDaemonBin != null) {
+                daemonArgs += listOf("--daemon-bin", effectiveDaemonBin)
             }
+            val res = runPrctlWithKeyAndStdin(passphrase, *daemonArgs.toTypedArray())
             val ok = res.first == 0 && res.second.contains("\"socket_up\":true")
             // The seal result is independent of daemon startup and is currently ignored here.
             if (ok) vault?.seal(passphrase)
@@ -2274,11 +2250,6 @@ class DirectKernelBridgeClient(
             }
         } catch (e: Exception) {
             BridgeResult.Error("EDAEMON", e.message ?: "启动失败")
-        } finally {
-            passFile.delete()
-            if (passFile.exists()) {
-                Log.w("PhaseRootVault", "pass.tmp 未能删除：${passFile.absolutePath}")
-            }
         }
     }
     /**
@@ -2296,7 +2267,7 @@ class DirectKernelBridgeClient(
         if (res.first == 0) {
             bootHooksSynced = true
         } else {
-            Log.w(
+            logWarn(
                 "PhaseRootHooks",
                 "boot install-hooks failed (rc=${res.first}): ${res.third.ifBlank { res.second }}",
             )
@@ -2357,6 +2328,35 @@ class DirectKernelBridgeClient(
             is PolicyCliOutcome.NotStarted -> Triple(-1, "", outcome.reason)
             is PolicyCliOutcome.Unknown -> throw IOException(outcome.reason, outcome.cause)
         }
+
+    private fun runPrctlWithKeyAndStdin(extraStdinLine: String, vararg prctlArgs: String): Triple<Int, String, String> =
+        when (val outcome = launchPrctlWithKeyAndStdin(extraStdinLine, *prctlArgs)) {
+            is PolicyCliOutcome.Completed -> Triple(outcome.rc, outcome.stdout, outcome.stderr)
+            is PolicyCliOutcome.NotStarted -> Triple(-1, "", outcome.reason)
+            is PolicyCliOutcome.Unknown -> throw IOException(outcome.reason, outcome.cause)
+        }
+
+    /**
+     * 启动 `prctl` 并带上派生密钥与额外 stdin 行（line 1: key64, line 2: extraStdinLine）。
+     * 凭据不落盘、不进 argv，由 `prctl` 提升后顺序读取同一 stdin 流。
+     */
+    private fun launchPrctlWithKeyAndStdin(
+        extraStdinLine: String,
+        vararg prctlArgs: String,
+    ): PolicyCliOutcome {
+        val bin = resolvePrctlBinary() ?: return PolicyCliOutcome.NotStarted("prctl 不可用")
+        val keyHex = tokenStore.getDerivedKey64Hex().trim()
+        if (keyHex.length != 64) return PolicyCliOutcome.NotStarted("密钥不可用")
+        val cmd = mutableListOf(bin)
+        cmd.addAll(prctlArgs)
+        val dd = cmd.indexOf("--")
+        if (dd >= 0) {
+            cmd.add(dd, "--key64-stdin")
+        } else {
+            cmd.add("--key64-stdin")
+        }
+        return launchPrctl(cmd, "$keyHex\n$extraStdinLine\n", PRCTL_EXIT_TIMEOUT_SECONDS)
+    }
 
     /**
      * 启动 `prctl` 并带上派生密钥，返回启动边界的三态结果。
@@ -2681,7 +2681,7 @@ class DirectKernelBridgeClient(
                     policyRevoked = policy?.optInt("revoked", 0) ?: 0,
                     policyRevokeFailed = policy?.optInt("revoke_failed", 0) ?: 0,
                 )
-                Log.i(
+                logInfo(
                     "PhaseRootBoot",
                     "boot-stage $stage status=${parsed.status} " +
                         "policy(applied=${parsed.policyApplied} rejected=${parsed.policyRejected} " +
@@ -2863,14 +2863,14 @@ class DirectKernelBridgeClient(
         // 先 createNewFile + 收紧权限，再写入：反过来（先写后 chmod）会留下明文策略对同组/其他进程可读的窗口。
         // 每一步都检查返回值，任一步失败立即返回 false（调用方据此中止提交），绝不静默继续。
         if (!createOwnerOnly(tmp)) {
-            Log.w("PhaseRootPolicy", "临时策略文件无法创建/收紧权限：${tmp.absolutePath}；放弃本次提交（原件保留）")
+            logWarn("PhaseRootPolicy", "临时策略文件无法创建/收紧权限：${tmp.absolutePath}；放弃本次提交（原件保留）")
             return false
         }
         val written = try {
             tmp.writeText(arr.toString(2))
             true
         } catch (e: IOException) {
-            Log.w("PhaseRootPolicy", "临时策略文件写入失败：" + e.message)
+            logWarn("PhaseRootPolicy", "临时策略文件写入失败：" + e.message)
             false
         }
         if (!written) return false
@@ -2883,13 +2883,13 @@ class DirectKernelBridgeClient(
             )
             // 目标文件同样收紧到属主可读写；收紧失败必须让提交失败可见，不能只记日志后当成成功。
             if (!restrictToOwner(file)) {
-                Log.w("PhaseRootPolicy", "策略文件权限收紧失败：${file.absolutePath}")
+                logWarn("PhaseRootPolicy", "策略文件权限收紧失败：${file.absolutePath}")
                 return false
             }
             true
         } catch (e: Exception) {
             // Preserve both the old file and temp file so the caller reports the failure; never delete the old file and copy over it.
-            Log.w("PhaseRootPolicy", "policy replace failed: " + e.message)
+            logWarn("PhaseRootPolicy", "policy replace failed: " + e.message)
             false
         }
     }
@@ -2909,7 +2909,7 @@ class DirectKernelBridgeClient(
     /** Commits and reads back to verify: succeeds only when the read-back matches the expected rules. */
     private fun commitRules(rules: List<PolicyRule>): Boolean {
         validateSnapshot(rules)?.let { reason ->
-            Log.w("PhaseRootPolicy", "snapshot rejected: " + reason)
+            logWarn("PhaseRootPolicy", "snapshot rejected: " + reason)
             return false
         }
         if (!saveRulesRaw(rules)) return false
@@ -2943,7 +2943,7 @@ class DirectKernelBridgeClient(
             target.parentFile?.mkdirs()
             val tmp = File(target.parentFile, ".${target.name}.tmp")
             if (!createOwnerOnly(tmp)) {
-                Log.w("PhaseRootPolicy", "allow.uids temp create failed: ${tmp.absolutePath}")
+                logWarn("PhaseRootPolicy", "allow.uids temp create failed: ${tmp.absolutePath}")
                 return@runCatching
             }
             tmp.writeText(body)
@@ -2955,7 +2955,7 @@ class DirectKernelBridgeClient(
             )
             restrictToOwner(target)
         }.onFailure {
-            Log.w("PhaseRootPolicy", "publishAllowTableElevated failed: ${it.message}")
+            logWarn("PhaseRootPolicy", "publishAllowTableElevated failed: ${it.message}")
         }
     }
 
@@ -3404,7 +3404,7 @@ class DirectKernelBridgeClient(
         val current = readPending()
         if (current is PendingState.Corrupt) {
             // Do **not** overwrite when corrupt: preserve the original file to avoid losing unresolved revocation intents.
-            Log.w("PhaseRootPolicy", "pending corrupt (" + current.reason + "); left untouched")
+            logWarn("PhaseRootPolicy", "pending corrupt (" + current.reason + "); left untouched")
             return false
         }
         return writePending((current.uids() + uid).distinct())

@@ -33,6 +33,8 @@ object GitHubUpdateChecker {
     private const val RELEASES_API_URL = "https://api.github.com/repos/basic409/PhaseRoot/releases?per_page=10"
     private const val DEFAULT_MIRROR_PREFIX = "https://gh-proxy.com/"
     private val MIRROR_PREFIXES = listOf("https://gh-proxy.com/", "https://ghfast.top/")
+    internal const val HTTP_USER_AGENT =
+        "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Mobile Safari/537.36"
 
     fun resolveDownloadUrl(
         info: AppUpdateInfo,
@@ -51,14 +53,11 @@ object GitHubUpdateChecker {
 
     internal fun candidateUrls(url: String, useMirror: Boolean): List<String> {
         if (!isMirrorableUrl(url)) return listOf(url)
+        if (!useMirror) return listOf(url)
         val mirrors = MIRROR_PREFIXES.map { prefix ->
             if (url.startsWith(prefix)) url else prefix + url
         }
-        return if (useMirror) {
-            (mirrors + url).distinct()
-        } else {
-            (listOf(url) + mirrors).distinct()
-        }
+        return (mirrors + url).distinct()
     }
 
     private fun isMirrorableUrl(url: String): Boolean =
@@ -157,7 +156,7 @@ object GitHubUpdateChecker {
                 headers = mapOf(
                     "Accept" to "application/vnd.github+json",
                     "X-GitHub-Api-Version" to "2022-11-28",
-                    "User-Agent" to "PhaseRootManager/$currentVersion",
+                    "User-Agent" to HTTP_USER_AGENT,
                 ),
             )
             apiCode = conn.responseCode
@@ -176,14 +175,6 @@ object GitHubUpdateChecker {
         // Fall back seamlessly to GitHub's public Atom feed which has no REST API rate limit.
         val atomRes = fetchAtom(atomUrl, currentVersion)
         if (atomRes is UpdateCheckResult.Success) return atomRes
-
-        // Final fallback: try mirror Atom feeds even when mirror toggle is off (e.g. GFW network).
-        if (!useMirror) {
-            for (prefix in MIRROR_PREFIXES) {
-                val mirrorRes = fetchAtom(prefix + atomUrl, currentVersion)
-                if (mirrorRes is UpdateCheckResult.Success) return mirrorRes
-            }
-        }
 
         val hint = when {
             apiCode == 403 || apiCode == 429 ->
@@ -207,7 +198,7 @@ object GitHubUpdateChecker {
                 readTimeoutMs = 7000,
                 headers = mapOf(
                     "Accept" to "application/atom+xml, application/xml, text/xml",
-                    "User-Agent" to "PhaseRootManager/$currentVersion",
+                    "User-Agent" to HTTP_USER_AGENT,
                 ),
             )
             val code = conn.responseCode

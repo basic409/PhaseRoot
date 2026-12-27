@@ -73,7 +73,6 @@ import com.phaseroot.manager.ui.theme.PhaseRootThemeTokens
 private enum class SveRiskPrompt {
     MASTER,
     TABLE_VIEW,
-    OEM_BINDER,
 }
 
 @Composable
@@ -88,7 +87,7 @@ fun SveSettingsScreen(
     onToggleDecoySu: (Boolean) -> Unit,
     onToggleKgslIsolation: (Boolean) -> Unit,
     onTogglePidClockIsolation: (Boolean) -> Unit,
-    onToggleOemBinderGuard: (Boolean) -> Unit,
+    @Suppress("UNUSED_PARAMETER") onToggleOemBinderGuard: (Boolean) -> Unit,
     onReconcile: () -> Unit,
     onPrune: () -> Unit,
     onManageApps: () -> Unit,
@@ -260,7 +259,7 @@ fun SveSettingsScreen(
                                 )
                                 Spacer(modifier = Modifier.height(2.dp))
                                 Text(
-                                    text = "零栈规范化预过滤、dirfd 相对路径与 /proc/*/root 别名",
+                                    text = "VFS 路径规范化拦截、dirfd 相对路径与 /proc/*/root 别名",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = colors.textSecondary,
                                 )
@@ -298,22 +297,6 @@ fun SveSettingsScreen(
                             checked = status.pidClockIsolation,
                             isBusy = isBusy,
                             onCheckedChange = onTogglePidClockIsolation,
-                        )
-                        Spacer(modifier = Modifier.height(12.dp))
-                        HorizontalDivider(color = colors.outlineSubtle, thickness = 1.dp)
-                        Spacer(modifier = Modifier.height(12.dp))
-                        SveToggleRow(
-                            title = "OEM Binder 过滤",
-                            subtitle = "精准匹配厂商私有 AIDL 描述符，透传 AOSP 服务",
-                            checked = status.oemBinderGuard,
-                            isBusy = isBusy,
-                            onCheckedChange = { want ->
-                                if (want && !status.oemBinderGuard) {
-                                    pendingRiskPrompt = SveRiskPrompt.OEM_BINDER
-                                } else {
-                                    onToggleOemBinderGuard(want)
-                                }
-                            },
                         )
                         Spacer(modifier = Modifier.height(12.dp))
                         HorizontalDivider(color = colors.outlineSubtle, thickness = 1.dp)
@@ -458,12 +441,6 @@ fun SveSettingsScreen(
                 "• 将释放 .pr_sve 与虚拟视图目录，增加本地可见文件表面。\n" +
                     "• 无兼容需求建议保持关闭（默认 TABLE_TREE）。",
                 { onToggleDecoySu(true) },
-            )
-            SveRiskPrompt.OEM_BINDER -> Triple(
-                "开启 OEM Binder 过滤",
-                "• 仅拦截白名单内厂商私有 AIDL 接口描述符，透传标准 AOSP 服务。\n" +
-                    "• 部分定制 ROM 依赖对应私有接口，异常时关闭即可。",
-                { onToggleOemBinderGuard(true) },
             )
         }
         AlertDialog(

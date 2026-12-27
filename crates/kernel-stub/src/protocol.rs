@@ -48,12 +48,12 @@ pub const ST_PENDING: u32 = 2;
 /// Independent of exact frequency: `CNTFRQ_EL0` only scales wall duration, not correctness.
 pub const NONCE_TTL_TICKS: u64 = 1 << 24;
 
-/// Domain separation prefix for nonce derivation.
+/// Domain separation prefix for nonce derivation (obfuscated in `.rodata`).
 ///
 /// Must differ from [`RESPONSE_DOMAIN`] so HMAC tags cannot be replayed across phases.
-pub const NONCE_DOMAIN: &[u8] = b"phaseroot/nonce/v1";
-/// Domain separation prefix for response verification.
-pub const RESPONSE_DOMAIN: &[u8] = b"phaseroot/response/v1";
+pub const NONCE_DOMAIN: &[u8] = &crate::obf::encode(b"phaseroot/nonce/v1");
+/// Domain separation prefix for response verification (obfuscated in `.rodata`).
+pub const RESPONSE_DOMAIN: &[u8] = &crate::obf::encode(b"phaseroot/response/v1");
 
 /// Caller binding triple.
 ///
@@ -100,10 +100,14 @@ pub fn derive_nonce(
     cntvct: u64,
     binding: &Binding,
 ) -> Option<[u8; TAG_LEN]> {
+    let mut domain = [0u8; 18];
+    crate::obf::unmask(NONCE_DOMAIN, &mut domain);
     let seq_b = seq.to_le_bytes();
     let now_b = cntvct.to_le_bytes();
     let bind_b = binding.to_bytes();
-    hmac_sha256(verify_key, &[NONCE_DOMAIN, &seq_b, &now_b, &bind_b]).ok()
+    let res = hmac_sha256(verify_key, &[&domain, &seq_b, &now_b, &bind_b]).ok();
+    crate::obf::volatile_zero(&mut domain);
+    res
 }
 
 /// Extracts a positive 63-bit challenge value (`1..=i64::MAX as u64`) from the 32-byte nonce.
@@ -126,9 +130,13 @@ pub fn challenge_word(nonce: &[u8; TAG_LEN]) -> u64 {
 /// response = HMAC-SHA256(verify_key, "phaseroot/response/v1" || le64(challenge) || le32(uid))
 /// ```
 pub fn expected_response(verify_key: &[u8; 32], challenge: u64, uid: u32) -> Option<[u8; TAG_LEN]> {
+    let mut domain = [0u8; 21];
+    crate::obf::unmask(RESPONSE_DOMAIN, &mut domain);
     let ch_b = challenge.to_le_bytes();
     let uid_b = uid.to_le_bytes();
-    hmac_sha256(verify_key, &[RESPONSE_DOMAIN, &ch_b, &uid_b]).ok()
+    let res = hmac_sha256(verify_key, &[&domain, &ch_b, &uid_b]).ok();
+    crate::obf::volatile_zero(&mut domain);
+    res
 }
 
 /// Returns whether a nonce has expired.
@@ -2109,8 +2117,12 @@ mod tests {
     #[test]
     fn nonce_and_response_domains_are_separated() {
         assert_ne!(NONCE_DOMAIN, RESPONSE_DOMAIN);
-        assert!(NONCE_DOMAIN.starts_with(b"phaseroot/"));
-        assert!(RESPONSE_DOMAIN.starts_with(b"phaseroot/"));
+        let mut nd = [0u8; 18];
+        let mut rd = [0u8; 21];
+        crate::obf::unmask(NONCE_DOMAIN, &mut nd);
+        crate::obf::unmask(RESPONSE_DOMAIN, &mut rd);
+        assert!(nd.starts_with(b"phaseroot/"));
+        assert!(rd.starts_with(b"phaseroot/"));
     }
 
     #[test]

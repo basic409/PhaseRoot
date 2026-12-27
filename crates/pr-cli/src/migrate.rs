@@ -386,11 +386,14 @@ mod tests {
         assert!(removable(&root, &root.join("ksu")));
         let target = root.join("real");
         fs::create_dir_all(&target).unwrap();
-        std::os::unix::fs::symlink(&target, root.join("ap")).unwrap();
-        assert!(
-            !removable(&root, &root.join("ap")),
-            "a symlink must not be followed"
-        );
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&target, root.join("ap")).unwrap();
+            assert!(
+                !removable(&root, &root.join("ap")),
+                "a symlink must not be followed"
+            );
+        }
         assert!(!removable(&root, Path::new("/data/adb/ksu")));
         let _ = fs::remove_dir_all(&root);
     }

@@ -378,7 +378,7 @@ pub fn save_allow_uids_excluding(
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
         match opts.open(&tmp) {
             Ok(f) => break (tmp, f),
@@ -526,7 +526,9 @@ mod allow_uids_tests {
 
     #[test]
     fn publishing_lands_beside_the_policy_document_with_owner_only_mode() {
-        let dir = std::env::temp_dir().join(format!("pr-allow-uids-{}", std::process::id()));
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-tmp")
+            .join(format!("pr-allow-uids-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
         let policy = dir.join("policy.json");
@@ -552,8 +554,9 @@ mod allow_uids_tests {
     /// differs from the document that authorized it must fail the publish, not be trusted.
     #[test]
     fn publish_creates_missing_parent_and_regenerates_identical_bytes() {
-        let base =
-            std::env::temp_dir().join(format!("pr-allow-uids-nested-{}", std::process::id()));
+        let base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-tmp")
+            .join(format!("pr-allow-uids-nested-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         // The parent directory does not exist yet; publish must create it.
         let policy = base.join("nested").join("policy.json");

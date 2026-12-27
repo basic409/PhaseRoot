@@ -25,7 +25,16 @@ import java.security.KeyStore
  */
 class TokenStore(context: Context) {
 
-    private val prefs: SharedPreferences = createEncryptedPrefs(context.applicationContext)
+    private val appContext: Context = context.applicationContext
+    private val keystoreFallback = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val prefs: SharedPreferences = createEncryptedPrefs(appContext, keystoreFallback)
+    private val uiPrefs: SharedPreferences =
+        appContext.getSharedPreferences(UI_PREFS_FILE, Context.MODE_PRIVATE)
+            .also { migrateUiPrefsIfNeeded(it) }
+
+    /** True when Android Keystore was unusable and secret storage degraded to volatile memory. */
+    val keystoreDegraded: Boolean
+        get() = keystoreFallback.get()
 
     private val _bridgeConfig = MutableStateFlow(readBridgeConfig())
     val bridgeConfig: StateFlow<BridgeConfig> = _bridgeConfig.asStateFlow()
@@ -78,18 +87,37 @@ class TokenStore(context: Context) {
     }
 
     fun setThemeMode(mode: ThemeMode) {
-        prefs.edit().putString(KEY_THEME_MODE, mode.name).apply()
+        uiPrefs.edit().putString(KEY_THEME_MODE, mode.name).apply()
         _appPreferences.value = readAppPreferences()
     }
 
     fun setReducedMotion(enabled: Boolean) {
-        prefs.edit().putBoolean(KEY_REDUCED_MOTION, enabled).apply()
+        uiPrefs.edit().putBoolean(KEY_REDUCED_MOTION, enabled).apply()
         _appPreferences.value = readAppPreferences()
     }
 
     fun setGithubMirrorEnabled(enabled: Boolean) {
-        prefs.edit().putBoolean(KEY_GITHUB_MIRROR, enabled).apply()
+        uiPrefs.edit().putBoolean(KEY_GITHUB_MIRROR, enabled).apply()
         _appPreferences.value = readAppPreferences()
+    }
+
+    private fun migrateUiPrefsIfNeeded(target: SharedPreferences) {
+        runCatching {
+            val legacyTheme = prefs.getString(KEY_THEME_MODE, null)
+            val legacyReduced = if (prefs.contains(KEY_REDUCED_MOTION)) prefs.getBoolean(KEY_REDUCED_MOTION, false) else null
+            val legacyMirror = if (prefs.contains(KEY_GITHUB_MIRROR)) prefs.getBoolean(KEY_GITHUB_MIRROR, false) else null
+            if (legacyTheme == null && legacyReduced == null && legacyMirror == null) return
+            val editor = target.edit()
+            if (!target.contains(KEY_THEME_MODE) && legacyTheme != null) editor.putString(KEY_THEME_MODE, legacyTheme)
+            if (!target.contains(KEY_REDUCED_MOTION) && legacyReduced != null) editor.putBoolean(KEY_REDUCED_MOTION, legacyReduced)
+            if (!target.contains(KEY_GITHUB_MIRROR) && legacyMirror != null) editor.putBoolean(KEY_GITHUB_MIRROR, legacyMirror)
+            editor.apply()
+            prefs.edit()
+                .remove(KEY_THEME_MODE)
+                .remove(KEY_REDUCED_MOTION)
+                .remove(KEY_GITHUB_MIRROR)
+                .apply()
+        }
     }
 
     private fun readBridgeConfig(): BridgeConfig {
@@ -104,21 +132,22 @@ class TokenStore(context: Context) {
     }
 
     private fun readAppPreferences(): AppPreferences {
-        val modeName = runCatching { prefs.getString(KEY_THEME_MODE, ThemeMode.SYSTEM.name) }
+        val modeName = runCatching { uiPrefs.getString(KEY_THEME_MODE, ThemeMode.SYSTEM.name) }
             .getOrNull() ?: ThemeMode.SYSTEM.name
         val mode = runCatching { ThemeMode.valueOf(modeName) }.getOrDefault(ThemeMode.SYSTEM)
         return AppPreferences(
             themeMode = mode,
             dynamicColor = false,
-            reducedMotion = runCatching { prefs.getBoolean(KEY_REDUCED_MOTION, false) }.getOrDefault(false),
-            githubMirrorEnabled = runCatching { prefs.getBoolean(KEY_GITHUB_MIRROR, false) }.getOrDefault(false),
+            reducedMotion = runCatching { uiPrefs.getBoolean(KEY_REDUCED_MOTION, false) }.getOrDefault(false),
+            githubMirrorEnabled = runCatching { uiPrefs.getBoolean(KEY_GITHUB_MIRROR, false) }.getOrDefault(false),
         )
     }
 
     companion object {
         private const val TAG = "PhaseRootTokenStore"
         private const val PREFS_FILE = "phaseroot_secure_store"
-        private const val FALLBACK_PREFS_FILE = "phaseroot_plain_fallback"
+        private const val UI_PREFS_FILE = "app_ui_prefs"
+        private const val LEGACY_FALLBACK_PREFS_FILE = "phaseroot_plain_fallback"
         private const val DEFAULT_HOST = "127.0.0.1"
         private const val DEFAULT_PORT = 18421
 
@@ -141,14 +170,17 @@ class TokenStore(context: Context) {
             return out
         }
 
-        private fun createEncryptedPrefs(context: Context): SharedPreferences {
-            val appContext = context.applicationContext
+        private fun createEncryptedPrefs(
+            context: Context,
+            degradedFlag: java.util.concurrent.atomic.AtomicBoolean,
+        ): SharedPreferences {
+            purgeFallbackPrefs(context)
             return createPrefsWithRecovery(
-                primary = { createEncryptedPrefsOnce(appContext) },
+                primary = { createEncryptedPrefsOnce(context) },
                 resetCorruptStore = {
-                    runCatching { appContext.deleteSharedPreferences(PREFS_FILE) }
+                    runCatching { context.deleteSharedPreferences(PREFS_FILE) }
                     runCatching {
-                        val xml = File(File(appContext.applicationInfo.dataDir, "shared_prefs"), "$PREFS_FILE.xml")
+                        val xml = File(File(context.applicationInfo.dataDir, "shared_prefs"), "$PREFS_FILE.xml")
                         if (xml.exists()) xml.delete()
                     }
                     runCatching {
@@ -158,15 +190,16 @@ class TokenStore(context: Context) {
                         }
                     }
                 },
-                fallback = { appContext.getSharedPreferences(FALLBACK_PREFS_FILE, Context.MODE_PRIVATE) },
-                onPrimarySuccess = { purgeFallbackPrefs(appContext) },
+                fallback = { VolatileSharedPreferences() },
+                onPrimarySuccess = { purgeFallbackPrefs(context) },
+                onFallback = { degradedFlag.set(true) },
             )
         }
 
         private fun purgeFallbackPrefs(context: Context) {
-            runCatching { context.deleteSharedPreferences(FALLBACK_PREFS_FILE) }
+            runCatching { context.deleteSharedPreferences(LEGACY_FALLBACK_PREFS_FILE) }
             runCatching {
-                val xml = File(File(context.applicationInfo.dataDir, "shared_prefs"), "$FALLBACK_PREFS_FILE.xml")
+                val xml = File(File(context.applicationInfo.dataDir, "shared_prefs"), "$LEGACY_FALLBACK_PREFS_FILE.xml")
                 if (xml.exists()) xml.delete()
             }
         }
@@ -186,13 +219,15 @@ class TokenStore(context: Context) {
 
         /**
          * Opens encrypted prefs with one reset+retry on corruption/KeyStore failure, then falls back
-         * to plain prefs if Android Keystore remains unusable so startup never crashes.
+         * to an in-memory volatile store (never written to disk) so startup never crashes and secrets
+         * are never persisted in plaintext.
          */
         internal fun createPrefsWithRecovery(
             primary: () -> SharedPreferences,
             resetCorruptStore: () -> Unit,
             fallback: () -> SharedPreferences,
             onPrimarySuccess: () -> Unit = {},
+            onFallback: () -> Unit = {},
         ): SharedPreferences {
             return try {
                 primary().also { runCatching { onPrimarySuccess() } }
@@ -203,10 +238,86 @@ class TokenStore(context: Context) {
                 try {
                     primary().also { runCatching { onPrimarySuccess() } }
                 } catch (second: Throwable) {
-                    runCatching { Log.w(TAG, "EncryptedSharedPreferences retry failed, using fallback prefs: ${second.message}") }
+                    runCatching { Log.w(TAG, "EncryptedSharedPreferences retry failed, using volatile in-memory store: ${second.message}") }
+                    runCatching { onFallback() }
                     fallback()
                 }
             }
+        }
+    }
+}
+
+/**
+ * Non-persistent, in-memory [SharedPreferences] used only when Android Keystore is unusable.
+ * Secrets placed here never touch disk and disappear when the process exits.
+ */
+internal class VolatileSharedPreferences : SharedPreferences {
+    private val values = java.util.concurrent.ConcurrentHashMap<String, Any?>()
+    private val removeSentinel = Any()
+
+    override fun getAll(): MutableMap<String, *> = HashMap(values)
+
+    override fun getString(key: String?, defValue: String?): String? =
+        if (key == null) defValue else (values[key] as? String ?: defValue)
+
+    @Suppress("UNCHECKED_CAST")
+    override fun getStringSet(key: String?, defValues: MutableSet<String>?): MutableSet<String>? =
+        if (key == null) defValues else (values[key] as? Set<String>)?.toMutableSet() ?: defValues
+
+    override fun getInt(key: String?, defValue: Int): Int =
+        if (key == null) defValue else (values[key] as? Int ?: defValue)
+
+    override fun getLong(key: String?, defValue: Long): Long =
+        if (key == null) defValue else (values[key] as? Long ?: defValue)
+
+    override fun getFloat(key: String?, defValue: Float): Float =
+        if (key == null) defValue else (values[key] as? Float ?: defValue)
+
+    override fun getBoolean(key: String?, defValue: Boolean): Boolean =
+        if (key == null) defValue else (values[key] as? Boolean ?: defValue)
+
+    override fun contains(key: String?): Boolean = key != null && values.containsKey(key)
+
+    override fun edit(): SharedPreferences.Editor = VolatileEditor()
+
+    override fun registerOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) {}
+
+    override fun unregisterOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) {}
+
+    private inner class VolatileEditor : SharedPreferences.Editor {
+        private val pending = LinkedHashMap<String, Any?>()
+        private var clear = false
+
+        override fun putString(key: String?, value: String?): SharedPreferences.Editor = applyPut(key, value)
+        override fun putStringSet(key: String?, values: MutableSet<String>?): SharedPreferences.Editor =
+            applyPut(key, values?.toSet())
+        override fun putInt(key: String?, value: Int): SharedPreferences.Editor = applyPut(key, value)
+        override fun putLong(key: String?, value: Long): SharedPreferences.Editor = applyPut(key, value)
+        override fun putFloat(key: String?, value: Float): SharedPreferences.Editor = applyPut(key, value)
+        override fun putBoolean(key: String?, value: Boolean): SharedPreferences.Editor = applyPut(key, value)
+        override fun remove(key: String?): SharedPreferences.Editor {
+            if (key != null) pending[key] = removeSentinel
+            return this
+        }
+        override fun clear(): SharedPreferences.Editor {
+            clear = true
+            pending.clear()
+            return this
+        }
+        override fun commit(): Boolean {
+            if (clear) values.clear()
+            for ((k, v) in pending) {
+                if (v === removeSentinel) values.remove(k) else values[k] = v
+            }
+            return true
+        }
+        override fun apply() {
+            commit()
+        }
+
+        private fun applyPut(key: String?, value: Any?): SharedPreferences.Editor {
+            if (key != null && value != null) pending[key] = value
+            return this
         }
     }
 }

@@ -26,7 +26,9 @@ pub const ARGON2_P_COST: u32 = 1;
 /// Device salt length.
 pub const SALT_LEN: usize = 32;
 /// Sealed blob format version.
-pub const SEAL_VERSION: u8 = 1;
+pub const SEAL_VERSION: u8 = 2;
+/// Legacy sealed blob format version (read-only compatibility).
+const SEAL_VERSION_V1: u8 = 1;
 /// Sealed blob magic bytes.
 pub const SEAL_MAGIC: &[u8; 4] = b"PRK1";
 
@@ -153,10 +155,15 @@ impl Drop for KeyMaterial {
 /// This is for device-bound wrapping (for example sealing a passphrase under a key that
 /// lives in the boot image), not for user-key derivation: the caller decides where the
 /// input material comes from and how long it may live.
-pub fn derive_symmetric(ikm: &[u8], salt: &[u8], info: &[u8]) -> Result<[u8; 32], KeyError> {
+pub fn derive_symmetric(
+    ikm: &[u8],
+    salt: &[u8],
+    info: &[u8],
+) -> Result<Zeroizing<[u8; 32]>, KeyError> {
     let hk = Hkdf::<Sha256>::new(Some(salt), ikm);
-    let mut okm = [0u8; 32];
-    hk.expand(info, &mut okm).map_err(|_| KeyError::Expand)?;
+    let mut okm = Zeroizing::new([0u8; 32]);
+    hk.expand(info, okm.as_mut())
+        .map_err(|_| KeyError::Expand)?;
     Ok(okm)
 }
 
@@ -212,19 +219,27 @@ pub fn seal(recipient_public: &[u8], plaintext: &[u8], aad: &[u8]) -> Result<Vec
     getrandom::getrandom(&mut nonce_bytes).map_err(|_| KeyError::Decrypt)?;
     let cipher = Aes256Gcm::new_from_slice(key.as_ref()).map_err(|_| KeyError::Expand)?;
     let header_len = 4 + 1 + 1 + 2 + eph_pub.as_bytes().len() + 12;
+    let mut header = Vec::with_capacity(header_len);
+    header.extend_from_slice(SEAL_MAGIC);
+    header.push(SEAL_VERSION);
+    header.push(0);
+    header.extend_from_slice(&[0u8, 0u8]);
+    header.extend_from_slice(eph_pub.as_bytes());
+    header.extend_from_slice(&nonce_bytes);
+    header.extend_from_slice(&(plaintext.len() as u64).to_be_bytes());
     let mut out = Vec::with_capacity(header_len + 8 + plaintext.len() + 16);
-    out.extend_from_slice(SEAL_MAGIC);
-    out.push(SEAL_VERSION);
-    out.push(0);
-    out.extend_from_slice(&[0u8, 0u8]);
-    out.extend_from_slice(eph_pub.as_bytes());
-    out.extend_from_slice(&nonce_bytes);
+    out.extend_from_slice(&header);
     let mut payload = plaintext.to_vec();
-    out.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+    let mut bound_aad = Vec::with_capacity(header.len() + aad.len());
+    bound_aad.extend_from_slice(&header);
+    bound_aad.extend_from_slice(aad);
     let ct = cipher
         .encrypt(
             Nonce::from_slice(&nonce_bytes),
-            aes_gcm::aead::Payload { msg: &payload, aad },
+            aes_gcm::aead::Payload {
+                msg: &payload,
+                aad: &bound_aad,
+            },
         )
         .map_err(|_| KeyError::Decrypt)?;
     payload.zeroize();
@@ -256,6 +271,9 @@ struct Blob<'a> {
     nonce: [u8; 12],
     plaintext_len: u64,
     ciphertext: &'a [u8],
+    /// Raw header bytes (`blob[..len_off + 8]`) bound into AAD for v2 blobs.
+    header: &'a [u8],
+    version: u8,
 }
 
 fn parse_blob(blob: &[u8]) -> Result<Blob<'_>, KeyError> {
@@ -264,7 +282,10 @@ fn parse_blob(blob: &[u8]) -> Result<Blob<'_>, KeyError> {
     if blob.len() < HEADER + 16 {
         return Err(KeyError::BadBlob);
     }
-    if &blob[..4] != SEAL_MAGIC || blob[4] != SEAL_VERSION {
+    if &blob[..4] != SEAL_MAGIC || (blob[4] != SEAL_VERSION && blob[4] != SEAL_VERSION_V1) {
+        return Err(KeyError::BadBlob);
+    }
+    if blob[5] != 0 || blob[6] != 0 || blob[7] != 0 {
         return Err(KeyError::BadBlob);
     }
     let peer_off = 8;
@@ -283,6 +304,8 @@ fn parse_blob(blob: &[u8]) -> Result<Blob<'_>, KeyError> {
         nonce,
         plaintext_len,
         ciphertext: &blob[ct_off..],
+        header: &blob[..ct_off],
+        version: blob[4],
     })
 }
 
@@ -311,12 +334,17 @@ fn seal_key(
 
 fn decrypt(key: &[u8], blob: &Blob<'_>, aad: &[u8]) -> Result<Vec<u8>, KeyError> {
     let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| KeyError::Expand)?;
+    let mut bound_aad = Vec::with_capacity(blob.header.len() + aad.len());
+    if blob.version == SEAL_VERSION {
+        bound_aad.extend_from_slice(blob.header);
+    }
+    bound_aad.extend_from_slice(aad);
     let mut plain = cipher
         .decrypt(
             Nonce::from_slice(&blob.nonce),
             aes_gcm::aead::Payload {
                 msg: blob.ciphertext,
-                aad,
+                aad: &bound_aad,
             },
         )
         .map_err(|_| KeyError::Decrypt)?;
@@ -333,8 +361,17 @@ pub fn ecdh_session_key(
     peer_public: &[u8],
 ) -> Result<Zeroizing<[u8; 32]>, KeyError> {
     let peer = PublicKey::from_sec1_bytes(peer_public).map_err(|_| KeyError::BadKeyMaterial)?;
+    let my_pub = secret.public_key_bytes();
+    let (lo, hi) = if my_pub.as_slice() <= peer_public {
+        (my_pub.as_slice(), peer_public)
+    } else {
+        (peer_public, my_pub.as_slice())
+    };
+    let mut salt = Vec::with_capacity(lo.len() + hi.len());
+    salt.extend_from_slice(lo);
+    salt.extend_from_slice(hi);
     let shared = diffie_hellman(secret.secret.to_nonzero_scalar(), peer.as_affine());
-    let hk = Hkdf::<Sha256>::new(None, shared.raw_secret_bytes().as_slice());
+    let hk = Hkdf::<Sha256>::new(Some(&salt), shared.raw_secret_bytes().as_slice());
     let mut out = Zeroizing::new([0u8; 32]);
     hk.expand(INFO_ECDH, out.as_mut())
         .map_err(|_| KeyError::Expand)?;
@@ -431,5 +468,61 @@ mod tests {
             KeyMaterial::derive(b"x", &[0u8; 8]),
             Err(KeyError::BadSalt)
         ));
+    }
+
+    #[test]
+    fn v2_header_is_bound_in_aad_and_v1_remains_readable() {
+        let owner = KeyMaterial::derive(b"owner-v2", &salt(9)).unwrap();
+        let blob = seal(&owner.public_key_bytes(), b"secret", b"ctx").unwrap();
+        assert_eq!(blob[4], SEAL_VERSION);
+        // Header tampering (reserved bytes / flags) must fail AEAD decryption on v2.
+        let mut tampered_hdr = blob.clone();
+        tampered_hdr[5] = 1;
+        assert_eq!(owner.open(&tampered_hdr, b"ctx"), Err(KeyError::BadBlob));
+        // Legacy v1 blob without header in AAD remains readable.
+        let eph = SecretKey::random(&mut rand_core::OsRng);
+        let eph_pub = eph.public_key().to_encoded_point(false);
+        let peer = PublicKey::from_sec1_bytes(&owner.public_key_bytes()).unwrap();
+        let shared = diffie_hellman(eph.to_nonzero_scalar(), peer.as_affine());
+        let key = seal_key(
+            shared.raw_secret_bytes().as_slice(),
+            eph_pub.as_bytes(),
+            &owner.public_key_bytes(),
+        )
+        .unwrap();
+        let mut nonce = [0u8; 12];
+        getrandom::getrandom(&mut nonce).unwrap();
+        let cipher = Aes256Gcm::new_from_slice(key.as_ref()).unwrap();
+        let ct = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                aes_gcm::aead::Payload {
+                    msg: b"legacy",
+                    aad: b"ctx",
+                },
+            )
+            .unwrap();
+        let mut legacy = Vec::new();
+        legacy.extend_from_slice(SEAL_MAGIC);
+        legacy.push(SEAL_VERSION_V1);
+        legacy.push(0);
+        legacy.extend_from_slice(&[0u8, 0u8]);
+        legacy.extend_from_slice(eph_pub.as_bytes());
+        legacy.extend_from_slice(&nonce);
+        legacy.extend_from_slice(&6u64.to_be_bytes());
+        legacy.extend_from_slice(&ct);
+        assert_eq!(owner.open(&legacy, b"ctx").unwrap(), b"legacy");
+    }
+
+    #[test]
+    fn ecdh_session_key_is_symmetric_and_salt_bound() {
+        let a = KeyMaterial::derive(b"alice", &salt(10)).unwrap();
+        let b = KeyMaterial::derive(b"bob", &salt(10)).unwrap();
+        let k_ab = ecdh_session_key(&a, &b.public_key_bytes()).unwrap();
+        let k_ba = ecdh_session_key(&b, &a.public_key_bytes()).unwrap();
+        assert_eq!(k_ab.as_ref(), k_ba.as_ref());
+        let c = KeyMaterial::derive(b"carol", &salt(10)).unwrap();
+        let k_ac = ecdh_session_key(&a, &c.public_key_bytes()).unwrap();
+        assert_ne!(k_ab.as_ref(), k_ac.as_ref());
     }
 }

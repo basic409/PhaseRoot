@@ -453,6 +453,43 @@ pub fn write_block_modules(
     Ok(())
 }
 
+/// Writes the masked, length-prefixed module blacklist into `__block_modules`:
+/// `[BLOCK_MODULES_MAGIC ^ m(0), len ^ m(1), payload[i] ^ m(2+i)]`, where `m(i) = block_modules_mask_byte(key, i)`.
+pub fn write_block_modules_masked(
+    blob: &mut [u8],
+    sym_off: usize,
+    modules: &str,
+    mask_key: u64,
+) -> Result<(), BlobError> {
+    if !valid_block_modules(modules) || modules.len() > BLOCK_MODULES_MAX_LEN - 1 {
+        return Err(BlobError::Constraint(
+            "blocked module list must be at most 254 bytes and contain only letters, digits, '_' or '-'"
+                .to_string(),
+        ));
+    }
+    let end = sym_off
+        .checked_add(BLOCK_MODULES_CAP)
+        .ok_or_else(|| BlobError::Constraint("block-modules slot offset overflowed".to_string()))?;
+    if sym_off == 0 || end > blob.len() {
+        return Err(BlobError::Constraint(format!(
+            "block-modules slot 0x{sym_off:x} is out of bounds (blob is {} B)",
+            blob.len()
+        )));
+    }
+    let slot = &mut blob[sym_off..end];
+    slot.fill(0);
+    if modules.is_empty() {
+        return Ok(());
+    }
+    let mask = |idx: usize| shared_abi::config::block_modules_mask_byte(mask_key, idx);
+    slot[0] = shared_abi::config::BLOCK_MODULES_MAGIC ^ mask(0);
+    slot[1] = (modules.len() as u8) ^ mask(1);
+    for (i, &b) in modules.as_bytes().iter().enumerate() {
+        slot[2 + i] = b ^ mask(2 + i);
+    }
+    Ok(())
+}
+
 /// Verify that the pre-entry 4-byte offsets of callback symbols in `stub.elf` match
 /// `HASH_SLOTS`, and ensure `.rodata` (excluding the config slot) contains no unrelocated
 /// link-time pointers within `[0x100, blob_len)`.

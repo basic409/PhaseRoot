@@ -26,6 +26,8 @@ pub mod handshake;
 pub mod initrc;
 /// Load-time kernel module blacklist enforcement (anti-root vendor modules).
 pub mod modblock;
+/// Compile-time string obfuscation helpers.
+pub mod obf;
 /// Single-file redirect that serves the staged `init.rc` to init (pid 1) only.
 ///
 /// The pure admission policy is host-testable; the kernel entry points are `aarch64`-only.
@@ -87,6 +89,10 @@ pub const CFG_SYM_ADDRS_AT: usize = core::mem::offset_of!(PatchConfig, sym_addrs
 #[cfg(any(target_arch = "aarch64", test))]
 pub const CFG_OFFSETS_AT: usize = core::mem::offset_of!(PatchConfig, offsets);
 
+/// Byte offset of `HookDescriptor::resume_rva` inside the inline config block.
+#[cfg(any(target_arch = "aarch64", test))]
+pub const CFG_HOOK_RESUME_RVA_AT: usize = core::mem::offset_of!(PatchConfig, reserved) + 16;
+
 /// Byte offset of `ScratchDescriptor::scratch_rva` inside the inline config block.
 #[cfg(any(target_arch = "aarch64", test))]
 pub const CFG_SCRATCH_RVA_AT: usize = core::mem::offset_of!(PatchConfig, reserved) + 24;
@@ -122,9 +128,41 @@ pub const CFG_CRED_RVA_AT: usize = core::mem::offset_of!(PatchConfig, reserved) 
 /// # Safety
 ///
 /// Must only be called at EL1 with a valid `SP_EL1` and sufficient stack space (>= 512 B).
+/// Stack-owned snapshot of `__patch_config` that volatile-zeroes itself on drop.
+#[cfg(target_arch = "aarch64")]
+pub struct ZeroizingConfig(PatchConfig);
+
+#[cfg(target_arch = "aarch64")]
+impl ZeroizingConfig {
+    /// Returns the inner config.
+    #[inline(always)]
+    pub fn as_ref(&self) -> &PatchConfig {
+        &self.0
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+impl Drop for ZeroizingConfig {
+    fn drop(&mut self) {
+        let bytes = unsafe {
+            core::slice::from_raw_parts_mut(
+                (&mut self.0 as *mut PatchConfig) as *mut u8,
+                shared_abi::config::SIZE,
+            )
+        };
+        crate::obf::volatile_zero(bytes);
+    }
+}
+
+/// Copy the config block onto the stack via `read_volatile` and parse it, returning a
+/// [`ZeroizingConfig`] that volatile-zeroes its copy on drop.
+///
+/// # Safety
+///
+/// Must only be called at EL1 with a valid `SP_EL1` and sufficient stack space (>= 512 B).
 #[cfg(target_arch = "aarch64")]
 #[inline(never)]
-pub unsafe fn config_snapshot() -> Option<PatchConfig> {
+pub unsafe fn config_snapshot() -> Option<ZeroizingConfig> {
     use shared_abi::config::{MAGIC, SIZE, VERSION};
     const BODY_START: usize = 12;
     let src = &raw const __patch_config as *const u64;
@@ -147,11 +185,11 @@ pub unsafe fn config_snapshot() -> Option<PatchConfig> {
         || cfg.size as usize != SIZE
         || shared_abi::crc32::crc32_ieee(body) != cfg.crc32
         || cfg.fast_fail_key == 0
-        || cfg.verify_key == [0; 32]
+        || cfg.verify_key.iter().all(|&b| b == 0)
     {
         return None;
     }
-    Some(cfg)
+    Some(ZeroizingConfig(cfg))
 }
 
 /// Reads one little-endian 2-byte field of the inline config block.
@@ -237,6 +275,13 @@ pub(crate) fn fast_stub_rva() -> u64 {
     unsafe { read_config_u64(CFG_STUB_RVA_AT) }
 }
 
+/// Reads `HookDescriptor::resume_rva` directly from the inline config block.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn fast_hook_resume_rva() -> u64 {
+    // SAFETY: fixed 8-byte aligned offset inside the 512-byte static.
+    unsafe { read_config_u64(CFG_HOOK_RESUME_RVA_AT) }
+}
+
 /// Reads `(scratch_rva, scratch_size)` directly from the inline config block.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn fast_scratch() -> (u64, u64) {
@@ -250,6 +295,7 @@ pub(crate) fn fast_scratch() -> (u64, u64) {
 }
 /// Reads one struct offset slot directly from the inline config block.
 #[cfg(target_arch = "aarch64")]
+#[inline(never)]
 pub(crate) fn fast_offset(slot: shared_abi::offsets::OffsetSlot) -> Option<usize> {
     // SAFETY: `OFFSET_SLOT_COUNT <= OFF_SLOTS` and each slot is 2-byte aligned inside the static.
     let v = unsafe { read_config_u16(CFG_OFFSETS_AT + slot.index() * 2) };
@@ -276,6 +322,7 @@ pub(crate) fn fast_printk_rva() -> u64 {
 
 /// Reads one of the 3 file-I/O symbol RVAs (`0=filp_open, 1=kernel_read, 2=filp_close`).
 #[cfg(target_arch = "aarch64")]
+#[inline(never)]
 pub(crate) fn fast_fileio_rva(idx: usize) -> u64 {
     if idx >= 3 {
         return 0;
@@ -286,6 +333,7 @@ pub(crate) fn fast_fileio_rva(idx: usize) -> u64 {
 
 /// Reads one of the 2 cred helper RVAs (`0=prepare_kernel_cred, 1=put_cred`).
 #[cfg(target_arch = "aarch64")]
+#[inline(never)]
 pub(crate) fn fast_cred_rva(idx: usize) -> u64 {
     if idx >= 2 {
         return 0;
@@ -311,10 +359,7 @@ pub(crate) fn state_gates_closed_or_throttled(bypass_throttle: bool) -> bool {
     // SAFETY: `ptr` is the page-aligned start of the permanently reserved writable tail region.
     let st = unsafe { &*(ptr as *const protocol::State) };
     let now = handshake::read_cntvct();
-    if !st.is_initialized(key)
-        || st.kernel_base() != base
-        || now < st.boot_cntvct.load(core::sync::atomic::Ordering::Acquire)
-    {
+    if !state_is_live(st, key, base, now, false) {
         return false;
     }
     if st.allow_applied() && st.view_applied() && st.tree_applied() {
@@ -369,70 +414,57 @@ pub unsafe extern "C" fn stub_hit(
 
     // Stack snapshot: prevents the compiler from constant-folding config reads to placeholders.
     // SAFETY: Called from `__stub_slot` at EL1 with valid `SP_EL1` and sufficient stack frame.
-    let Some(cfg) = (unsafe { config_snapshot() }) else {
+    let Some(cfg_wrapper) = (unsafe { config_snapshot() }) else {
         return StubHitRet {
             value: EPERM,
             takeover: 1,
         };
     };
+    let cfg = cfg_wrapper.as_ref();
+    let out = 'run: {
+        // Read `regs[1..6]`: phase selector plus four arguments (`pt_regs.regs[]` starts at offset 0).
+        // SAFETY: `pt_regs_ptr` is a valid kernel pointer passed in `x0`; indices 1..6 are in bounds.
+        let regs = pt_regs_ptr as *const u64;
+        let phase = unsafe { core::ptr::read_volatile(regs.add(1)) };
+        let mut args = [0u64; 4];
+        for (i, a) in args.iter_mut().enumerate() {
+            // SAFETY: `regs[2 + i]` is within `pt_regs.regs[0..31]`.
+            *a = unsafe { core::ptr::read_volatile(regs.add(2 + i)) };
+        }
 
-    // Writable state resides in `[init_pg_end, _end)` (tail alignment padding), since the code
-    // hole is mapped `PAGE_KERNEL_ROX` (read-only executable).
-    //
-    // `kernel_base = resume_pc - hook.resume_rva`.
-    let Some(state_ptr) = scratch_state(&cfg, resume_pc) else {
-        return StubHitRet {
-            value: EPERM,
-            takeover: 1,
+        // Writable state resides in `[init_pg_end, _end)` (tail alignment padding), since the code
+        // hole is mapped `PAGE_KERNEL_ROX` (read-only executable).
+        let Some((state_ptr, kernel_base)) = scratch_state(resume_pc) else {
+            break 'run StubHitRet {
+                value: EPERM,
+                takeover: 1,
+            };
         };
-    };
-    // SAFETY: `state_ptr` is derived from `scratch_rva` in the writable `memblock_reserve` region.
-    let state = unsafe { &*(state_ptr as *const protocol::State) };
+        // SAFETY: `state_ptr` is derived from `scratch_rva` in the writable `memblock_reserve` region.
+        let state = unsafe { &*(state_ptr as *const protocol::State) };
+        if state.kernel_base() == 0 {
+            state.set_kernel_base(kernel_base);
+        }
 
-    // Read `regs[1..6]`: phase selector plus four arguments (`pt_regs.regs[]` starts at offset 0).
-    // SAFETY: `pt_regs_ptr` is a valid kernel pointer passed in `x0`; indices 1..6 are in bounds.
-    let regs = pt_regs_ptr as *const u64;
-    let phase = unsafe { core::ptr::read_volatile(regs.add(1)) };
-    let mut args = [0u64; 4];
-    for (i, a) in args.iter_mut().enumerate() {
-        // SAFETY: `regs[2 + i]` is within `pt_regs.regs[0..31]`.
-        *a = unsafe { core::ptr::read_volatile(regs.add(2 + i)) };
-    }
+        let out = handshake::handle(cfg, state, kernel_base, saved_x18, phase, args);
 
-    // Recover runtime kernel base: `resume_pc - hook.resume_rva`.
-    let hook = cfg.hook();
-    let kernel_base = if hook.resume_rva != 0 && resume_pc >= hook.resume_rva {
-        resume_pc - hook.resume_rva
-    } else {
-        return StubHitRet {
-            value: EPERM,
-            takeover: 1,
+        // Force volatile reads so LLVM cannot eliminate write-only state fields and the state machine.
+        // SAFETY: `last_nonce` and `last_granted` are valid fields inside the writable `State`.
+        let observed = unsafe {
+            state.last_nonce.as_ptr().read_volatile() ^ state.last_granted.as_ptr().read_volatile()
         };
+        core::hint::black_box(observed);
+        let _ = resume_pc;
+
+        // P0-5: A hit proves possession of `fast_fail_key`; always take over and return the result or
+        // negative errno rather than falling through to the stock syscall with `fast_fail_key`.
+        StubHitRet {
+            value: out,
+            takeover: 1,
+        }
     };
-    // The canonical base is the one `scratch_state` used to locate `State` (`&__stub_slot -
-    // stub_rva`); the resume-derived value is only a fallback for a config that does not carry
-    // `stub_rva`. Overwriting a recorded base would make `locate_live_state` (which derives the base
-    // from the payload placement) disagree with this instance and deny every auxiliary hook.
-    if state.kernel_base() == 0 {
-        state.set_kernel_base(kernel_base);
-    }
-
-    let out = handshake::handle(&cfg, state, kernel_base, saved_x18, phase, args);
-
-    // Force volatile reads so LLVM cannot eliminate write-only state fields and the state machine.
-    // SAFETY: `last_nonce` and `last_granted` are valid fields inside the writable `State`.
-    let observed = unsafe {
-        state.last_nonce.as_ptr().read_volatile() ^ state.last_granted.as_ptr().read_volatile()
-    };
-    core::hint::black_box(observed);
-    let _ = resume_pc;
-
-    // P0-5: A hit proves possession of `fast_fail_key`; always take over and return the result or
-    // negative errno rather than falling through to the stock syscall with `fast_fail_key`.
-    StubHitRet {
-        value: out,
-        takeover: 1,
-    }
+    drop(cfg_wrapper);
+    out
 }
 
 /// Byte offset of [`protocol::BootReplayCtl`] inside writable scratch region page 0 tail.
@@ -473,56 +505,32 @@ pub(crate) unsafe fn init_or_get_state(kernel_base: u64) -> Option<&'static prot
     unsafe {
         let st = ptr as *mut protocol::State;
         let now = handshake::read_cntvct();
-        let stale = !(*st).is_initialized(key)
-            || (*st).kernel_base() != kernel_base
-            || !handshake::fops_matches_live(&*st)
-            || now
-                < (*st)
-                    .boot_cntvct
-                    .load(core::sync::atomic::Ordering::Acquire);
-        if stale {
+        if !state_is_live(&*st, key, kernel_base, now, true) {
             let lock_tag: u32 = ((key as u32) ^ ((key >> 32) as u32) ^ (kernel_base as u32)) | 1;
             let prev = (*st)
                 .init_lock
                 .swap(lock_tag, core::sync::atomic::Ordering::AcqRel);
             if prev == lock_tag {
-                for _ in 0..10_000 {
+                for _ in 0..200_000 {
                     core::hint::spin_loop();
-                    if (*st).is_initialized(key)
-                        && (*st).kernel_base() == kernel_base
-                        && handshake::fops_matches_live(&*st)
-                    {
+                    if state_is_live(&*st, key, kernel_base, now, true) {
                         return Some(&*st);
                     }
                 }
                 return None;
             }
-            let still_stale = !(*st).is_initialized(key)
-                || (*st).kernel_base() != kernel_base
-                || !handshake::fops_matches_live(&*st)
-                || now
-                    < (*st)
-                        .boot_cntvct
-                        .load(core::sync::atomic::Ordering::Acquire);
-            if still_stale {
+            if !state_is_live(&*st, key, kernel_base, now, true) {
                 (*st).magic.store(0, core::sync::atomic::Ordering::Release);
                 protocol::State::zero_except_init_lock(st);
-                let clear_end = if scratch_size
-                    >= SVE_UID_EXT_OFFSET + protocol::SveUidExtTable::SIZE as u64
-                {
-                    SVE_UID_EXT_OFFSET + protocol::SveUidExtTable::SIZE as u64
-                } else if scratch_size >= KGSL_TABLE_OFFSET + protocol::KgslTable::SIZE as u64 {
-                    KGSL_TABLE_OFFSET + protocol::KgslTable::SIZE as u64
-                } else if scratch_size >= SVE_EXT_OFFSET + protocol::SveRuntimeExt::SIZE as u64 {
-                    SVE_EXT_OFFSET + protocol::SveRuntimeExt::SIZE as u64
-                } else {
-                    REPLAY_CTL_OFFSET
-                };
-                if clear_end > REPLAY_CTL_OFFSET {
+                let clear_end =
+                    scratch_size.min(SVE_UID_EXT_OFFSET + protocol::SveUidExtTable::SIZE as u64);
+                // Zero from State::SIZE through clear_end so stale ModBlockState and tail
+                // sub-structures never survive a warm reboot.
+                if clear_end > protocol::State::SIZE as u64 {
                     core::ptr::write_bytes(
-                        (ptr + REPLAY_CTL_OFFSET) as *mut u8,
+                        (ptr + protocol::State::SIZE as u64) as *mut u8,
                         0,
-                        (clear_end - REPLAY_CTL_OFFSET) as usize,
+                        (clear_end - protocol::State::SIZE as u64) as usize,
                     );
                 }
                 (*st)
@@ -553,22 +561,21 @@ pub(crate) unsafe fn init_or_get_state(kernel_base: u64) -> Option<&'static prot
 
 /// Locate the `State` instance in the writable scratch region, initializing it if needed.
 ///
-/// Returns `None` (fail-closed) if `scratch_rva` is unconfigured or misaligned. Recovers
-/// `kernel_base = resume_pc - hook.resume_rva`.
+/// Returns `None` (fail-closed) if `scratch_rva` is unconfigured or misaligned.
 #[cfg(target_arch = "aarch64")]
-fn scratch_state(cfg: &PatchConfig, resume_pc: u64) -> Option<u64> {
-    let hook = cfg.hook();
-    let base = match handshake::stub_kernel_base(cfg) {
+fn scratch_state(resume_pc: u64) -> Option<(u64, u64)> {
+    let resume_rva = fast_hook_resume_rva();
+    let base = match handshake::stub_kernel_base_from(fast_stub_rva()) {
         Some(b) => b,
         None => {
-            if hook.resume_rva == 0 || resume_pc < hook.resume_rva {
+            if resume_rva == 0 || resume_pc < resume_rva {
                 return None;
             }
-            resume_pc - hook.resume_rva
+            resume_pc - resume_rva
         }
     };
     let st = unsafe { init_or_get_state(base) }?;
-    Some(st as *const protocol::State as u64)
+    Some((st as *const protocol::State as u64, base))
 }
 
 /// Shared bounds-checked locator for scratch sub-regions at fixed offsets from `scratch_rva`.
@@ -630,6 +637,22 @@ pub(crate) unsafe fn locate_sve_uid_ext(
     Some(unsafe { &*(ptr as *const protocol::SveUidExtTable) })
 }
 
+/// Shared liveness check for a live `State` instance in the writable scratch region.
+#[cfg(target_arch = "aarch64")]
+#[inline(never)]
+fn state_is_live(
+    st: &protocol::State,
+    key: u64,
+    kernel_base: u64,
+    now: u64,
+    check_fops: bool,
+) -> bool {
+    st.is_initialized(key)
+        && st.kernel_base() == kernel_base
+        && (now == 0 || now >= st.boot_cntvct.load(core::sync::atomic::Ordering::Acquire))
+        && (!check_fops || unsafe { handshake::fops_matches_live(st) })
+}
+
 /// Read-only state locator for auxiliary hooks: verifies `kernel_base` recovered from
 /// `__stub_slot` as well as `State` magic and live fops pointers; fails closed (`None`) if not
 /// yet initialized.
@@ -648,17 +671,8 @@ pub(crate) unsafe fn locate_live_state() -> Option<(&'static protocol::State, u6
     let state_ptr = unsafe { locate_scratch_region(kernel_base, 0, protocol::State::SIZE) }?;
     // SAFETY: `state_ptr` points to the permanently reserved writable tail region, aligned for `State`.
     let st = unsafe { &*(state_ptr as *const protocol::State) };
-    if !st.is_initialized(key) || st.kernel_base() != kernel_base {
+    if !state_is_live(st, key, kernel_base, 0, true) {
         return None;
-    }
-    // SAFETY: `st` magic and `kernel_base` match the live boot instance.
-    if unsafe { !handshake::fops_matches_live(st) } {
-        if !unsafe { handshake::init_state(st) } {
-            return None;
-        }
-        if unsafe { !handshake::fops_matches_live(st) } {
-            return None;
-        }
     }
     Some((st, kernel_base))
 }
@@ -764,6 +778,7 @@ mod tests {
             (crate::CFG_SCRATCH_RVA_AT, 4, 8),
             (crate::CFG_SCRATCH_SIZE_AT, 4, 8),
             (crate::CFG_STUB_RVA_AT, 4, 8),
+            (crate::CFG_HOOK_RESUME_RVA_AT, 8, 8),
             (crate::CFG_PRINTK_RVA_AT, 4, 8),
             (crate::CFG_FILEIO_RVA_AT, 4, 8),
             (crate::CFG_CRED_RVA_AT, 4, 8),

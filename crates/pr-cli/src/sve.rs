@@ -1502,15 +1502,18 @@ fn collect_undeclared(
 
 /// Creates directories with the entry label, one level at a time, bounded by `stop_at`.
 fn mkdirs_labelled(path: &Path, stop_at: &Path) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(path).map_err(|e| format!("mkdir {}: {e}", path.display()))?;
     let mut cur = Some(path);
     while let Some(p) = cur {
         if p.as_os_str().is_empty() || !p.starts_with(stop_at) {
             break;
         }
-        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755))
-            .map_err(|e| format!("chmod {}: {e}", p.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755))
+                .map_err(|e| format!("chmod {}: {e}", p.display()))?;
+        }
         label_as_entry(&p.to_string_lossy())?;
         cur = p.parent();
     }
@@ -1970,7 +1973,6 @@ fn probe_target(record: &Published) -> Option<&PublishedEntry> {
 /// Every verdict is one of PASS / FAIL / SKIP / ERROR, and the summary separates them: a probe that
 /// never ran is an ERROR, never a PASS, and a required check that is not a PASS blocks release.
 pub fn verify(args: &[String]) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
     let state = take(args, "--state").unwrap_or(DEFAULT_STATE);
     // Same options `install` takes: a check has to look at the paths that were actually installed.
     let entry = path_option(args, "--entry-path", DEFAULT_SVE);
@@ -1980,9 +1982,15 @@ pub fn verify(args: &[String]) -> Result<(), String> {
 
     // 1) the emulation entry must be served with the label and mode an application domain can use.
     let entry_bytes = std::fs::metadata(&entry).map(|m| m.len()).unwrap_or(0);
-    let entry_mode_ok = std::fs::metadata(&entry)
-        .map(|m| m.permissions().mode() & 0o111 != 0)
-        .unwrap_or(false);
+    #[cfg(unix)]
+    let entry_mode_ok = {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(&entry)
+            .map(|m| m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    };
+    #[cfg(not(unix))]
+    let entry_mode_ok = true;
     match read_label(&entry_path) {
         Ok(label) if entry_bytes > 0 && label == "u:object_r:system_file:s0" && entry_mode_ok => {
             checks.push(Check {

@@ -99,11 +99,8 @@ class GitHubUpdateCheckerTest {
     @Test
     fun candidateUrls_orders_mirrors_and_direct() {
         val apk = "https://github.com/basic409/PhaseRoot/releases/download/v0.2.0-beta2/PhaseRootManager-v0.2.0-beta2-arm64-v8a.apk"
-        val directFirst = GitHubUpdateChecker.candidateUrls(apk, useMirror = false)
-        assertEquals(
-            listOf(apk, "https://gh-proxy.com/$apk", "https://ghfast.top/$apk"),
-            directFirst,
-        )
+        val directOnly = GitHubUpdateChecker.candidateUrls(apk, useMirror = false)
+        assertEquals(listOf(apk), directOnly)
         val mirrorFirst = GitHubUpdateChecker.candidateUrls(apk, useMirror = true)
         assertEquals(
             listOf("https://gh-proxy.com/$apk", "https://ghfast.top/$apk", apk),

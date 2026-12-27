@@ -23,6 +23,7 @@ mod imp {
 
     use pr_daemon::admin_auth::{self, AdminSecrets};
     use pr_daemon::{fresh_nonce, Authorizer, Challenge, PROTOCOL_VERSION};
+    use zeroize::{Zeroize, Zeroizing};
 
     const DEFAULT_SOCKET: &str = "/data/adb/phaseroot/run/core.sock";
 
@@ -64,6 +65,23 @@ mod imp {
             return Err(format!("{} grew past size limit", path.display()));
         }
         Ok(buf)
+    }
+
+    /// Zero-overwrites a file in place before unlinking it so no plaintext credential survives.
+    fn wipe_and_remove(path: &Path) {
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+        {
+            let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+            if len > 0 && len <= 1024 * 1024 {
+                let zeros = vec![0u8; len as usize];
+                let _ = f.write_all(&zeros);
+                let _ = f.sync_all();
+            }
+        }
+        let _ = std::fs::remove_file(path);
     }
 
     /// Random 16-hex suffix for temp files written by the daemon.
@@ -108,29 +126,31 @@ mod imp {
         // removed on purpose: that is plaintext credential persistence, and its lifecycle
         // (clear, upgrade, rollback, copies in flash/backups) cannot be closed. Unattended
         // startup has to wait for a proper service-identity key design.
-        let passphrase = if let Some(path) = take(&args, "--pass-file") {
-            let text = read_trusted_root_file(Path::new(&path), 4096)
-                .map_err(|e| format!("read pass-file: {e}"))?;
-            if let Ok(meta) = std::fs::symlink_metadata(&path) {
-                if !meta.file_type().is_symlink() {
-                    let _ = std::fs::remove_file(&path);
-                }
-            }
-            text.trim_end_matches(['\n', '\r']).to_string()
+        let mut passphrase: Zeroizing<String> = if let Some(path) = take(&args, "--pass-file") {
+            let text = Zeroizing::new(
+                read_trusted_root_file(Path::new(&path), 4096)
+                    .map_err(|e| format!("read pass-file: {e}"))?,
+            );
+            wipe_and_remove(Path::new(&path));
+            Zeroizing::new(text.trim_end_matches(['\n', '\r']).to_string())
         } else {
-            let mut s = String::new();
+            let mut s = Zeroizing::new(String::new());
             std::io::stdin()
                 .read_to_string(&mut s)
                 .map_err(|e| format!("read stdin: {e}"))?;
-            s.trim_end_matches(['\n', '\r']).to_string()
+            let trimmed = Zeroizing::new(s.trim_end_matches(['\n', '\r']).to_string());
+            s.zeroize();
+            trimmed
         };
         if passphrase.is_empty() {
             return Err("empty passphrase".into());
         }
         let salt_path = take(&args, "--salt").ok_or("missing --salt <path>")?;
-        let salt = std::fs::read(&salt_path).map_err(|e| format!("read salt: {e}"))?;
+        let salt =
+            Zeroizing::new(std::fs::read(&salt_path).map_err(|e| format!("read salt: {e}"))?);
         let key = pr_keys::KeyMaterial::derive(passphrase.as_bytes(), &salt)
             .map_err(|e| format!("derive: {e}"))?;
+        passphrase.zeroize();
         let pk = key.public_key_bytes();
         println!(
             "{{\"public_key\":\"{}\",\"fingerprint\":\"{}\"}}",
@@ -172,11 +192,34 @@ mod imp {
         // Publish the service identity only after this instance won the singleton lock:
         // writing it first lets a losing instance overwrite the live instance's identity.
         if let Some(path) = take(&args, "--pub-out") {
-            std::fs::write(&path, format!("{}\n", hex(&pk)))
-                .map_err(|e| format!("write pub-out: {e}"))?;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644));
+            let p = Path::new(&path);
+            if let Some(dir) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+                std::fs::create_dir_all(dir)
+                    .map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+            }
+            let tmp = p.with_file_name(format!(".pr-pub-{}.tmp", rand_suffix()));
+            {
+                let mut f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o644)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(&tmp)
+                    .map_err(|e| format!("write pub-out: {e}"))?;
+                f.write_all(format!("{}\n", hex(&pk)).as_bytes())
+                    .map_err(|e| format!("write pub-out: {e}"))?;
+                f.sync_all().map_err(|e| format!("fsync pub-out: {e}"))?;
+            }
+            std::fs::rename(&tmp, p).map_err(|e| {
+                let _ = std::fs::remove_file(&tmp);
+                format!("commit pub-out: {e}")
+            })?;
         }
 
+        // Restrict newly created sockets, lock files, and PID files to owner-only from the start.
+        unsafe {
+            libc::umask(0o077);
+        }
         let sock = Path::new(&socket_path);
         if let Some(dir) = sock.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
@@ -282,7 +325,7 @@ mod imp {
         std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
         let path = dir.join("policy.lock");
         let mut opts = std::fs::OpenOptions::new();
-        opts.create(true).write(true);
+        opts.create(true).write(true).custom_flags(libc::O_NOFOLLOW);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -291,20 +334,48 @@ mod imp {
         let file = opts
             .open(&path)
             .map_err(|e| format!("open {}: {e}", path.display()))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("stat {}: {e}", path.display()))?;
+        if !meta.file_type().is_file() || meta.uid() != 0 || (meta.mode() & 0o077) != 0 {
+            return Err(format!("untrusted lock file {}", path.display()));
+        }
         file.lock()
             .map_err(|e| format!("lock {}: {e}", path.display()))?;
         Ok(file)
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct PolicyMeta {
+        mtime: Option<std::time::SystemTime>,
+        size: u64,
+        dev: u64,
+        ino: u64,
+        ctime: i64,
+        ctime_nsec: i64,
+    }
+
+    impl PolicyMeta {
+        fn from_meta(m: &std::fs::Metadata) -> Self {
+            Self {
+                mtime: m.modified().ok(),
+                size: m.len(),
+                dev: m.dev(),
+                ino: m.ino(),
+                ctime: m.ctime(),
+                ctime_nsec: m.ctime_nsec(),
+            }
+        }
+    }
+
     /// Authorization state owned by the daemon.
     ///
     /// The daemon keeps the parsed rules in memory and is the only component that turns them
-    /// into decisions. The file is a persistence detail: it is re-read only when its mtime
-    /// changes, so callers cannot race a decision with a half-written file.
+    /// into decisions. The file is a persistence detail: it is re-read only when its metadata
+    /// (mtime, size, dev/ino, ctime) changes, so callers cannot race a decision with a half-written file.
     pub struct PolicyCache {
         path: std::path::PathBuf,
-        mtime: Option<std::time::SystemTime>,
-        size: u64,
+        meta: Option<PolicyMeta>,
         /// Monotonic commit counter for this process; echoed to ADMIN callers so a receipt can
         /// be tied to one mutation instead of only a UID, and written into the derived table's
         /// header line (`#pr-table v1 gen=<n>`) so the published set names the commit it came from.
@@ -314,7 +385,7 @@ mod imp {
         /// observable instead of forgetting it.
         last_txn: Option<String>,
         /// Set when a trust failure cleared the snapshot; the next trusted read must reload
-        /// even if mtime/size are unchanged (a chmod does not move either).
+        /// even if metadata is unchanged (a chmod does not move mtime/size).
         stale: bool,
         /// Whether the snapshot in memory came from a document this process read and validated.
         ///
@@ -338,8 +409,7 @@ mod imp {
         pub fn load(path: &Path) -> (Self, Result<(), String>) {
             let mut cache = Self {
                 path: path.to_path_buf(),
-                mtime: None,
-                size: 0,
+                meta: None,
                 generation: 0,
                 last_txn: None,
                 stale: false,
@@ -353,28 +423,25 @@ mod imp {
         }
 
         fn refresh(&mut self, force: bool) {
-            // Cleared up front: every path below either sets it again after a successful
-            // validation or leaves it false, and a snapshot is never inherited across reads.
-            self.verified = false;
-            // Read through a single opened handle and validate *that* handle: ownership,
-            // permissions and size must all hold for the bytes we are about to trust.
+            // Read through a single opened handle with O_NOFOLLOW and validate *that* handle:
+            // ownership, permissions, regular-file type and size must all hold for the bytes we trust.
             use std::io::Read;
-            let opened = std::fs::File::open(&self.path);
-            let (mtime, size) = match &opened {
-                Ok(f) => {
-                    let meta = f.metadata().ok();
-                    (
-                        meta.as_ref().and_then(|m| m.modified().ok()),
-                        meta.as_ref().map(|m| m.len()).unwrap_or(0),
-                    )
-                }
-                Err(_) => (None, 0),
+            let opened = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&self.path);
+            let meta = match &opened {
+                Ok(f) => f.metadata().ok().map(|m| PolicyMeta::from_meta(&m)),
+                Err(_) => None,
             };
-            if !force && mtime == self.mtime && size == self.size {
+            if !force && meta.is_some() && meta == self.meta {
                 return;
             }
-            self.mtime = mtime;
-            self.size = size;
+            // Cleared after the unchanged-metadata early return: every path below either sets it
+            // again after a successful validation or leaves it false, and a snapshot is never
+            // inherited across reads.
+            self.verified = false;
+            self.meta = meta;
             let mut f = match opened {
                 Ok(f) => f,
                 Err(e) => {
@@ -391,7 +458,7 @@ mod imp {
                     self.last_error = Some("policy_metadata_failed".to_string());
                     return;
                 };
-                if meta.uid() != 0 || meta.mode() & 0o077 != 0 {
+                if !meta.file_type().is_file() || meta.uid() != 0 || meta.mode() & 0o077 != 0 {
                     self.rules.clear();
                     self.last_error = Some("policy_untrusted_owner".to_string());
                     return;
@@ -437,6 +504,9 @@ mod imp {
             let Ok(meta) = std::fs::symlink_metadata(&self.path) else {
                 return false;
             };
+            if !meta.file_type().is_file() {
+                return false;
+            }
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
@@ -518,7 +588,11 @@ mod imp {
             // file may be treated as the first initialization; anything else (unreadable,
             // untrusted owner, oversize, corrupt) refuses the mutation instead of silently
             // rewriting the document from an empty base.
-            let raw = match std::fs::File::open(&self.path) {
+            let raw = match std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&self.path)
+            {
                 Ok(mut f) => {
                     // Same trust contract as the read path: owner root, no group/other bits,
                     // bounded size, and the bytes come from the handle we just validated.
@@ -526,7 +600,10 @@ mod imp {
                     {
                         use std::os::unix::fs::MetadataExt;
                         let meta = f.metadata().map_err(|e| format!("policy_stat: {e}"))?;
-                        if meta.uid() != 0 || meta.mode() & 0o077 != 0 {
+                        if !meta.file_type().is_file()
+                            || meta.uid() != 0
+                            || meta.mode() & 0o077 != 0
+                        {
                             return Err("policy_untrusted_owner".to_string());
                         }
                         if meta.len() > pr_daemon::rules::MAX_DOC_BYTES as u64 {
@@ -883,7 +960,15 @@ mod imp {
                     let _ = stream.write_all(format!("{reply}\n").as_bytes());
                 }
                 Err(e) => {
-                    let _ = stream.write_all(format!("ERR {e}\n").as_bytes());
+                    // Never leak internal OS error strings back over the socket.
+                    eprintln!("pr-daemon: ADMIN request failed: {e}");
+                    let code = e
+                        .strip_prefix("pr-daemon: ")
+                        .unwrap_or(e.as_str())
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("internal_error");
+                    let _ = stream.write_all(format!("ERR {code}\n").as_bytes());
                 }
             }
             return Ok(());
@@ -1032,10 +1117,19 @@ mod imp {
             let _ = std::fs::create_dir_all(dir);
         }
         let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).mode(0o600);
+        opts.write(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW);
         let Ok(file) = opts.open(&path) else {
             return false;
         };
+        let Ok(meta) = file.metadata() else {
+            return false;
+        };
+        if !meta.file_type().is_file() || meta.uid() != 0 || (meta.mode() & 0o077) != 0 {
+            return false;
+        }
         use std::os::unix::io::AsRawFd;
         let fd = file.as_raw_fd();
         const SYS_FLOCK: usize = 32;
@@ -1110,6 +1204,8 @@ mod imp {
         let sink = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(log);
         let Ok(sink) = sink else { return };
         let sink_err = match sink.try_clone() {

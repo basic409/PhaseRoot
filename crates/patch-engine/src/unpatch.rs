@@ -323,11 +323,13 @@ pub fn unpatch_kernel(plain: &mut [u8], ks: &Kallsyms) -> Result<UnpatchReport, 
         }
     }
 
-    // 2. Restore `avc_denied + 0x24` if it branches into the cave.
+    // 2. Restore `avc_denied + 0x24` if it branches into the cave and matches V64InlineDeny24 shape.
     let mut avc_restored = false;
     if let Some(avc_rva) = ks.value_of("avc_denied").map(|v| v as usize) {
         let site = avc_rva + 0x24;
-        if site + 4 <= plain.len() {
+        let has_ret_shape = rd_u32(plain, avc_rva + 0x20) == Some(0xD65F_03C0)
+            || rd_u32(plain, avc_rva + 0x28) == Some(0xD65F_03C0);
+        if has_ret_shape && site + 4 <= plain.len() {
             if let Some(insn) = rd_u32(plain, site) {
                 if let Some(tgt) = decode_b_target(site, insn) {
                     if tgt >= stub_rva && tgt < cave_end && wr_u32(plain, site, 0x1280_0180) {

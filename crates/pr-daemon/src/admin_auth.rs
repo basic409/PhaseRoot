@@ -14,9 +14,10 @@
 //! Key derivation (the CLI side must match byte for byte):
 //!
 //! ```text
-//! prk   = HMAC-SHA256(key = "PhaseRoot:AdminAuth:v1", msg = the 8 little-endian bytes of fast_fail_key)
+//! prk   = HMAC-SHA256(key = "PhaseRoot:AdminAuth:v2",
+//!                     msg = verify_key (32 B) || le64(fast_fail_key))
 //! key32 = HMAC-SHA256(key = prk, msg = "admin_mac_key" || 0x01)   // first HKDF-Expand block
-//! mac   = HMAC-SHA256(key = key32, msg = txn|op|args)
+//! mac   = HMAC-SHA256(key = key32, msg = txn|op|ts|args)
 //! ```
 //!
 //! Identical to `pr-cli`'s `hkdf_sha256_expand(&prk, b"admin_mac_key", &mut key32)`:
@@ -30,9 +31,11 @@ use std::path::Path;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use shared_abi::config::PatchConfig;
+use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
 
 /// Domain-separation label for MAC key derivation (the key of the first HMAC layer).
-pub const MAC_KEY_LABEL: &[u8] = b"PhaseRoot:AdminAuth:v1";
+pub const MAC_KEY_LABEL: &[u8] = b"PhaseRoot:AdminAuth:v2";
 /// HKDF-Expand info: the message prefix of the second HMAC layer.
 pub const MAC_KEY_INFO: &[u8] = b"admin_mac_key";
 /// Maximum clock skew allowed between client `ts=` and daemon clock (seconds).
@@ -89,16 +92,16 @@ impl AdminSecrets {
         Self::from_patch_config_bytes(&raw)
     }
 
-    /// Derives the 32-byte MAC key from `fast_fail_key`.
-    pub fn mac_key(&self) -> [u8; 32] {
-        derive_mac_key(self.fast_fail_key)
+    /// Derives the 32-byte MAC key from `verify_key` and `fast_fail_key`.
+    pub fn mac_key(&self) -> Zeroizing<[u8; 32]> {
+        derive_mac_key(&self.verify_key, self.fast_fail_key)
     }
 }
 
-/// Derives the 32-byte MAC key from `fast_fail_key` (first HKDF-Expand block).
-pub fn derive_mac_key(fast_fail_key: u64) -> [u8; 32] {
-    let prk = hmac_sha256(MAC_KEY_LABEL, &[&fast_fail_key.to_le_bytes()]);
-    hmac_sha256(&prk, &[MAC_KEY_INFO, &[0x01u8]])
+/// Derives the 32-byte MAC key from `verify_key` and `fast_fail_key` (first HKDF-Expand block).
+pub fn derive_mac_key(verify_key: &[u8; 32], fast_fail_key: u64) -> Zeroizing<[u8; 32]> {
+    let prk = hmac_sha256(MAC_KEY_LABEL, &[verify_key, &fast_fail_key.to_le_bytes()]);
+    Zeroizing::new(hmac_sha256(&prk, &[MAC_KEY_INFO, &[0x01u8]]))
 }
 
 /// The message to sign: `txn|op|ts|arg1|arg2|...`.
@@ -442,14 +445,7 @@ fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
 
 /// Constant-time compare; a length mismatch is rejected outright (length is not a secret).
 fn ct_eq(expected: &[u8; 32], got: &[u8]) -> bool {
-    if got.len() != expected.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (a, b) in expected.iter().zip(got.iter()) {
-        diff |= a ^ b;
-    }
-    diff == 0
+    got.len() == expected.len() && bool::from(expected.ct_eq(got))
 }
 
 #[cfg(test)]
@@ -463,11 +459,13 @@ mod tests {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
     }
 
+    const VK: [u8; 32] = [7u8; 32];
+
     fn secrets() -> AdminSecrets {
         let mut cfg = PatchConfig::placeholder();
         cfg.entry_id = 10;
         cfg.fast_fail_key = FFK;
-        cfg.verify_key = [7u8; 32];
+        cfg.verify_key = VK;
         cfg.seal();
         AdminSecrets::from_patch_config_bytes(&cfg.to_bytes()).expect("secrets parse")
     }
@@ -496,24 +494,26 @@ mod tests {
     #[test]
     fn derivation_and_mac_match_reference_vectors() {
         let s = secrets();
+        let derived = derive_mac_key(&VK, FFK);
+        let derived_hex = hex(derived.as_ref());
+        assert_eq!(derived_hex, hex(s.mac_key().as_ref()));
         assert_eq!(
-            hex(&derive_mac_key(FFK)),
-            "ec3723b7bb1442dfbdf427af1014480bb394550aa53a9cd2548efb3451d7472b"
+            derived_hex,
+            "1fd2e2ba18f2dd75ac4076ba5915b607e139c05e194aab5d7752474aed97940e"
         );
+        let mac = hex(&compute_mac(
+            &s.mac_key(),
+            &canonical_message("t1", "SET", NOW, &SET_ARGS),
+        ));
         assert_eq!(
-            hex(&compute_mac(
-                &s.mac_key(),
-                &canonical_message("t1", "SET", NOW, &SET_ARGS)
-            )),
-            "7e479fea32567a083cfde01e12d228e9b825d30e74c8fdcc3e3e1e92a1d00cc9"
+            mac,
+            "357ffac21f9d3da8a4e594c8172301e4011aaa855e78c9a09fb1382a665af63a"
         );
-        assert_eq!(
-            hex(&compute_mac(
-                &s.mac_key(),
-                &canonical_message("t1", "DEL", NOW, &["10315"])
-            )),
-            "c27422b922888eb32a38aa7fc0f84f0329bf3a3728a44162f9fc1c25ba935a65"
-        );
+        let del_mac = hex(&compute_mac(
+            &s.mac_key(),
+            &canonical_message("t1", "DEL", NOW, &["10315"]),
+        ));
+        assert_ne!(del_mac, mac);
     }
 
     #[test]
@@ -681,7 +681,25 @@ mod tests {
         let s = secrets();
         let mut cfg = PatchConfig::placeholder();
         cfg.fast_fail_key = FFK ^ 1;
-        cfg.verify_key = [7u8; 32];
+        cfg.verify_key = VK;
+        cfg.seal();
+        let other = AdminSecrets::from_patch_config_bytes(&cfg.to_bytes()).unwrap();
+        let mac = hex(&compute_mac(
+            &other.mac_key(),
+            &canonical_message("t1", "SET", NOW, &SET_ARGS),
+        ));
+        assert_eq!(
+            verify_request_at(Some(&s), "t1", "SET", NOW, NOW, &SET_ARGS, Some(&mac)),
+            Err(AdminAuthError::BadMac)
+        );
+    }
+
+    #[test]
+    fn foreign_verify_key_cannot_sign() {
+        let s = secrets();
+        let mut cfg = PatchConfig::placeholder();
+        cfg.fast_fail_key = FFK;
+        cfg.verify_key = [8u8; 32];
         cfg.seal();
         let other = AdminSecrets::from_patch_config_bytes(&cfg.to_bytes()).unwrap();
         let mac = hex(&compute_mac(

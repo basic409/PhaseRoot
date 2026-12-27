@@ -19,8 +19,8 @@ android {
             ?: "com.phaseroot.manager"
         minSdk = 31
         targetSdk = 35
-        versionCode = 22
-        versionName = "0.4.0-beta1"
+        versionCode = 23
+        versionName = "0.4.0-beta2"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

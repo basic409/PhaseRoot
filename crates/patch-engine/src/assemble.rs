@@ -178,8 +178,8 @@ pub fn assemble(
         (SymSlot::DoFilpOpen, "do_filp_open"),
         (SymSlot::GetnameKernel, "getname_kernel"),
         (SymSlot::Putname, "putname"),
-        (SymSlot::SavedCommandLine, "saved_command_line"),
-        (SymSlot::SavedBootConfig, "saved_boot_config"),
+        (SymSlot::RawSpinLock, "_raw_spin_lock"),
+        (SymSlot::RawSpinUnlock, "_raw_spin_unlock"),
         (
             SymSlot::SecurityContextStrToSid,
             "security_context_str_to_sid",
@@ -193,6 +193,7 @@ pub fn assemble(
         (SymSlot::Fput, "fput"),
         (SymSlot::DPath, "d_path"),
         (SymSlot::PathPut, "path_put"),
+        (SymSlot::PathGet, "path_get"),
     ];
     for (slot, name) in SYM_NAMES {
         let v = resolve_core_symbol(ks, name).unwrap_or(0);

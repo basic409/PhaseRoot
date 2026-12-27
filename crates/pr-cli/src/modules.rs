@@ -1351,7 +1351,7 @@ fn lock_module_stage(marker_dir: &Path, mod_id: &str) -> Result<fs::File, String
     }
     Ok(f)
 }
-#[cfg_attr(not(test), allow(dead_code))]
+#[allow(dead_code)]
 pub fn run_boot_stage(
     secrets: &Secrets,
     base_dir: &Path,
@@ -1718,6 +1718,7 @@ fn read_proc_stat(pid: u32) -> ProcStatRead {
     }
 }
 
+#[allow(dead_code)]
 fn read_proc_starttime(pid: u32) -> Option<(char, String)> {
     match read_proc_stat(pid) {
         ProcStatRead::Present(state, st) => Some((state, st)),
@@ -1837,6 +1838,7 @@ fn normalize_app_domain_to_shell() {
 }
 
 #[cfg(not(unix))]
+#[allow(dead_code)]
 fn normalize_app_domain_to_shell() {}
 
 #[cfg(unix)]
@@ -3247,9 +3249,11 @@ pub fn run_module(
                     return 124;
                 }
             } else {
+                #[cfg(unix)]
                 maybe_normalize_app_domain(&meta);
             }
             sess.close_keeping_creds();
+            #[cfg(unix)]
             if let Err(code) = apply_uid_gid_drop(&meta) {
                 return code;
             }
@@ -3261,6 +3265,8 @@ pub fn run_module(
                         use std::os::unix::io::AsRawFd;
                         c.arg(format!("/proc/self/fd/{}", f.as_raw_fd()));
                     }
+                    #[cfg(not(unix))]
+                    let _ = f;
                     configure_mod_env(&mut c, &mod_dir);
                     c.current_dir("/");
                 } else {
@@ -3275,7 +3281,10 @@ pub fn run_module(
                     Command::new(format!("/proc/self/fd/{}", f.as_raw_fd()))
                 };
                 #[cfg(not(unix))]
-                let mut c = Command::new(&entry_path);
+                let mut c = {
+                    let _ = f;
+                    Command::new(&entry_path)
+                };
                 configure_mod_env(&mut c, &mod_dir);
                 c.current_dir("/");
                 c.output()
@@ -3364,6 +3373,12 @@ mod compatibility_tests {
         fs_honours_modes_at(&std::env::temp_dir())
     }
 
+    #[cfg(not(unix))]
+    #[allow(dead_code)]
+    fn fs_honours_modes() -> bool {
+        false
+    }
+
     struct Fixture(PathBuf);
 
     impl Fixture {
@@ -3403,6 +3418,7 @@ mod compatibility_tests {
         }
     }
 
+    #[cfg(unix)]
     const FIXTURE_SECRETS: Secrets = Secrets {
         entry_id: 0,
         fast_fail_key: 0,
@@ -3597,6 +3613,7 @@ mod compatibility_tests {
         assert!(boot_stage_marker_should_retry(None));
     }
 
+    #[cfg(unix)]
     #[test]
     fn unsupported_modules_are_rejected_before_execution() {
         let fixture = Fixture::new("unsupported");
@@ -3617,6 +3634,7 @@ mod compatibility_tests {
         assert!(!module.join("run").exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn foreign_modules_are_inventory_only() {
         let fixture = Fixture::new("inventory");
@@ -3711,6 +3729,7 @@ mod compatibility_tests {
         assert!(set.iter().any(|k| k == "MODDIR"), "{set:?}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn installed_tree_is_never_group_or_world_writable() {
         if !fs_honours_modes() {
@@ -3841,6 +3860,7 @@ mod compatibility_tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn post_fs_data_retains_module_when_deferred_hook_cannot_start() {
         let fixture = Fixture::new("deferred-uninstall");

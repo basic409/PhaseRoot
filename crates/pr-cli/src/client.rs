@@ -7,6 +7,7 @@ use std::path::Path;
 use crate::sha256::hmac_sha256;
 use shared_abi::config::{self, PatchConfig};
 use shared_abi::ioctl::{StubIoctl, MOD_PROC_TRUSTED_AVC};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub const SYS_IOCTL: usize = 29;
 /// fcntl, used to mark the session descriptor close-on-exec.
@@ -31,7 +32,7 @@ pub const SYS_WAIT4: usize = 260;
 pub const CLONE_NEWNS: usize = 0x0002_0000;
 pub const SYSLOG_ACTION_READ_ALL: usize = 3;
 
-#[derive(Clone)]
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct Secrets {
     pub entry_id: u16,
     pub fast_fail_key: u64,
@@ -76,7 +77,7 @@ impl Secrets {
                 bytes.len()
             ));
         }
-        let mut key64 = [0u8; 32];
+        let mut key64 = Zeroizing::new([0u8; 32]);
         key64.copy_from_slice(&bytes);
         let (entry_id, fast_fail_key, verify_key, _) =
             crate::sha256::derive_kernel_secrets_from_key64(&key64);
@@ -89,7 +90,9 @@ impl Secrets {
 
     #[allow(dead_code)]
     pub fn from_key_file(path: &Path) -> Result<Self, String> {
-        let raw = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        let raw = Zeroizing::new(
+            fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?,
+        );
         Self::from_private_key(raw.trim())
     }
 
@@ -749,20 +752,24 @@ pub struct AdminReceipt {
     pub txn: String,
 }
 
-/// ADMIN MAC key derived from the kernel fast-fail constant (byte-exact with the daemon):
+/// ADMIN MAC key derived from `verify_key` and `fast_fail_key` (byte-exact with the daemon):
 ///
-///   prk   = HMAC-SHA256(key = "PhaseRoot:AdminAuth:v1", msg = fast_fail_key little-endian)
+///   prk   = HMAC-SHA256(key = "PhaseRoot:AdminAuth:v2", msg = verify_key || fast_fail_key le64)
 ///   key32 = HKDF-SHA256-Expand(prk, info = "admin_mac_key", 32)   // first block only
-pub fn admin_mac_key(fast_fail_key: u64) -> [u8; 32] {
-    let prk = hmac_sha256(b"PhaseRoot:AdminAuth:v1", &[&fast_fail_key.to_le_bytes()]);
-    let mut key = [0u8; 32];
-    crate::sha256::hkdf_sha256_expand(&prk, b"admin_mac_key", &mut key);
+pub fn admin_mac_key(verify_key: &[u8; 32], fast_fail_key: u64) -> Zeroizing<[u8; 32]> {
+    let prk = hmac_sha256(
+        b"PhaseRoot:AdminAuth:v2",
+        &[verify_key, &fast_fail_key.to_le_bytes()],
+    );
+    let mut key = Zeroizing::new([0u8; 32]);
+    crate::sha256::hkdf_sha256_expand(&prk, b"admin_mac_key", key.as_mut());
     key
 }
 
-/// MAC over the canonical request string: HMAC-SHA256(key32, "txn|op|arg...").
-pub fn admin_mac(fast_fail_key: u64, mac_input: &str) -> [u8; 32] {
-    hmac_sha256(&admin_mac_key(fast_fail_key), &[mac_input.as_bytes()])
+/// MAC over the canonical request string: HMAC-SHA256(key32, "txn|op|ts|arg...").
+pub fn admin_mac(verify_key: &[u8; 32], fast_fail_key: u64, mac_input: &str) -> [u8; 32] {
+    let key = admin_mac_key(verify_key, fast_fail_key);
+    hmac_sha256(key.as_ref(), &[mac_input.as_bytes()])
 }
 
 /// Fresh transaction id: 8 random bytes hex-encoded, falling back to pid+nanos when the RNG is unavailable.
@@ -913,7 +920,7 @@ pub fn admin_query(
 ) -> Result<Option<AdminQueryReceipt>, AdminError> {
     let req = AdminRequest::query(txn.to_string());
     req.validate().map_err(AdminError::NotApplied)?;
-    let mac_hex: String = admin_mac(secrets.fast_fail_key, &req.mac_input())
+    let mac_hex: String = admin_mac(&secrets.verify_key, secrets.fast_fail_key, &req.mac_input())
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
@@ -955,7 +962,11 @@ pub fn admin_send(
 ) -> Result<AdminReceipt, AdminError> {
     use std::io::{BufRead, BufReader, Read, Write};
     req.validate().map_err(AdminError::NotApplied)?;
-    let mac = crate::verify::hex_encode(&admin_mac(secrets.fast_fail_key, &req.mac_input()));
+    let mac = crate::verify::hex_encode(&admin_mac(
+        &secrets.verify_key,
+        secrets.fast_fail_key,
+        &req.mac_input(),
+    ));
     let line = req.line(&mac);
     // Only a failed connect proves nothing was sent; every later failure is unconfirmed.
     let mut stream = std::os::unix::net::UnixStream::connect(socket)
@@ -1051,22 +1062,25 @@ mod admin_tests {
 
     #[test]
     fn mac_matches_the_daemon_reference_vector() {
-        let key = admin_mac_key(0x1122_3344_5566_7788);
+        let vk = [7u8; 32];
+        let key = admin_mac_key(&vk, 0x1122_3344_5566_7788);
         assert_eq!(
-            crate::verify::hex_encode(&key),
-            "ec3723b7bb1442dfbdf427af1014480bb394550aa53a9cd2548efb3451d7472b"
+            crate::verify::hex_encode(key.as_ref()),
+            "1fd2e2ba18f2dd75ac4076ba5915b607e139c05e194aab5d7752474aed97940e"
         );
         let mac = admin_mac(
+            &vk,
             0x1122_3344_5566_7788,
             "t1|SET|1700000000|10315|1|app|ab12|com.example.demo",
         );
         assert_eq!(
             crate::verify::hex_encode(&mac),
-            "7e479fea32567a083cfde01e12d228e9b825d30e74c8fdcc3e3e1e92a1d00cc9"
+            "357ffac21f9d3da8a4e594c8172301e4011aaa855e78c9a09fb1382a665af63a"
         );
         assert_ne!(
             mac,
             admin_mac(
+                &vk,
                 0x1122_3344_5566_7789,
                 "t1|SET|1700000000|10315|1|app|ab12|com.example.demo"
             )
@@ -1122,7 +1136,8 @@ mod admin_tests {
     #[test]
     fn daemon_side_verification_accepts_our_line() {
         let ffk = 0x1122_3344_5566_7788u64;
-        let key = admin_mac_key(ffk);
+        let vk = [7u8; 32];
+        let key = admin_mac_key(&vk, ffk);
         for r in [
             set_req(),
             AdminRequest::del("0a1b2c3d4e5f6071".into(), 10123).with_ts(TS),
@@ -1136,7 +1151,7 @@ mod admin_tests {
             )
             .with_ts(TS),
         ] {
-            let mac = crate::verify::hex_encode(&admin_mac(ffk, &r.mac_input()));
+            let mac = crate::verify::hex_encode(&admin_mac(&vk, ffk, &r.mac_input()));
             let line = r.line(&mac);
             let fields: Vec<&str> = line.trim_end().split(' ').collect();
             assert_eq!(fields[0], "ADMIN", "{line}");
@@ -1172,8 +1187,8 @@ mod admin_tests {
             }
             assert_eq!(message, r.mac_input());
             assert_eq!(
-                hmac_sha256(&key, &[message.as_bytes()]),
-                admin_mac(ffk, &r.mac_input())
+                hmac_sha256(key.as_ref(), &[message.as_bytes()]),
+                admin_mac(&vk, ffk, &r.mac_input())
             );
         }
     }
@@ -1192,8 +1207,11 @@ mod admin_tests {
         let socket = dir.join("core.sock");
         let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         let r = set_req();
-        let expected_mac =
-            crate::verify::hex_encode(&admin_mac(secrets.fast_fail_key, &r.mac_input()));
+        let expected_mac = crate::verify::hex_encode(&admin_mac(
+            &secrets.verify_key,
+            secrets.fast_fail_key,
+            &r.mac_input(),
+        ));
         let server = std::thread::spawn(move || {
             use std::io::{BufRead, BufReader, Write};
             let (mut stream, _) = listener.accept().unwrap();

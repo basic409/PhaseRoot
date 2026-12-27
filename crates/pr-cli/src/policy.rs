@@ -221,6 +221,7 @@ pub fn read_rules(path: &Path) -> Result<Option<Vec<AppRule>>, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("stat {}: {e}", path.display())),
     };
+    let _ = &meta;
     // The policy file is the authorization trust root: an untrusted owner or a group/other
     // writable file must be refused, not parsed. This check used to live only in the daemon,
     // which is no longer on the decision path.

@@ -835,6 +835,19 @@ pub enum Adjudicate {
     /// Candidate that is the majority offset across the rule's anchors (rejects a stray false positive
     /// when all other anchors agree on a single offset).
     Majority,
+    /// Candidate where `*(u64*)(base + off) == (*(u64*)(ref_base + ref_slot) - ref_target_rva) + target_rva`.
+    StaticSymPtr {
+        /// Static struct base symbol name (e.g. `init_task`).
+        base: &'static str,
+        /// Reference static struct base symbol name (e.g. `init_task`).
+        ref_base: &'static str,
+        /// Settled slot holding the pointer offset inside `ref_base` (e.g. `TaskCred`).
+        ref_slot: OffsetSlot,
+        /// Symbol pointed to by `ref_base + ref_slot` (e.g. `init_cred`).
+        ref_target: &'static str,
+        /// Target symbol expected at `base + off` (e.g. `init_fs`).
+        target: &'static str,
+    },
 }
 
 /// Anchor rule for a single slot.
@@ -1119,6 +1132,26 @@ pub fn rules() -> Vec<Rule> {
                 "selinux_file_open",
             ],
             adjudicate: Some(Adjudicate::Majority),
+        },
+        Rule {
+            slot: TaskFs,
+            shape: Access {
+                root: Root::Task,
+                depth: 0,
+                width: Width::X,
+                is_store: false,
+            },
+            min_sources: 1,
+            needs_kcfi: false,
+            align: 8,
+            anchors: &["__arm64_sys_umask", "__arm64_sys_getcwd"],
+            adjudicate: Some(Adjudicate::StaticSymPtr {
+                base: "init_task",
+                ref_base: "init_task",
+                ref_slot: TaskCred,
+                ref_target: "init_cred",
+                target: "init_fs",
+            }),
         },
     ]
 }
@@ -1707,6 +1740,44 @@ fn adjudicate(
             .filter(|(_, at)| is_shifted_left_32(payload, **at))
             .map(|(off, _)| *off)
             .collect(),
+        Adjudicate::StaticSymPtr {
+            base,
+            ref_base,
+            ref_slot,
+            ref_target,
+            target,
+        } => {
+            let Some(base_addr) = resolve(base).and_then(|a| usize::try_from(a).ok()) else {
+                return Vec::new();
+            };
+            let Some(ref_base_addr) = resolve(ref_base).and_then(|a| usize::try_from(a).ok())
+            else {
+                return Vec::new();
+            };
+            let Some(ref_target_rva) = resolve(ref_target) else {
+                return Vec::new();
+            };
+            let Some(target_rva) = resolve(target) else {
+                return Vec::new();
+            };
+            let Some(ref_off) = settled[ref_slot.index()] else {
+                return Vec::new();
+            };
+            let read_u64 = |addr: usize, off: u16| -> Option<u64> {
+                let b = payload.get(addr + off as usize..addr + off as usize + 8)?;
+                Some(u64::from_le_bytes(b.try_into().ok()?))
+            };
+            let Some(ref_ptr) = read_u64(ref_base_addr, ref_off) else {
+                return Vec::new();
+            };
+            let link_base = ref_ptr.wrapping_sub(ref_target_rva);
+            let expect = link_base.wrapping_add(target_rva);
+            candidates
+                .keys()
+                .copied()
+                .filter(|&c| read_u64(base_addr, c) == Some(expect))
+                .collect()
+        }
         Adjudicate::Majority => Vec::new(),
     }
 }
@@ -1839,6 +1910,7 @@ fn schedule(rules: &[Rule]) -> (Vec<&Rule>, bool) {
         pending.retain(|rule| {
             let ready = match &rule.adjudicate {
                 Some(Adjudicate::OffsetFrom { from, .. }) => scheduled[from.index()],
+                Some(Adjudicate::StaticSymPtr { ref_slot, .. }) => scheduled[ref_slot.index()],
                 _ => true,
             };
             if ready {
@@ -1884,7 +1956,10 @@ pub fn derive(
     for rule in ordered {
         let optional_slot = matches!(
             rule.slot,
-            OffsetSlot::TaskComm | OffsetSlot::FileCred | OffsetSlot::FileSecurity
+            OffsetSlot::TaskComm
+                | OffsetSlot::FileCred
+                | OffsetSlot::FileSecurity
+                | OffsetSlot::TaskFs
         );
         match derive_one(payload, rule, resolve, next_symbol, &settled) {
             Ok(d) => {
@@ -2121,7 +2196,122 @@ pub fn derive(
         }
     }
 
+    // Derive `fs_struct.pwd` and `fs_struct.lock` from `set_fs_pwd(struct fs *fs, const struct path *path)`.
+    {
+        let (fs_pwd, fs_lock) = derive_fs_struct_offsets(payload, resolve, next_symbol);
+        if let Some(d) = fs_pwd {
+            out[OffsetSlot::FsPwd.index()] = Some(d);
+        }
+        if let Some(d) = fs_lock {
+            out[OffsetSlot::FsLock.index()] = Some(d);
+        }
+    }
+
     Ok(out)
+}
+
+/// Derive `fs_struct.pwd` and `fs_struct.lock` from `set_fs_pwd(struct fs *fs, const struct path *path)`.
+///
+/// On AArch64 kernels 5.10–6.6+, `set_fs_pwd` takes `struct fs *` in `x0`, acquires `&fs->lock`
+/// via `add xD, xFS, #imm` (either calling `_raw_spin_lock` or inlining qspinlock), and swaps
+/// `fs->pwd` (16-byte `struct path`) via `ldp`/`stp` at `[xFS, #imm]`.
+fn derive_fs_struct_offsets(
+    payload: &[u8],
+    resolve: &dyn Fn(&str) -> Option<u64>,
+    next_symbol: &dyn Fn(usize) -> Option<usize>,
+) -> (Option<Derived>, Option<Derived>) {
+    let Some(addr) = resolve("set_fs_pwd") else {
+        return (None, None);
+    };
+    let Ok(start) = usize::try_from(addr) else {
+        return (None, None);
+    };
+    if start >= payload.len() {
+        return (None, None);
+    }
+    let end = fn_end(payload, next_symbol, start);
+
+    // Track whether a register holds `struct fs *` (entry `x0`).
+    let mut is_fs = [false; 32];
+    is_fs[0] = true;
+
+    let mut lock_cands: BTreeMap<u16, usize> = BTreeMap::new();
+    let mut pwd_cands: BTreeMap<u16, usize> = BTreeMap::new();
+
+    let mut p = start;
+    while p + 4 <= end {
+        let Some(insn) = rd_u32(payload, p) else {
+            break;
+        };
+        if insn == RET_X30 {
+            break;
+        } else if insn & BL_MASK == BL_OP {
+            for r in is_fs.iter_mut().take(18) {
+                *r = false;
+            }
+        } else if insn & MOV_MASK == MOV_OP {
+            let rm = ((insn >> 16) & 0x1F) as usize;
+            let rd = (insn & 0x1F) as usize;
+            is_fs[rd] = rm != 31 && is_fs[rm];
+        } else if insn & ADD_IMM_MASK == ADD_IMM_OP {
+            let rn = ((insn >> 5) & 0x1F) as usize;
+            let rd = (insn & 0x1F) as usize;
+            let imm12 = ((insn >> 10) & 0xFFF) as u16;
+            let sh = (insn >> 22) & 1;
+            if is_fs[rn] && sh == 0 && imm12 > 0 && imm12 <= 0x20 && imm12 & 3 == 0 {
+                lock_cands.entry(imm12).or_insert(p);
+            }
+            is_fs[rd] = is_fs[rn];
+        } else if let Some((rt, rt2)) = ldp_targets(insn) {
+            is_fs[rt as usize] = false;
+            is_fs[rt2 as usize] = false;
+        } else if (insn & 0xFF80_0000) == 0xA900_0000 {
+            // 64-bit signed-offset `stp`/`ldp xT1, xT2, [xN, #imm]`.
+            let rn = ((insn >> 5) & 0x1F) as usize;
+            if is_fs[rn] {
+                let imm7 = ((insn >> 15) & 0x7F) as i16;
+                let signed = if imm7 & 0x40 != 0 { imm7 - 0x80 } else { imm7 };
+                let imm = signed * 8;
+                if (0x10..=0x80).contains(&imm) && imm & 7 == 0 {
+                    pwd_cands.entry(imm as u16).or_insert(p);
+                }
+            }
+        } else if clobbers_rd(insn) {
+            is_fs[(insn & 0x1F) as usize] = false;
+        }
+        p += 4;
+    }
+
+    let fs_lock = if lock_cands.len() == 1 {
+        let (&off, &at) = lock_cands.iter().next().unwrap();
+        Some(Derived {
+            offset: off,
+            evidence: vec![("set_fs_pwd".to_string(), at)],
+            kcfi_hashes: Vec::new(),
+        })
+    } else {
+        None
+    };
+
+    let min_pwd = fs_lock
+        .as_ref()
+        .map_or(0x10, |d| d.offset.saturating_add(8));
+    let fs_pwd = if pwd_cands.len() == 1 {
+        let (&off, &at) = pwd_cands.iter().next().unwrap();
+        if off >= min_pwd {
+            Some(Derived {
+                offset: off,
+                evidence: vec![("set_fs_pwd".to_string(), at)],
+                kcfi_hashes: Vec::new(),
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    (fs_pwd, fs_lock)
 }
 
 #[cfg(test)]
@@ -3131,5 +3321,51 @@ mod tests {
         let derived =
             derive_one(&buf, &rule, &resolve, &no_next, &NO_SETTLED).expect("should derive 0x8e8");
         assert_eq!(derived.offset, 0x8e8);
+    }
+
+    #[test]
+    fn derives_task_fs_and_fs_pwd_lock_offsets() {
+        // TaskFs via StaticSymPtr adjudication against init_task/init_fs.
+        let mut buf = vec![0u8; 0x1000];
+        emit(&mut buf, 0x00, mrs_sp_el0(8));
+        emit(&mut buf, 0x04, ldr_x(9, 8, 0x620)); // unrelated task field
+        emit(&mut buf, 0x08, ldr_x(10, 8, 0x858)); // TaskFs
+        emit(&mut buf, 0x0c, RET_X30);
+        // Place init_task at 0x200: +TaskCred(0x820) -> init_cred VA 0xffffffc0_8001_0000,
+        // +TaskFs(0x858) -> init_fs VA 0xffffffc0_8002_0000.
+        buf[0x200 + 0x820..0x200 + 0x828].copy_from_slice(&0xffff_ffc0_8001_0000u64.to_le_bytes());
+        buf[0x200 + 0x858..0x200 + 0x860].copy_from_slice(&0xffff_ffc0_8002_0000u64.to_le_bytes());
+        let resolve = |name: &str| match name {
+            "__arm64_sys_umask" => Some(0u64),
+            "init_task" => Some(0x200u64),
+            "init_cred" => Some(0x0001_0000u64),
+            "init_fs" => Some(0x0002_0000u64),
+            _ => None,
+        };
+        let mut settled = NO_SETTLED;
+        settled[OffsetSlot::TaskCred.index()] = Some(0x820);
+        let rule = rules()
+            .into_iter()
+            .find(|r| r.slot == OffsetSlot::TaskFs)
+            .expect("TaskFs rule");
+        let derived = derive_one(&buf, &rule, &resolve, &no_next, &settled)
+            .expect("should derive TaskFs=0x858");
+        assert_eq!(derived.offset, 0x858);
+
+        // FsLock / FsPwd from set_fs_pwd(struct fs *fs, ...).
+        let mut fs_buf = vec![0u8; 0x200];
+        emit(&mut fs_buf, 0x00, mov_x(19, 0)); // mov x19, x0 (fs)
+        emit(&mut fs_buf, 0x04, add_imm(8, 19, 0x4)); // &fs->lock
+                                                      // ldp x8, x9, [x19, #0x28]
+        let ldp_28 = 0xA940_0000 | ((0x28 / 8) << 15) | (9 << 10) | (19 << 5) | 8;
+        emit(&mut fs_buf, 0x08, ldp_28);
+        // stp x8, x9, [x19, #0x28]
+        let stp_28 = 0xA900_0000 | ((0x28 / 8) << 15) | (9 << 10) | (19 << 5) | 8;
+        emit(&mut fs_buf, 0x0c, stp_28);
+        emit(&mut fs_buf, 0x10, RET_X30);
+        let fs_resolve = |name: &str| (name == "set_fs_pwd").then_some(0u64);
+        let (pwd, lock) = derive_fs_struct_offsets(&fs_buf, &fs_resolve, &no_next);
+        assert_eq!(lock.expect("FsLock").offset, 0x4);
+        assert_eq!(pwd.expect("FsPwd").offset, 0x28);
     }
 }

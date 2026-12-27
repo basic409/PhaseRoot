@@ -84,29 +84,25 @@ unsafe fn klog(kernel_base: u64, saved_x18: u64, fmt: &[u8], arg: i64) {
     };
 }
 
-/// Shared state directory prefix for kernel-side replay/policy files.
+/// Shared state directory prefix for kernel-side replay/policy files (obfuscated).
 #[cfg(target_arch = "aarch64")]
-const STATE_DIR_PREFIX: &[u8] = b"/data/adb/phaseroot/";
+const STATE_DIR_PREFIX_ENC: &[u8] = &crate::obf::encode(b"/data/adb/phaseroot/");
 
-/// Filename of the controlled-view subject list replayed at boot (NUL-terminated).
+/// Encoded filenames of replay/policy files.
 #[cfg(target_arch = "aarch64")]
-const VIEW_UIDS_PATH: &[u8] = b"view.uids\0";
-
-/// Filename of the tree-deny list replayed at boot (NUL-terminated).
+const VIEW_UIDS_PATH_ENC: &[u8] = &crate::obf::encode(b"view.uids\0");
 #[cfg(target_arch = "aarch64")]
-const TREE_DENY_PATH: &[u8] = b"tree.deny\0";
-
-/// Filename of the UID allowlist replayed at boot (NUL-terminated).
+const TREE_DENY_PATH_ENC: &[u8] = &crate::obf::encode(b"tree.deny\0");
 #[cfg(target_arch = "aarch64")]
-const ALLOW_UIDS_PATH: &[u8] = b"allow.uids\0";
-
-/// Filename of the SVE kernel extension feature flags replayed at boot (NUL-terminated).
+const ALLOW_UIDS_PATH_ENC: &[u8] = &crate::obf::encode(b"allow.uids\0");
 #[cfg(target_arch = "aarch64")]
-const SVE_EXT_PATH: &[u8] = b"sve.ext\0";
-
-/// Replay guard filename written by the operator side while any revocation is unconfirmed.
+const SVE_EXT_PATH_ENC: &[u8] = &crate::obf::encode(b"sve.ext\0");
 #[cfg(target_arch = "aarch64")]
-const REPLAY_BLOCK_PATH: &[u8] = b"replay.block\0";
+const REPLAY_BLOCK_PATH_ENC: &[u8] = &crate::obf::encode(b"replay.block\0");
+#[cfg(target_arch = "aarch64")]
+const SU_ENTRY_PATH_ENC: &[u8] = &crate::obf::encode(b"/product/bin/su");
+#[cfg(target_arch = "aarch64")]
+const DATA_PREFIX_ENC: &[u8] = &crate::obf::encode(b"/data/");
 
 /// Header every derived table carries. A file without it was not written by the current publisher
 /// (an older build, a hand edit, a half-finished migration) and is not a replay source.
@@ -114,7 +110,10 @@ const REPLAY_BLOCK_PATH: &[u8] = b"replay.block\0";
 /// The version is part of the header on purpose: `#pr-table v2` describes a format this parser does
 /// not understand, and accepting it by its prefix alone is how a newer writer's file gets replayed
 /// through a v1 reader.
+#[cfg(test)]
 pub(crate) const TABLE_HEADER: &[u8] = b"#pr-table v1";
+/// Obfuscated `#pr-table v1` header.
+pub(crate) const TABLE_HEADER_ENC: &[u8] = &crate::obf::encode(b"#pr-table v1");
 
 const MAX_READ_BYTES: usize = 512;
 
@@ -169,9 +168,13 @@ impl StreamUidParser {
 
     pub(crate) fn feed_byte(&mut self, b: u8) -> Option<u32> {
         if !self.header_checked {
-            if TABLE_HEADER.get(self.header_matched as usize) == Some(&b) {
+            let want = TABLE_HEADER_ENC
+                .get(self.header_matched as usize)
+                .copied()
+                .map(|e| e ^ crate::obf::mask_byte(self.header_matched as usize));
+            if want == Some(b) {
                 self.header_matched += 1;
-                if self.header_matched as usize == TABLE_HEADER.len() {
+                if self.header_matched as usize == TABLE_HEADER_ENC.len() {
                     self.header_checked = true;
                     self.trusted = true;
                     self.in_comment = true;
@@ -189,26 +192,40 @@ impl StreamUidParser {
             self.in_comment = b != b'\n';
             return None;
         }
+        if b == b'\n' {
+            let out =
+                (!self.overflow && self.in_number && self.cur != 0).then_some(self.cur as u32);
+            self.cur = 0;
+            self.in_number = false;
+            self.overflow = false;
+            return out;
+        }
         let d = b.wrapping_sub(b'0');
         if d <= 9 {
-            self.in_number = true;
-            self.cur = self.cur.saturating_mul(10).saturating_add(u64::from(d));
-            if self.cur > u64::from(u32::MAX) {
+            if !self.overflow {
+                self.in_number = true;
+                self.cur = self.cur.saturating_mul(10).saturating_add(u64::from(d));
+                if self.cur > u64::from(u32::MAX) {
+                    self.overflow = true;
+                }
+            }
+            return None;
+        }
+        if b == b'#' {
+            // Comments only start after optional whitespace, never mid-token.
+            if !self.in_number && !self.overflow {
+                self.in_comment = true;
+            } else {
                 self.overflow = true;
             }
             return None;
         }
-        let mut out = None;
-        if self.in_number {
-            out = (!self.overflow && self.cur != 0).then_some(self.cur as u32);
-            self.cur = 0;
-            self.in_number = false;
-            self.overflow = false;
+        if b == b' ' || b == b'\t' || b == b'\r' {
+            return None;
         }
-        if b == b'#' {
-            self.in_comment = true;
-        }
-        out
+        // Any other byte (e.g. 'x' in "0x10") marks the entire line invalid.
+        self.overflow = true;
+        None
     }
 
     pub(crate) fn finish_byte(&mut self) -> Option<u32> {
@@ -268,17 +285,16 @@ pub(crate) unsafe fn ensure_state() -> Option<(&'static protocol::State, u64)> {
 /// `name_ptr` must be a validated kernel string pointer.
 #[cfg(target_arch = "aarch64")]
 pub(crate) unsafe fn is_internal_replay_path(name_ptr: u64) -> bool {
-    const PFX: &[u8] = b"/data/adb/phaseroot/";
-    if !unsafe { handshake::cstr_starts_with(name_ptr, PFX) } {
+    if !unsafe { crate::obf::starts_with(name_ptr, STATE_DIR_PREFIX_ENC) } {
         return false;
     }
-    let tail = name_ptr + PFX.len() as u64;
+    let tail = name_ptr + STATE_DIR_PREFIX_ENC.len() as u64;
     unsafe {
-        handshake::cstr_eq(tail, b"allow.uids\0")
-            || handshake::cstr_eq(tail, b"view.uids\0")
-            || handshake::cstr_eq(tail, b"tree.deny\0")
-            || handshake::cstr_eq(tail, b"sve.ext\0")
-            || handshake::cstr_eq(tail, b"replay.block\0")
+        crate::obf::eq(tail, ALLOW_UIDS_PATH_ENC)
+            || crate::obf::eq(tail, VIEW_UIDS_PATH_ENC)
+            || crate::obf::eq(tail, TREE_DENY_PATH_ENC)
+            || crate::obf::eq(tail, SVE_EXT_PATH_ENC)
+            || crate::obf::eq(tail, REPLAY_BLOCK_PATH_ENC)
     }
 }
 
@@ -327,6 +343,7 @@ pub(crate) unsafe fn su_diag(_saved_x18: u64, _code: u8, _val: i64) {}
 ///
 /// Returns 0 when the kernel helpers are unavailable or the allocation failed.
 #[cfg(target_arch = "aarch64")]
+#[inline(never)]
 pub(crate) unsafe fn prepare_trusted_cred(kernel_base: u64, saved_x18: u64) -> u64 {
     let prep_cred_rva = crate::fast_cred_rva(0);
     if prep_cred_rva == 0 {
@@ -453,36 +470,25 @@ pub(crate) unsafe fn replay_into(state: &protocol::State, saved_x18: u64) -> usi
         return 0;
     };
     if unsafe { replay_blocked(base, saved_x18) } {
-        if !state.allow_applied() {
-            state.mark_allow_applied();
-        }
-        if !state.view_applied() {
-            state.mark_view_applied();
-        }
-        if !state.tree_applied() {
-            state.mark_tree_applied();
-            state.mark_tree_unavailable();
-        }
-        if let Some(ext) = unsafe { crate::locate_sve_ext(base) } {
-            if !ext.ext_applied() {
-                ext.mark_ext_applied();
-            }
+        for k in 1..=4u8 {
+            unsafe { mark_table_done(base, state, k, k == 3) };
         }
         return 0;
     }
     let mut applied = 0usize;
     if !state.allow_applied() {
-        applied += unsafe { replay_table_unblocked(base, state, saved_x18, 1, ALLOW_UIDS_PATH) };
+        applied +=
+            unsafe { replay_table_unblocked(base, state, saved_x18, 1, ALLOW_UIDS_PATH_ENC) };
     }
     if !state.view_applied() {
-        applied += unsafe { replay_table_unblocked(base, state, saved_x18, 2, VIEW_UIDS_PATH) };
+        applied += unsafe { replay_table_unblocked(base, state, saved_x18, 2, VIEW_UIDS_PATH_ENC) };
     }
     if !state.tree_applied() {
-        applied += unsafe { replay_table_unblocked(base, state, saved_x18, 3, TREE_DENY_PATH) };
+        applied += unsafe { replay_table_unblocked(base, state, saved_x18, 3, TREE_DENY_PATH_ENC) };
     }
     if let Some(ext) = unsafe { crate::locate_sve_ext(base) } {
         if !ext.ext_applied() {
-            let _ = unsafe { replay_table_unblocked(base, state, saved_x18, 4, SVE_EXT_PATH) };
+            let _ = unsafe { replay_table_unblocked(base, state, saved_x18, 4, SVE_EXT_PATH_ENC) };
         }
     }
     applied
@@ -504,13 +510,13 @@ pub(crate) unsafe fn ensure_table(state: &protocol::State, saved_x18: u64, table
     }
     match table {
         1 if !state.allow_applied() => unsafe {
-            replay_table_unblocked(base, state, saved_x18, 1, ALLOW_UIDS_PATH)
+            replay_table_unblocked(base, state, saved_x18, 1, ALLOW_UIDS_PATH_ENC)
         },
         2 if !state.view_applied() => unsafe {
-            replay_table_unblocked(base, state, saved_x18, 2, VIEW_UIDS_PATH)
+            replay_table_unblocked(base, state, saved_x18, 2, VIEW_UIDS_PATH_ENC)
         },
         3 if !state.tree_applied() => unsafe {
-            replay_table_unblocked(base, state, saved_x18, 3, TREE_DENY_PATH)
+            replay_table_unblocked(base, state, saved_x18, 3, TREE_DENY_PATH_ENC)
         },
         _ => 0,
     }
@@ -527,7 +533,7 @@ pub(crate) unsafe fn ensure_table(state: &protocol::State, saved_x18: u64, table
 #[cfg(target_arch = "aarch64")]
 unsafe fn replay_blocked(kernel_base: u64, saved_x18: u64) -> bool {
     let mut buf = [0u8; 32];
-    let n = unsafe { read_uids_file(kernel_base, saved_x18, REPLAY_BLOCK_PATH, &mut buf) };
+    let n = unsafe { read_uids_file(kernel_base, saved_x18, REPLAY_BLOCK_PATH_ENC, &mut buf) };
     if n == -2 {
         // -ENOENT: the guard file does not exist, which is the normal, unblocked state.
         return false;
@@ -543,7 +549,7 @@ unsafe fn replay_blocked(kernel_base: u64, saved_x18: u64) -> bool {
 unsafe fn read_trusted_file(
     kernel_base: u64,
     saved_x18: u64,
-    path: &[u8],
+    path_enc: &[u8],
     buf: &mut [u8],
     max_rounds: u32,
     mut replay: Option<&mut ReplayCtx<'_>>,
@@ -571,21 +577,9 @@ unsafe fn read_trusted_file(
     }
     let old_cred = unsafe { call_kernel(override_creds, saved_x18, cred, 0, 0, 0) } as u64;
     let mut full_path = [0u8; 48];
-    let mut pos = 0usize;
-    for &b in STATE_DIR_PREFIX {
-        if let Some(slot) = full_path.get_mut(pos) {
-            *slot = b;
-            pos += 1;
-        }
-    }
-    for &b in path {
-        if let Some(slot) = full_path.get_mut(pos) {
-            *slot = b;
-            pos += 1;
-        }
-        if b == 0 {
-            break;
-        }
+    let n = crate::obf::unmask(STATE_DIR_PREFIX_ENC, &mut full_path);
+    if let Some(rest) = full_path.get_mut(n..) {
+        crate::obf::unmask(path_enc, rest);
     }
     let file = unsafe {
         call_kernel(
@@ -597,6 +591,7 @@ unsafe fn read_trusted_file(
             0,
         )
     } as u64;
+    crate::obf::volatile_zero(&mut full_path);
     let mut total: i64 = 0;
     let mut err: i64 = 0;
     if handshake::is_valid_kernel_ptr(file) {
@@ -723,7 +718,7 @@ unsafe fn replay_table_unblocked(
     state: &protocol::State,
     saved_x18: u64,
     kind: u8,
-    path: &[u8],
+    path_enc: &[u8],
 ) -> usize {
     let mut ctx = ReplayCtx {
         kernel_base,
@@ -740,47 +735,43 @@ unsafe fn replay_table_unblocked(
         read_trusted_file(
             kernel_base,
             saved_x18,
-            path,
+            path_enc,
             &mut buf,
             MAX_STREAM_READ_ROUNDS,
             Some(&mut ctx),
         )
     };
-    if total == -2 {
-        return 0;
-    }
+    let mut applied = 0usize;
     if total < 0 {
-        if kind >= 3 {
+        if total != -2 && kind >= 3 {
             unsafe { mark_table_done(kernel_base, state, kind, true) };
         }
-        return 0;
-    }
-    if total == 0 {
+    } else if total == 0 {
         unsafe { mark_table_done(kernel_base, state, kind, false) };
-        return 0;
-    }
-    if let Some(uid) = ctx.parser.finish_byte() {
-        unsafe { ctx.apply_uid(uid) };
-    }
-    if kind == 4 && !ctx.parser.is_untrusted() {
-        if let Some(ext) = unsafe { crate::locate_sve_ext(kernel_base) } {
-            ext.set_feat_flags(ctx.ext_flags);
-        }
-        return 0;
-    }
-    unsafe {
-        mark_table_done(
-            kernel_base,
-            state,
-            kind,
-            ctx.parser.is_untrusted() || !ctx.complete,
-        )
-    };
-    if ctx.parser.is_untrusted() {
-        0
     } else {
-        ctx.applied
+        if let Some(uid) = ctx.parser.finish_byte() {
+            unsafe { ctx.apply_uid(uid) };
+        }
+        if kind == 4 && !ctx.parser.is_untrusted() {
+            if let Some(ext) = unsafe { crate::locate_sve_ext(kernel_base) } {
+                ext.set_feat_flags(ctx.ext_flags);
+            }
+        } else {
+            unsafe {
+                mark_table_done(
+                    kernel_base,
+                    state,
+                    kind,
+                    ctx.parser.is_untrusted() || !ctx.complete,
+                )
+            };
+            if !ctx.parser.is_untrusted() {
+                applied = ctx.applied;
+            }
+        }
     }
+    crate::obf::volatile_zero(&mut buf);
+    applied
 }
 
 /// Opens a file under a trusted temporary root cred and reads at most `buf.len()` bytes.
@@ -788,10 +779,10 @@ unsafe fn replay_table_unblocked(
 pub(crate) unsafe fn read_uids_file(
     kernel_base: u64,
     saved_x18: u64,
-    path: &[u8],
+    path_enc: &[u8],
     buf: &mut [u8],
 ) -> i64 {
-    unsafe { read_trusted_file(kernel_base, saved_x18, path, buf, MAX_READ_ROUNDS, None) }
+    unsafe { read_trusted_file(kernel_base, saved_x18, path_enc, buf, MAX_READ_ROUNDS, None) }
 }
 
 /// Runs the allowlist replay once per boot.
@@ -828,8 +819,8 @@ pub unsafe fn maybe_trigger(filename_ptr: u64, saved_x18: u64) {
     // Fire on /data/ opens (the partition is up) *and* on the su entry lookup: the state can be
     // re-initialized by the normal handshake path, which wipes the allowlist, so the first su
     // after that must be able to rebuild it before its own allow check runs.
-    let is_data = unsafe { handshake::cstr_starts_with(name_ptr, b"/data/") };
-    let is_entry = unsafe { handshake::cstr_eq(name_ptr, b"/product/bin/su") };
+    let is_data = unsafe { crate::obf::starts_with(name_ptr, DATA_PREFIX_ENC) };
+    let is_entry = unsafe { crate::obf::eq(name_ptr, SU_ENTRY_PATH_ENC) };
     if !is_data && !is_entry {
         return;
     }
@@ -927,7 +918,7 @@ mod tests {
             b"#pr-table v1\n# comment 999\n0\n4294967295\n4294967296\n99999999999999999999\n0x10\n",
         ]);
         assert!(!bad);
-        assert_eq!(uids, vec![u32::MAX, 10]);
+        assert_eq!(uids, vec![u32::MAX]);
     }
 
     /// Guards the in-place zeroing used by the kernel-side State initializer: the read-only

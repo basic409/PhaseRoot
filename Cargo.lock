@@ -441,6 +441,7 @@ dependencies = [
  "pr-keys",
  "serde_json",
  "shared-abi",
+ "zeroize",
 ]
 
 [[package]]
@@ -455,6 +456,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "shared-abi",
+ "subtle",
  "zeroize",
 ]
 

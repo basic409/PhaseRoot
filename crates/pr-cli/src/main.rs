@@ -18,6 +18,8 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use zeroize::Zeroizing;
+
 mod apk_sig;
 mod authorization;
 pub(crate) mod boot_flash;
@@ -125,7 +127,7 @@ device   profile [--root DIR] [--state DIR]\n\
          exec     [--secrets P] -- <cmd...>\n\
          su       [--secrets P] -- <cmd...>\n\
          verify   [--secrets P] [--mod-proc]\n\
-         bridge   serve --socket P [--token-hex H]\n\
+         bridge   serve --socket P [--token-hex H | --token-stdin | --token-file P]\n\
          keygen   --out P\n\
          entry    install --secrets P --entry PATH\n\
          doctor\n\
@@ -177,12 +179,8 @@ fn load_secrets(args: &[String]) -> Result<Secrets, String> {
             std::sync::OnceLock::new();
         return STDIN_KEY64_CACHE
             .get_or_init(|| {
-                use std::io::Read;
-                let mut raw = String::new();
-                std::io::stdin()
-                    .read_to_string(&mut raw)
-                    .map_err(|e| format!("stdin: {e}"))?;
-                Secrets::from_key64_hex(raw.trim())
+                let raw = read_stdin_line()?;
+                Secrets::from_key64_hex(&raw)
             })
             .clone();
     }
@@ -252,6 +250,7 @@ fn cmd_entry_repair(args: &[String]) -> CmdResult {
 /// Patches the `SuConfig` slot inside a `pr-su` binary in place.
 ///
 /// The magic is compared via XOR mask so the literal bytes `PRSU0001` do not appear in `prctl`.
+#[allow(dead_code)]
 fn patch_su_entry_bytes(
     bin: &mut [u8],
     sys_nr: u64,
@@ -1327,6 +1326,38 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
 #[cfg(not(unix))]
 fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     safe_fs::write_private_atomic(path, bytes)
+}
+
+/// Overwrites a file with zeros before unlinking it so plaintext secrets do not survive on disk.
+fn wipe_and_remove(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::io::{Seek, SeekFrom, Write};
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+        {
+            let meta = f.metadata().ok();
+            if meta.as_ref().is_some_and(|m| m.is_file()) {
+                let len = meta.map(|m| m.len()).unwrap_or(0);
+                let _ = f.seek(SeekFrom::Start(0));
+                let zeros = [0u8; 4096];
+                let mut rem = len;
+                while rem > 0 {
+                    let n = rem.min(zeros.len() as u64) as usize;
+                    if f.write_all(&zeros[..n]).is_err() {
+                        break;
+                    }
+                    rem -= n as u64;
+                }
+                let _ = f.sync_all();
+            }
+        }
+    }
+    std::fs::remove_file(path).map_err(|e| format!("remove {}: {e}", path.display()))
 }
 
 /// State directory holding the subject tables, the generation, the intents and the receipts.
@@ -2840,6 +2871,7 @@ fn proc_matches_service(pid: i32, name: &str) -> bool {
     comm == name || base == name
 }
 
+#[allow(dead_code)]
 fn should_sigkill_process(
     target: &ServiceProc,
     current_start_time: Option<u64>,
@@ -3894,6 +3926,7 @@ fn boot_inner(args: &[String]) -> CmdResult {
             let mods_str = mods_dir_buf.display().to_string();
             let log = state_dir_buf.join("boot-ran.log");
             let lock = state_dir_buf.join("late-phase.lock");
+            let _ = &lock;
             #[cfg(unix)]
             let _lock_guard = {
                 use std::io::Write as _;
@@ -4178,7 +4211,7 @@ fn cmd_bridge(args: &[String]) -> CmdResult {
     let sub = args.first().map(|s| s.as_str()).unwrap_or("");
     if sub != "serve" {
         return Err(
-            "expected: bridge serve --secrets <path> [--host H] [--port P] [--token-hex HEX]"
+            "expected: bridge serve --secrets <path> [--host H] [--port P] [--token-hex HEX | --token-stdin | --token-file P]"
                 .into(),
         );
     }
@@ -4188,7 +4221,16 @@ fn cmd_bridge(args: &[String]) -> CmdResult {
         .map(|v| v.parse::<u16>().map_err(|e| format!("--port: {e}")))
         .transpose()?
         .unwrap_or(47821);
-    let token = take_opt(args, "--token-hex").unwrap_or_default();
+    let token = if has_flag(args, "--token-stdin") {
+        read_stdin_line()?
+    } else if let Some(path) = take_opt(args, "--token-file") {
+        let raw = Zeroizing::new(
+            std::fs::read_to_string(&path).map_err(|e| format!("read {path}: {e}"))?,
+        );
+        Zeroizing::new(raw.trim().to_string())
+    } else {
+        Zeroizing::new(take_opt(args, "--token-hex").unwrap_or_default())
+    };
     bridge::serve_bridge(Path::new(&secrets_path), &host, port, &token)
 }
 
@@ -4270,14 +4312,25 @@ fn cmd_auth(args: &[String]) -> CmdResult {
 
 // ---------------------------------------------------------------- key
 
-fn read_stdin_line() -> Result<String, String> {
+fn read_stdin_line() -> Result<Zeroizing<String>, String> {
     use std::io::BufRead;
-    let mut line = String::new();
+    let mut line = Zeroizing::new(String::new());
     std::io::stdin()
         .lock()
         .read_line(&mut line)
         .map_err(|e| format!("stdin: {e}"))?;
-    Ok(line.trim_end_matches(['\n', '\r']).to_string())
+    let trimmed = line.trim_end_matches(['\n', '\r']).to_string();
+    Ok(Zeroizing::new(trimmed))
+}
+
+fn read_input_bytes(args: &[String], opt_name: &str) -> Result<Zeroizing<Vec<u8>>, String> {
+    if has_flag(args, "--in-stdin") {
+        let line = read_stdin_line()?;
+        return Ok(Zeroizing::new(line.as_bytes().to_vec()));
+    }
+    let input = take_opt(args, opt_name).ok_or_else(|| format!("missing {opt_name}"))?;
+    let bytes = std::fs::read(&input).map_err(|e| format!("read {input}: {e}"))?;
+    Ok(Zeroizing::new(bytes))
 }
 
 fn read_salt(path: &str) -> Result<Vec<u8>, String> {
@@ -4356,14 +4409,13 @@ fn cmd_key(args: &[String]) -> CmdResult {
             );
             Ok(())
         }
-        "seal-pass" => {
+        "seal-pass" => with_elevation(args, || {
             // The daemon-bound passphrase file, in the exact envelope `daemon start --sealed`
             // opens: HKDF(verify_key, "phaseroot-seal-v1", "passphrase") -> AES-256-GCM with
             // AAD "pr-pass-v1". Without this an operator could only produce it from the manager.
             let secrets = load_secrets(args)?;
-            let input = take_opt(args, "--in").ok_or("missing --in")?;
+            let plain = read_input_bytes(args, "--in")?;
             let output = take_opt(args, "--out").ok_or("missing --out")?;
-            let plain = std::fs::read(&input).map_err(|e| format!("read {input}: {e}"))?;
             let kek =
                 pr_keys::derive_symmetric(&secrets.verify_key, b"phaseroot-seal-v1", b"passphrase")
                     .map_err(|e| format!("derive seal key: {e}"))?;
@@ -4376,19 +4428,24 @@ fn cmd_key(args: &[String]) -> CmdResult {
                 sealed.len()
             );
             Ok(())
-        }
-        "config" => {
+        }),
+        "config" => with_elevation(args, || {
             // Writes the exact config the manager's own derivation produces for this passphrase.
             // The app derives key64 = PBKDF2(passphrase, fixed salt) and then HMAC("PhaseRoot:KernelSecrets:v1")
             // with fast_fail_key/verify_key/entry_id - the same pipeline as derive_kernel_secrets_from_key64.
             // crypto-host derive uses Argon2 instead, so an image built with that tool can never answer the
             // app: the passphrase matches, the keys do not.
-            let input = take_opt(args, "--in").ok_or("missing --in <passphrase-file>")?;
+            let raw_bytes = read_input_bytes(args, "--in")?;
             let output = take_opt(args, "--out").ok_or("missing --out <config-path>")?;
-            let raw = std::fs::read_to_string(&input).map_err(|e| format!("read {input}: {e}"))?;
-            let bytes = Secrets::to_patch_config_bytes(raw.trim())?;
+            let raw = Zeroizing::new(
+                std::str::from_utf8(&raw_bytes)
+                    .map_err(|_| "passphrase input is not valid utf-8")?
+                    .trim()
+                    .to_string(),
+            );
+            let bytes = Secrets::to_patch_config_bytes(&raw)?;
             write_private_file(Path::new(&output), &bytes)?;
-            let secrets = Secrets::from_private_key(raw.trim())?;
+            let secrets = Secrets::from_private_key(&raw)?;
             println!(
                 "{{\"out\":\"{}\",\"entry_id\":{},\"syscall_nr\":{},\"kdf_profile\":\"manager-pbkdf2-v1\",\"bytes\":{}}}",
                 policy::json_escape(&output),
@@ -4397,7 +4454,7 @@ fn cmd_key(args: &[String]) -> CmdResult {
                 bytes.len()
             );
             Ok(())
-        }
+        }),
         "open" => {
             let input = take_opt(args, "--in").ok_or("missing --in")?;
             let output = take_opt(args, "--out").ok_or("missing --out")?;
@@ -4504,26 +4561,35 @@ fn cmd_daemon(args: &[String]) -> CmdResult {
         "seal" => {
             // Wrap the passphrase under a key derived from the boot-image secret.
             // The output file is ciphertext; the passphrase never persists in the clear.
-            let pass_file = take_opt(args, "--pass-file").ok_or("missing --pass-file <path>")?;
+            let pass_file = take_opt(args, "--pass-file");
+            let pass_stdin = has_flag(args, "--pass-stdin");
+            if pass_file.is_none() && !pass_stdin {
+                return Err("missing --pass-file <path> or --pass-stdin".into());
+            }
             let out = take_opt(args, "--out")
                 .unwrap_or_else(|| "/data/adb/phaseroot/pass.sealed".to_string());
             let secrets = load_secrets(args)?;
-            let pass =
-                std::fs::read_to_string(&pass_file).map_err(|e| format!("read pass-file: {e}"))?;
-            // The whole point of sealing is that no plaintext passphrase is left behind; a removal
-            // that fails must not pass silently.
-            if let Err(e) = std::fs::remove_file(&pass_file) {
-                eprintln!("warn: the plaintext passphrase file {pass_file} could not be deleted ({e}): remove it manually");
+            let pass = if pass_stdin {
+                read_stdin_line()?
+            } else {
+                let pf = pass_file.as_deref().unwrap();
+                let raw = Zeroizing::new(
+                    std::fs::read_to_string(pf).map_err(|e| format!("read pass-file: {e}"))?,
+                );
+                Zeroizing::new(raw.trim_end_matches(['\n', '\r']).to_string())
+            };
+            if let Some(pf) = pass_file.as_deref() {
+                // The whole point of sealing is that no plaintext passphrase is left behind; a
+                // removal that fails must not pass silently.
+                if let Err(e) = wipe_and_remove(Path::new(pf)) {
+                    eprintln!("warn: the plaintext passphrase file {pf} could not be deleted ({e}): remove it manually");
+                }
             }
             let kek =
                 pr_keys::derive_symmetric(&secrets.verify_key, b"phaseroot-seal-v1", b"passphrase")
                     .map_err(|e| format!("derive seal key: {e}"))?;
-            let blob = pr_keys::seal_symmetric(
-                &kek,
-                pass.trim_end_matches(['\n', '\r']).as_bytes(),
-                b"pr-pass-v1",
-            )
-            .map_err(|e| format!("seal: {e}"))?;
+            let blob = pr_keys::seal_symmetric(&kek, pass.as_bytes(), b"pr-pass-v1")
+                .map_err(|e| format!("seal: {e}"))?;
             write_private_file(Path::new(&out), &blob)?;
             println!("{{\"sealed\":\"{out}\",\"bytes\":{}}}", blob.len());
             Ok(())
@@ -4533,6 +4599,7 @@ fn cmd_daemon(args: &[String]) -> CmdResult {
             let policy = take_opt(args, "--policy")
                 .unwrap_or_else(|| "/data/adb/phaseroot/policy.json".to_string());
             let pass_file = take_opt(args, "--pass-file");
+            let pass_stdin = has_flag(args, "--pass-stdin");
             // The ADMIN auth key comes only from the PatchConfig file: without this argument the daemon refuses ADMIN (fail closed),
             // and the CLI policy write can only fall back to a direct write, so it must be forwarded here.
             let mut admin_secrets = take_opt(args, "--secrets");
@@ -4552,7 +4619,7 @@ fn cmd_daemon(args: &[String]) -> CmdResult {
             // For --pass-file, read it here (elevated) and pipe it over stdin so the daemon never
             // rejects an app-owned (uid != 0) temp file via read_trusted_root_file.
             let sealed = take_opt(args, "--sealed");
-            let pipe_pass: Option<String> = if let Some(path) = sealed.as_deref() {
+            let pipe_pass: Option<Zeroizing<String>> = if let Some(path) = sealed.as_deref() {
                 let blob = std::fs::read(path).map_err(|e| format!("read sealed {path}: {e}"))?;
                 let secrets = load_secrets(args)?;
                 let kek = pr_keys::derive_symmetric(
@@ -4561,13 +4628,23 @@ fn cmd_daemon(args: &[String]) -> CmdResult {
                     b"passphrase",
                 )
                 .map_err(|e| format!("derive seal key: {e}"))?;
-                let plain = pr_keys::open_symmetric(&kek, &blob, b"pr-pass-v1")
-                    .map_err(|e| format!("open sealed: {e}"))?;
-                Some(String::from_utf8(plain).map_err(|_| "sealed pass not utf8")?)
+                let plain = Zeroizing::new(
+                    pr_keys::open_symmetric(&kek, &blob, b"pr-pass-v1")
+                        .map_err(|e| format!("open sealed: {e}"))?,
+                );
+                let s = std::str::from_utf8(&plain).map_err(|_| "sealed pass not utf8")?;
+                Some(Zeroizing::new(s.to_string()))
+            } else if pass_stdin {
+                let pass = read_stdin_line()?;
+                if pass.is_empty() {
+                    return Err("empty passphrase".into());
+                }
+                Some(pass)
             } else if let Some(pf) = pass_file.as_deref() {
-                let raw =
-                    std::fs::read_to_string(pf).map_err(|e| format!("read pass-file {pf}: {e}"))?;
-                let pass = raw.trim_end_matches(['\n', '\r']).to_string();
+                let raw = Zeroizing::new(
+                    std::fs::read_to_string(pf).map_err(|e| format!("read pass-file {pf}: {e}"))?,
+                );
+                let pass = Zeroizing::new(raw.trim_end_matches(['\n', '\r']).to_string());
                 if pass.is_empty() {
                     return Err("empty passphrase".into());
                 }
@@ -4802,6 +4879,7 @@ fn read_pid_for(socket: &str) -> Option<u32> {
 ///
 /// Pure so the rule can be tested: 0600 is the failure mode that broke su once, and it is invisible
 /// to existence and length checks.
+#[allow(dead_code)]
 fn entry_not_executable(mode: u32) -> bool {
     mode & 0o111 == 0
 }
@@ -5210,6 +5288,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_example_module_produces_its_documented_result() {
         let dir = std::env::temp_dir().join(format!("pr-effect-demo-{}", std::process::id()));

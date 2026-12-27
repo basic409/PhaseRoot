@@ -46,45 +46,159 @@ pub fn verify_request_sig(
     ct_eq(&expected, &got)
 }
 
-fn extract_raw_params(line: &str) -> String {
-    let Some(pos) = line.find("\"params\"") else {
-        return "{}".to_string();
-    };
-    let rest = line[pos + 8..].trim_start();
-    let Some(rest) = rest.strip_prefix(':') else {
-        return "{}".to_string();
-    };
-    let rest = rest.trim_start();
-    if !rest.starts_with('{') {
-        return "{}".to_string();
-    }
+/// Scans a JSON object string at depth 1 for a top-level key matching `want` and returns its raw
+/// value span. String literals and escapes are skipped so keys inside nested objects/arrays or
+/// string values cannot spoof a top-level field.
+fn find_top_level_raw_value<'a>(line: &'a str, want: &str) -> Option<&'a str> {
+    let bytes = line.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
     let mut depth = 0usize;
-    let mut in_str = false;
-    let mut esc = false;
-    for (i, b) in rest.as_bytes().iter().enumerate() {
-        if in_str {
-            if esc {
-                esc = false;
-            } else if *b == b'\\' {
-                esc = true;
-            } else if *b == b'"' {
-                in_str = false;
+    while i < n {
+        let b = bytes[i];
+        if b == b'"' {
+            // Scan one JSON string literal.
+            let start = i + 1;
+            i += 1;
+            let mut esc = false;
+            while i < n {
+                let c = bytes[i];
+                if esc {
+                    esc = false;
+                } else if c == b'\\' {
+                    esc = true;
+                } else if c == b'"' {
+                    break;
+                }
+                i += 1;
+            }
+            if i >= n {
+                return None;
+            }
+            let content = &line[start..i];
+            i += 1;
+            if depth == 1 {
+                // Check whether this string is a key followed by ':'.
+                let mut j = i;
+                while j < n && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < n && bytes[j] == b':' {
+                    let decoded = unescape_json_key(content);
+                    if decoded == want {
+                        j += 1;
+                        while j < n && bytes[j].is_ascii_whitespace() {
+                            j += 1;
+                        }
+                        let val_start = j;
+                        if j < n && bytes[j] == b'{' {
+                            let mut d = 0usize;
+                            let mut in_str = false;
+                            let mut esc2 = false;
+                            while j < n {
+                                let c = bytes[j];
+                                if in_str {
+                                    if esc2 {
+                                        esc2 = false;
+                                    } else if c == b'\\' {
+                                        esc2 = true;
+                                    } else if c == b'"' {
+                                        in_str = false;
+                                    }
+                                } else {
+                                    match c {
+                                        b'"' => in_str = true,
+                                        b'{' => d += 1,
+                                        b'}' => {
+                                            d -= 1;
+                                            if d == 0 {
+                                                return Some(&line[val_start..=j]);
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                j += 1;
+                            }
+                            return None;
+                        }
+                        // Non-object top-level value: scan to next delimiter at depth 1.
+                        let mut in_str = false;
+                        let mut esc2 = false;
+                        while j < n {
+                            let c = bytes[j];
+                            if in_str {
+                                if esc2 {
+                                    esc2 = false;
+                                } else if c == b'\\' {
+                                    esc2 = true;
+                                } else if c == b'"' {
+                                    in_str = false;
+                                }
+                            } else if c == b'"' {
+                                in_str = true;
+                            } else if matches!(c, b',' | b'}' | b']') || c.is_ascii_whitespace() {
+                                break;
+                            }
+                            j += 1;
+                        }
+                        return Some(&line[val_start..j]);
+                    }
+                }
             }
             continue;
         }
-        match *b {
-            b'"' => in_str = true,
-            b'{' => depth += 1,
-            b'}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return rest[..=i].to_string();
-                }
-            }
+        match b {
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => depth = depth.saturating_sub(1),
             _ => {}
         }
+        i += 1;
     }
-    "{}".to_string()
+    None
+}
+
+/// Minimal JSON string unescape for top-level keys (enough for standard escapes).
+fn unescape_json_key(s: &str) -> String {
+    if !s.contains('\\') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('"') => out.push('"'),
+            Some('\\') => out.push('\\'),
+            Some('/') => out.push('/'),
+            Some('b') => out.push('\u{0008}'),
+            Some('f') => out.push('\u{000C}'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('u') => {
+                let hex: String = chars.by_ref().take(4).collect();
+                if let Ok(v) = u16::from_str_radix(&hex, 16) {
+                    if let Some(ch) = char::from_u32(u32::from(v)) {
+                        out.push(ch);
+                    }
+                }
+            }
+            Some(other) => out.push(other),
+            None => break,
+        }
+    }
+    out
+}
+
+fn extract_raw_params(line: &str) -> String {
+    find_top_level_raw_value(line, "params")
+        .filter(|v| v.starts_with('{'))
+        .unwrap_or("{}")
+        .to_string()
 }
 
 fn json_err(id: &str, code: &str, msg: &str) -> String {
@@ -161,6 +275,12 @@ fn handle_line(secrets: &Secrets, token: &[u8], line: &str, guard: &mut ReplayGu
             let init_boot_dev = crate::boot_flash::resolve_partition("init_boot", &slot);
             let boot_sha = sha256_file(&boot_dev.to_string_lossy()).unwrap_or_default();
             let init_boot_sha = sha256_file(&init_boot_dev.to_string_lossy()).unwrap_or_default();
+            let slot_other = if slot == "_a" { "_b" } else { "_a" };
+            let boot_other_dev = crate::boot_flash::resolve_partition("boot", slot_other);
+            let init_boot_other_dev = crate::boot_flash::resolve_partition("init_boot", slot_other);
+            let boot_other_sha = sha256_file(&boot_other_dev.to_string_lossy()).unwrap_or_default();
+            let init_boot_other_sha =
+                sha256_file(&init_boot_other_dev.to_string_lossy()).unwrap_or_default();
             let enforce = fs::read_to_string("/sys/fs/selinux/enforce")
                 .map(|s| {
                     if s.trim() == "1" {
@@ -186,8 +306,8 @@ fn handle_line(secrets: &Secrets, token: &[u8], line: &str, guard: &mut ReplayGu
                 crate::policy::json_escape(&slot),
                 boot_sha,
                 init_boot_sha,
-                boot_sha,
-                init_boot_sha,
+                boot_other_sha,
+                init_boot_other_sha,
                 policy_count,
                 module_count
             )
@@ -488,7 +608,7 @@ pub fn serve_bridge(
     token_hex: &str,
 ) -> Result<(), String> {
     let secrets = Secrets::from_file(secrets_path)?;
-    let token = hex_decode(token_hex)?;
+    let token = zeroize::Zeroizing::new(hex_decode(token_hex)?);
     if token.len() != 32 {
         return Err("bridge requires a 32-byte token".into());
     }
@@ -501,7 +621,7 @@ pub fn serve_bridge(
     };
     for conn in listener.incoming() {
         match conn {
-            Ok(stream) => handle_client(&secrets, &token, stream, &mut guard),
+            Ok(stream) => handle_client(&secrets, token.as_slice(), stream, &mut guard),
             Err(e) => eprintln!("accept error: {e}"),
         }
     }

@@ -79,19 +79,30 @@ class PassphraseVault(
             // Do not leave the passphrase sitting in the heap longer than necessary.
             plain.fill(0)
         }
-        val tmp = File(file.parentFile, "${file.name}.tmp")
-        tmp.writeBytes(body)
-        // The payload is encrypted, but a vault file has no reason to be group/world readable.
-        tmp.setReadable(false, false)
-        tmp.setWritable(false, false)
-        tmp.setReadable(true, true)
-        tmp.setWritable(true, true)
-        java.nio.file.Files.move(
-            tmp.toPath(),
-            file.toPath(),
-            java.nio.file.StandardCopyOption.ATOMIC_MOVE,
-            java.nio.file.StandardCopyOption.REPLACE_EXISTING,
-        )
+        val suffix = ByteArray(8).also { RANDOM.nextBytes(it) }
+            .joinToString("") { "%02x".format(it) }
+        val tmp = File(file.parentFile, ".${file.name}.${suffix}.tmp")
+        try {
+            tmp.delete()
+            if (!tmp.createNewFile()) {
+                throw java.io.IOException("cannot create temp vault file")
+            }
+            // The payload is encrypted, but a vault file has no reason to be group/world readable;
+            // restrict before writing so there is no window with loose permissions.
+            tmp.setReadable(false, false)
+            tmp.setWritable(false, false)
+            tmp.setReadable(true, true)
+            tmp.setWritable(true, true)
+            tmp.writeBytes(body)
+            java.nio.file.Files.move(
+                tmp.toPath(),
+                file.toPath(),
+                java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+            )
+        } finally {
+            if (tmp.exists()) tmp.delete()
+        }
         true
     }.getOrDefault(false)
 
@@ -114,5 +125,6 @@ class PassphraseVault(
 
     companion object {
         val MAGIC = byteArrayOf('P'.code.toByte(), 'R'.code.toByte(), 'V'.code.toByte(), 1)
+        private val RANDOM = SecureRandom()
     }
 }

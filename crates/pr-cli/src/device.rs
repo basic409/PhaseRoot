@@ -220,20 +220,16 @@ mod tests {
     #[test]
     fn a_build_without_the_wrappers_falls_back_to_cmd() {
         let root = scratch("cmd");
-        std::fs::create_dir_all(root.join("system/bin")).unwrap();
-        std::fs::write(root.join("system/bin/cmd"), "x").unwrap();
+        std::fs::create_dir_all(root.join("system").join("bin")).unwrap();
+        std::fs::write(root.join("system").join("bin").join("cmd"), "x").unwrap();
+        let cmd_display = root.join("system/bin").join("cmd").display().to_string();
         assert_eq!(
             tool_argv(&root, "appops"),
-            vec![
-                root.join("system/bin/cmd").display().to_string(),
-                "appops".to_string()
-            ]
+            vec![cmd_display.clone(), "appops".to_string()]
         );
-        std::fs::write(root.join("system/bin/appops"), "x").unwrap();
-        assert_eq!(
-            tool_argv(&root, "appops"),
-            vec![root.join("system/bin/appops").display().to_string()]
-        );
+        std::fs::write(root.join("system").join("bin").join("appops"), "x").unwrap();
+        let appops_display = root.join("system/bin").join("appops").display().to_string();
+        assert_eq!(tool_argv(&root, "appops"), vec![appops_display]);
         let _ = std::fs::remove_dir_all(&root);
     }
 

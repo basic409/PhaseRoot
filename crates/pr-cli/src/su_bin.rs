@@ -161,6 +161,7 @@ unsafe fn raw_syscall6(
 }
 
 #[cfg(not(target_arch = "aarch64"))]
+#[allow(dead_code)]
 unsafe fn raw_syscall6(
     _nr: usize,
     _a0: usize,
@@ -173,6 +174,7 @@ unsafe fn raw_syscall6(
     -38
 }
 
+#[allow(dead_code)]
 fn read_config() -> (u64, u64) {
     let ptr = &raw const SU_CONFIG;
     // SAFETY: `SU_CONFIG` is a valid static; volatile reads prevent LLVM constant folding.
@@ -193,12 +195,14 @@ fn dp(encoded: &[u8]) -> String {
         .map(|b| (b ^ 0x5A) as char)
         .collect::<String>()
 }
+#[allow(dead_code)]
 fn current_uid() -> u32 {
     unsafe {
         raw_syscall6(174 /* SYS_GETUID */, 0, 0, 0, 0, 0, 0) as u32
     }
 }
 
+#[allow(dead_code)]
 fn current_euid() -> u32 {
     unsafe {
         raw_syscall6(175 /* SYS_GETEUID */, 0, 0, 0, 0, 0, 0) as u32
@@ -781,14 +785,33 @@ fn install_su(sys_nr: u64, fast_fail_key: u64) -> Result<(), String> {
         return Ok(());
     }
     let tmp_path = format!(
-        "{}/.su.{}.tmp",
+        "{}/.su.{}.{}.tmp",
         dp(&[
             117, 62, 59, 46, 59, 117, 59, 62, 56, 117, 42, 50, 59, 41, 63, 40, 53, 53, 46, 117, 56,
             51, 52
         ]),
-        std::process::id()
+        std::process::id(),
+        random_tmp_suffix()
     );
-    fs::write(&tmp_path, &bin).map_err(|e| format!("write {tmp_path}: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o755)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp_path)
+            .map_err(|e| format!("create {tmp_path}: {e}"))?;
+        f.write_all(&bin)
+            .map_err(|e| format!("write {tmp_path}: {e}"))?;
+        f.sync_all().map_err(|e| format!("sync {tmp_path}: {e}"))?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(&tmp_path, &bin).map_err(|e| format!("write {tmp_path}: {e}"))?;
+    }
     set_mode_0755(&tmp_path)?;
     set_selinux_su_label(&tmp_path)?;
     fs::rename(&tmp_path, su_backup_path())
@@ -1884,8 +1907,11 @@ fn main() -> ExitCode {
     }
 
     #[cfg(unix)]
-    #[cfg(unix)]
     if args.first().map(|s| s.as_str()) == Some("--pubkey-fp") {
+        if !cfg!(feature = "dev-entry") && current_uid() != 0 {
+            eprintln!("/system/bin/sh: su: inaccessible or not found");
+            return ExitCode::from(127);
+        }
         match read_pubkey() {
             Some(pk) => {
                 println!(
@@ -1903,6 +1929,10 @@ fn main() -> ExitCode {
 
     #[cfg(unix)]
     if args.first().map(|s| s.as_str()) == Some("--authz-probe") {
+        if !cfg!(feature = "dev-entry") && current_uid() != 0 {
+            eprintln!("/system/bin/sh: su: inaccessible or not found");
+            return ExitCode::from(127);
+        }
         let uid = args.get(1).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
         println!(
             "authz={:?} path={} len={}",
@@ -2023,6 +2053,7 @@ fn main() -> ExitCode {
     let caller_uid = current_uid();
 
     // Elevate only after checks pass.
+    #[cfg(unix)]
     if current_uid() != 0 || current_euid() != 0 {
         let (sys_nr, fast_fail_key) = read_config();
         if sys_nr == 0 || fast_fail_key == 0 {

@@ -98,11 +98,41 @@ object KeyDerivation {
 
     /**
      * Writes the derived 64-hex keyfile (`phaseroot_key.bin`) for boot.img patching and export.
+     * Uses a random temp file created owner-only before writing, then atomically replaces the target.
      */
     fun writeKeyFile(targetDir: File, pair: DerivedKeyPair): File {
         targetDir.mkdirs()
         val out = File(targetDir, "phaseroot_key.bin")
-        out.writeText("${pair.key64Hex}\n", Charsets.UTF_8)
+        val suffix = ByteArray(8).also { secureRandom.nextBytes(it) }
+            .joinToString("") { "%02x".format(it) }
+        val tmp = File(targetDir, ".phaseroot_key.${suffix}.tmp")
+        try {
+            tmp.delete()
+            if (!tmp.createNewFile()) {
+                throw java.io.IOException("cannot create temp key file")
+            }
+            tmp.setReadable(false, false)
+            tmp.setWritable(false, false)
+            tmp.setReadable(true, true)
+            tmp.setWritable(true, true)
+            tmp.writeText("${pair.key64Hex}\n", Charsets.UTF_8)
+            try {
+                java.nio.file.Files.move(
+                    tmp.toPath(),
+                    out.toPath(),
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                )
+            } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
+                java.nio.file.Files.move(
+                    tmp.toPath(),
+                    out.toPath(),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                )
+            }
+        } finally {
+            if (tmp.exists()) tmp.delete()
+        }
         return out
     }
 }

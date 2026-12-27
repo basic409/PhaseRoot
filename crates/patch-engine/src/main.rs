@@ -1416,19 +1416,24 @@ fn cmd_patch(args: &[String]) -> CmdResult {
     }
 
     // (3) Anti-root kernel module blacklist filter (`init_module` + `finit_module`).
+    let block_mask_key = secrets.as_ref().map_or(0, |s| s.fast_fail_key);
     if !block_modules.is_empty() {
         if hook_offs.block_modules == 0 {
             eprintln!(
                 "      note: the stub provides no __block_modules slot; module blacklist writing skipped"
             );
         } else {
-            match patch_engine::write_block_modules(
+            match patch_engine::write_block_modules_masked(
                 &mut blob,
                 hook_offs.block_modules,
                 &block_modules,
+                block_mask_key,
             ) {
                 Ok(()) => {
-                    println!("      module blacklist: {block_modules}");
+                    println!(
+                        "      module blacklist: configured (masked, {} B)",
+                        block_modules.len()
+                    );
                 }
                 Err(e) => {
                     return Err(format!("writing module blacklist failed: {e}").into());
@@ -1491,7 +1496,12 @@ fn cmd_patch(args: &[String]) -> CmdResult {
             });
         }
     } else if hook_offs.block_modules != 0 {
-        let _ = patch_engine::write_block_modules(&mut blob, hook_offs.block_modules, "");
+        let _ = patch_engine::write_block_modules_masked(
+            &mut blob,
+            hook_offs.block_modules,
+            "",
+            block_mask_key,
+        );
         println!("      module blacklist: disabled (empty)");
     }
     println!(

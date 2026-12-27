@@ -59,17 +59,40 @@ pub fn ledger_path(policy_path: &Path, name: &str) -> PathBuf {
 /// Reads one ledger file.
 ///
 /// `Ok(None)` means the file is absent (confirmed empty). Any other condition — not a regular file,
-/// oversized, unreadable, or too many lines — is an error, never an empty result.
+/// untrusted owner/permissions (on Unix), oversized, unreadable, or too many lines — is an error,
+/// never an empty result.
 fn read_ledger_text(policy_path: &Path, name: &str) -> Result<Option<String>, String> {
     use std::io::Read;
     let path = ledger_path(policy_path, name);
-    let meta = match std::fs::metadata(&path) {
-        Ok(m) => m,
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = match opts.open(&path) {
+        Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("{}: stat: {e}", path.display())),
+        Err(e) => return Err(format!("{}: open: {e}", path.display())),
     };
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("{}: stat: {e}", path.display()))?;
     if !meta.is_file() {
         return Err(format!("{}: not a regular file", path.display()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.uid() != 0 || (meta.mode() & 0o077) != 0 {
+            return Err(format!(
+                "{}: untrusted owner/mode (uid={} mode={:o})",
+                path.display(),
+                meta.uid(),
+                meta.mode() & 0o777
+            ));
+        }
     }
     if meta.len() > MAX_LEDGER_BYTES {
         return Err(format!(
@@ -80,10 +103,6 @@ fn read_ledger_text(policy_path: &Path, name: &str) -> Result<Option<String>, St
     }
     // Read through one handle with an explicit ceiling: the metadata length can move between the
     // stat and the read, and an unbounded read is exactly what a hostile writer would aim for.
-    let mut file = match std::fs::File::open(&path) {
-        Ok(f) => f,
-        Err(e) => return Err(format!("{}: open: {e}", path.display())),
-    };
     let mut raw = String::new();
     if let Err(e) = std::io::Read::by_ref(&mut file)
         .take(MAX_LEDGER_BYTES + 1)
@@ -317,12 +336,19 @@ mod tests {
         use std::sync::atomic::{AtomicU64, Ordering};
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "pr-daemon-ledger-{}-{seq}-{tag}",
-            std::process::id()
-        ));
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-tmp")
+            .join(format!(
+                "pr-daemon-ledger-{}-{seq}-{tag}",
+                std::process::id()
+            ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
         dir
     }
 

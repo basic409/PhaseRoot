@@ -7,7 +7,6 @@
 //! allowing direct length-prefixed parsing of X.509 certificates and SHA-256 computation to match
 //! the digests computed on the Manager side.
 
-use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
@@ -15,6 +14,13 @@ const EOCD_SIG: u32 = 0x0605_4b50;
 const SIG_BLOCK_MAGIC: &[u8; 16] = b"APK Sig Block 42";
 const V2_ID: u32 = 0x7109_871a;
 const V3_ID: u32 = 0xf053_68c0;
+/// Upper bound on the APK Signing Block size we are willing to read into memory (16 MiB).
+const MAX_SIG_BLOCK_SIZE: u64 = 16 * 1024 * 1024;
+
+fn u16_le(buf: &[u8], at: usize) -> Option<u16> {
+    let b = buf.get(at..at + 2)?;
+    Some(u16::from_le_bytes([b[0], b[1]]))
+}
 
 fn u32_le(buf: &[u8], at: usize) -> Option<u32> {
     let b = buf.get(at..at + 4)?;
@@ -71,11 +77,23 @@ fn certs_from_block(block: &[u8]) -> Result<Vec<String>, String> {
 
 /// Reads the sorted hex SHA-256 digests of the APK's current signing certificate set.
 pub fn cert_digests(apk: &Path) -> Result<Vec<String>, String> {
-    let mut file = File::open(apk).map_err(|e| format!("open {}: {e}", apk.display()))?;
-    let len = file
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts
+        .open(apk)
+        .map_err(|e| format!("open {}: {e}", apk.display()))?;
+    let meta = file
         .metadata()
-        .map_err(|e| format!("stat {}: {e}", apk.display()))?
-        .len();
+        .map_err(|e| format!("stat {}: {e}", apk.display()))?;
+    if !meta.file_type().is_file() {
+        return Err("apk is not a regular file".into());
+    }
+    let len = meta.len();
     if len < 64 {
         return Err("apk too small".into());
     }
@@ -91,8 +109,12 @@ pub fn cert_digests(apk: &Path) -> Result<Vec<String>, String> {
     let mut i = tail_len.saturating_sub(22);
     loop {
         if u32_le(&tail, i) == Some(EOCD_SIG) {
-            eocd = Some(i);
-            break;
+            if let Some(comment_len) = u16_le(&tail, i + 20) {
+                if i + 22 + comment_len as usize == tail_len {
+                    eocd = Some(i);
+                    break;
+                }
+            }
         }
         if i == 0 {
             break;
@@ -105,7 +127,7 @@ pub fn cert_digests(apk: &Path) -> Result<Vec<String>, String> {
     if cd_offset == 0xFFFF_FFFF || cd_size == 0xFFFF_FFFF {
         return Err("zip64 central directory is not supported".into());
     }
-    if cd_offset + cd_size > len {
+    if cd_offset.checked_add(cd_size).is_none_or(|end| end > len) {
         return Err("central directory out of range".into());
     }
     // 2. Signing block footer: 24 bytes immediately preceding the Central Directory (size + magic).
@@ -125,6 +147,12 @@ pub fn cert_digests(apk: &Path) -> Result<Vec<String>, String> {
     ]);
     // The trailing size field excludes the leading 8-byte size field; total block length = block_size + 8.
     let total = block_size.checked_add(8).ok_or("block size overflow")?;
+    if total < 32 {
+        return Err("signing block shorter than its footer".into());
+    }
+    if total > MAX_SIG_BLOCK_SIZE {
+        return Err("signing block too large".into());
+    }
     if total > cd_offset {
         return Err("signing block larger than file prefix".into());
     }
@@ -134,6 +162,9 @@ pub fn cert_digests(apk: &Path) -> Result<Vec<String>, String> {
     let mut block = vec![0u8; total as usize];
     file.read_exact(&mut block)
         .map_err(|e| format!("read block: {e}"))?;
+    if u64_le(&block, 0) != Some(block_size) {
+        return Err("signing block leading size mismatch".into());
+    }
     // 3. Iterate through ID-value pairs and extract v2 or v3.
     //
     // The footer (8-byte size + 16-byte magic) is not part of the pair area. A block smaller than
@@ -151,7 +182,10 @@ pub fn cert_digests(apk: &Path) -> Result<Vec<String>, String> {
         }
         let id = u32_le(&block, at + 8).ok_or("pair id truncated")?;
         let value_start = at + 12;
-        let value_end = at + 8 + pair_len;
+        let value_end = at
+            .checked_add(8)
+            .and_then(|v| v.checked_add(pair_len))
+            .ok_or("pair size overflow")?;
         if value_end > pairs_end {
             return Err("pair value out of range".into());
         }
@@ -176,7 +210,9 @@ mod tests {
     fn malformed_apks_are_rejected_without_panicking() {
         // The identity pre-check parses whatever APK sits at a package path; a malformed one must be
         // an error, never a panic (a short signing block used to underflow the length arithmetic).
-        let dir = std::env::temp_dir().join(format!("pr-apk-fuzz-{}", std::process::id()));
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-tmp")
+            .join(format!("pr-apk-fuzz-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("fuzz.apk");
@@ -239,7 +275,9 @@ mod tests {
 
     #[test]
     fn signing_block_shorter_than_its_footer_is_rejected() {
-        let dir = std::env::temp_dir().join(format!("pr-apk-sig-{}", std::process::id()));
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-tmp")
+            .join(format!("pr-apk-sig-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("scratch dir");
         // 0 -> block of 8 bytes, 7 -> 15 bytes: both are smaller than the 24-byte footer.
         for block_size in [0u64, 7] {

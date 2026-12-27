@@ -1005,11 +1005,18 @@ mod tests {
     /// read_trusted_record refuses any state dir (and record) that is not root-owned with mode 0700,
     /// which is the point of the check. The accept path therefore cannot be exercised by an ordinary
     /// user at all - not a product gap, but a test-environment requirement worth stating explicitly.
+    #[cfg(unix)]
     fn can_forge_trusted_state() -> bool {
         use std::os::unix::fs::MetadataExt;
         std::fs::metadata("/proc/self")
             .map(|m| m.uid() == 0)
             .unwrap_or(false)
+    }
+
+    #[cfg(not(unix))]
+    #[allow(dead_code)]
+    fn can_forge_trusted_state() -> bool {
+        false
     }
 
     fn put(state: &std::path::Path, body: &str) {
@@ -1044,6 +1051,7 @@ mod tests {
         )
     }
 
+    #[cfg(unix)]
     #[test]
     fn accepts_bound_record() {
         let (state, module) = fixture("accept");
@@ -1066,6 +1074,7 @@ mod tests {
         assert!(!selftest_passed_in(&state, &module, Some("u:r:shell:s0")));
     }
 
+    #[cfg(unix)]
     #[test]
     fn rejects_wrong_caps_host_policy_and_evidence() {
         let (state, module) = fixture("binding");

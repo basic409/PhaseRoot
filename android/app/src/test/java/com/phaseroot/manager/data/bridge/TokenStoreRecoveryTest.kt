@@ -62,19 +62,25 @@ class TokenStoreRecoveryTest {
     }
 
     @Test
-    fun persistent_keystore_failure_falls_back_to_plain_prefs() {
-        val fallback = StubPrefs()
+    fun persistent_keystore_failure_falls_back_to_volatile_in_memory_prefs() {
+        val fallback = VolatileSharedPreferences()
         var resets = 0
         var purged = 0
+        var degraded = false
         val opened = TokenStore.createPrefsWithRecovery(
             primary = { throw IllegalStateException("KeyStore unusable") },
             resetCorruptStore = { resets++ },
             fallback = { fallback },
             onPrimarySuccess = { purged++ },
+            onFallback = { degraded = true },
         )
         assertSame(fallback, opened)
         assertEquals(1, resets)
         assertEquals(0, purged)
-        assertTrue(opened is StubPrefs)
+        assertTrue(degraded)
+        assertTrue(opened is VolatileSharedPreferences)
+        // Values written to the volatile store stay in memory only.
+        opened.edit().putString("k", "v").commit()
+        assertEquals("v", opened.getString("k", null))
     }
 }

@@ -257,6 +257,7 @@ fn mmap_write_ranges(path: &Path, buf: &[u8], ranges: &[(usize, usize)]) -> std:
 
 /// Modifies a single property by scanning all area files under `/dev/__properties__` and writing back matches.
 pub fn set_prop(area_dir: &Path, name: &str, value: &str) -> Result<usize, String> {
+    #[cfg(unix)]
     use std::io::Read as _;
     let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(area_dir)
         .map_err(|e| format!("read_dir {}: {e}", area_dir.display()))?
@@ -603,6 +604,7 @@ mod tests {
         assert!(area[4..96].iter().all(|&b| b == 0));
     }
 
+    #[cfg(unix)]
     #[test]
     fn evaluate_bootloader_status_checks_verity_and_warranty_when_present() {
         let dir = std::env::temp_dir().join(format!("pr-prop-status-{}", std::process::id()));
@@ -633,6 +635,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn accepts_and_resets_nonzero_sequence_bits() {
         let mut area = fixture("ro.boot.flash.locked", "0");
@@ -673,6 +676,7 @@ mod tests {
         assert_eq!(&area[4..5], b"0");
     }
 
+    #[cfg(unix)]
     #[test]
     fn secureboot_lockstate_blocks_hardening_until_locked() {
         let dir = std::env::temp_dir().join(format!("pr-prop-secureboot-{}", std::process::id()));
@@ -697,6 +701,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn missing_vbmeta_device_state_is_tolerated_when_other_core_props_match() {
         let dir = std::env::temp_dir().join(format!("pr-prop-vbmeta-{}", std::process::id()));
@@ -771,6 +776,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn apply_conf_skips_absent_property_without_failing() {
         let dir = std::env::temp_dir().join(format!("pr-prop-conf-{}", std::process::id()));

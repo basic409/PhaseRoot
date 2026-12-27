@@ -1152,6 +1152,7 @@ const DEFAULT_KEYSTORE_LABEL: &[u8] = b"u:object_r:keystore_data_file:s0";
 /// falling back to `u:object_r:keystore_data_file:s0` when the input is empty or lacks `:s0`.
 ///
 /// The returned byte vector is NUL-terminated for kernel `security.selinux` xattr consumers.
+#[allow(dead_code)]
 fn strip_selinux_mcs(label: &[u8]) -> Vec<u8> {
     let trimmed = &label[..label.iter().position(|&b| b == 0).unwrap_or(label.len())];
     let base = if let Some(pos) = trimmed.windows(3).position(|w| w == b":s0") {
@@ -1166,6 +1167,7 @@ fn strip_selinux_mcs(label: &[u8]) -> Vec<u8> {
 
 /// Normalizes a raw `security.selinux` xattr for comparison (trims trailing NULs, appends one NUL)
 /// without stripping MCS categories so contaminated categories are still detected.
+#[allow(dead_code)]
 fn normalize_raw_selinux_xattr(raw: &[u8]) -> Vec<u8> {
     let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
     let mut out = raw[..end].to_vec();
@@ -1266,6 +1268,7 @@ pub fn repair_keystore_dir() -> Result<KeystoreRepairReport, String> {
     repair_keystore_dir_at(Path::new("/data/misc/keystore"), None)
 }
 
+#[cfg_attr(not(unix), allow(unused_variables, clippy::only_used_in_recursion))]
 fn repair_keystore_dir_inner(
     dir: &Path,
     exp_uid: u32,

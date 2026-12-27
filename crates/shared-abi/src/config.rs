@@ -21,6 +21,17 @@ pub const OFF_SLOTS: usize = 32;
 /// Sentinel marking an invalid offset slot.
 pub const OFF_INVALID: u16 = 0xFFFF;
 
+/// Magic byte prepended to the masked `__block_modules` slot (XORed with stream byte 0).
+pub const BLOCK_MODULES_MAGIC: u8 = 0x5A;
+
+/// Deterministic mask byte for `__block_modules` slot at byte index `idx`, keyed by `fast_fail_key`.
+///
+/// Both `patch-engine` and `kernel-stub` use this exact function so the module blacklist is never
+/// stored as plaintext in the patched kernel image.
+pub const fn block_modules_mask_byte(key: u64, idx: usize) -> u8 {
+    ((key >> ((idx & 7) * 8)) as u8) ^ (idx as u8).wrapping_mul(31).wrapping_add(0xA5)
+}
+
 /// Payload start offset after the header (`magic..crc32`, 12 bytes excluded from self-check).
 const BODY_START: usize = 12;
 

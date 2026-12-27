@@ -7,6 +7,11 @@ use core::panic::PanicInfo;
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!("brk #1", options(noreturn));
+    }
+    #[cfg(not(target_arch = "aarch64"))]
     loop {
         core::hint::spin_loop();
     }

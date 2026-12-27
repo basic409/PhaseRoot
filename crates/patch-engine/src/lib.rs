@@ -30,9 +30,9 @@ pub mod unpatch;
 pub use assemble::{assemble, AssembleError};
 pub use blob::{
     binary_size, build_blob, find_hash_slots, find_hook_symbols, find_replay_slot,
-    load_prebuilt_blob, valid_block_modules, write_block_modules, write_cfi_allow_ids,
-    write_hash_slots, write_orig_trampoline, write_replay_slot, BlobError, HookElfOffsets,
-    BLOCK_MODULES_CAP, BLOCK_MODULES_MAX_LEN, DEFAULT_BLOCK_MODULES,
+    load_prebuilt_blob, valid_block_modules, write_block_modules, write_block_modules_masked,
+    write_cfi_allow_ids, write_hash_slots, write_orig_trampoline, write_replay_slot, BlobError,
+    HookElfOffsets, BLOCK_MODULES_CAP, BLOCK_MODULES_MAX_LEN, DEFAULT_BLOCK_MODULES,
 };
 pub use bootimg::{BootError, BootHeader, BootImage};
 pub use entry::{screen, Replay, Verdict};

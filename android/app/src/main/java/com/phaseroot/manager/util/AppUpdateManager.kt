@@ -132,7 +132,7 @@ class AppUpdateManager(
                         connectTimeoutMs = 8000,
                         readTimeoutMs = 30000,
                         headers = mapOf(
-                            "User-Agent" to "PhaseRootManager/${com.phaseroot.manager.BuildConfig.VERSION_NAME}",
+                            "User-Agent" to GitHubUpdateChecker.HTTP_USER_AGENT,
                         ),
                     )
                     val code = conn.responseCode

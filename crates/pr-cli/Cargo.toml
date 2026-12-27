@@ -30,6 +30,7 @@ dev-sve-log = []
 shared-abi = { workspace = true }
 pr-keys = { path = "../pr-keys" }
 pr-daemon = { path = "../pr-daemon" }
+zeroize = { workspace = true }
 getrandom = "0.2"
 
 [target.'cfg(unix)'.dependencies]

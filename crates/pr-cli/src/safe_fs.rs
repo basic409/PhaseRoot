@@ -373,6 +373,19 @@ where
 }
 
 #[cfg(not(unix))]
+pub fn write_atomic_with_mode_and_fd_hook<F>(
+    path: &Path,
+    bytes: &[u8],
+    mode: u32,
+    before_rename: F,
+) -> Result<(), String>
+where
+    F: FnOnce(i32) -> Result<(), String>,
+{
+    write_atomic_with_mode_and_hook(path, bytes, mode, |_| before_rename(-1))
+}
+
+#[cfg(not(unix))]
 pub fn write_atomic_with_mode_and_hook<F>(
     path: &Path,
     bytes: &[u8],
@@ -569,6 +582,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let victim = dir.join("victim.txt");
+        #[cfg(unix)]
         let link = dir.join("out.bin");
         fs::write(&victim, b"untouched-secret").unwrap();
 

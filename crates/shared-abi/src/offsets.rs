@@ -46,6 +46,12 @@ pub enum OffsetSlot {
     FileCred = 14,
     /// `file->f_security`
     FileSecurity = 15,
+    /// `task_struct->fs`
+    TaskFs = 16,
+    /// `fs_struct->pwd`
+    FsPwd = 17,
+    /// `fs_struct->lock`
+    FsLock = 18,
 }
 
 impl OffsetSlot {
@@ -56,7 +62,7 @@ impl OffsetSlot {
 }
 
 /// Total number of valid offset slots.
-pub const OFFSET_SLOT_COUNT: usize = 16;
+pub const OFFSET_SLOT_COUNT: usize = 19;
 
 /// Kernel symbol slot indices.
 ///
@@ -107,10 +113,10 @@ pub enum SymSlot {
     GetnameKernel = 17,
     /// `putname`
     Putname = 18,
-    /// `saved_command_line`
-    SavedCommandLine = 19,
-    /// `saved_boot_config`
-    SavedBootConfig = 20,
+    /// `_raw_spin_lock`
+    RawSpinLock = 19,
+    /// `_raw_spin_unlock`
+    RawSpinUnlock = 20,
     /// `security_context_str_to_sid`
     SecurityContextStrToSid = 21,
     /// `__arch_copy_from_user`
@@ -131,6 +137,8 @@ pub enum SymSlot {
     DPath = 29,
     /// `path_put`
     PathPut = 30,
+    /// `path_get`
+    PathGet = 31,
 }
 
 impl SymSlot {
@@ -141,7 +149,7 @@ impl SymSlot {
 }
 
 /// Total number of valid kernel symbol slots.
-pub const SYM_SLOT_COUNT: usize = 31;
+pub const SYM_SLOT_COUNT: usize = 32;
 
 /// Human-readable names for offset slots, used by the offline engine for reports and self-check logs.
 pub const SLOT_NAMES: [&str; OFFSET_SLOT_COUNT] = [
@@ -161,6 +169,9 @@ pub const SLOT_NAMES: [&str; OFFSET_SLOT_COUNT] = [
     "task_struct.tgid",
     "file.f_cred",
     "file.f_security",
+    "task_struct.fs",
+    "fs_struct.pwd",
+    "fs_struct.lock",
 ];
 
 /// Human-readable names for symbol slots.
@@ -184,8 +195,8 @@ pub const SYM_NAMES: [&str; SYM_SLOT_COUNT] = [
     "do_filp_open",
     "getname_kernel",
     "putname",
-    "saved_command_line",
-    "saved_boot_config",
+    "_raw_spin_lock",
+    "_raw_spin_unlock",
     "security_context_str_to_sid",
     "__arch_copy_from_user",
     "__arch_copy_to_user",
@@ -196,6 +207,7 @@ pub const SYM_NAMES: [&str; SYM_SLOT_COUNT] = [
     "fput",
     "d_path",
     "path_put",
+    "path_get",
 ];
 
 #[cfg(test)]
@@ -208,8 +220,8 @@ mod tests {
         assert_eq!(SLOT_NAMES.len(), OFFSET_SLOT_COUNT);
         assert_eq!(SYM_NAMES.len(), SYM_SLOT_COUNT);
         // The last variant's index must equal COUNT - 1; adding/removing variants fails here first.
-        assert_eq!(OffsetSlot::FileSecurity.index(), OFFSET_SLOT_COUNT - 1);
-        assert_eq!(SymSlot::PathPut.index(), SYM_SLOT_COUNT - 1);
+        assert_eq!(OffsetSlot::FsLock.index(), OFFSET_SLOT_COUNT - 1);
+        assert_eq!(SymSlot::PathGet.index(), SYM_SLOT_COUNT - 1);
     }
 
     #[test]

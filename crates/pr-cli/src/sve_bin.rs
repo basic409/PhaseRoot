@@ -35,13 +35,14 @@ struct SysEnv {
     ime_uid: u32,
 }
 
-/// Returns conservative AOSP defaults with no retired-shim filesystem dependency.
+/// Returns conservative AOSP defaults with dynamic display metadata when readable.
 fn read_sysenv() -> SysEnv {
     let (dw, dh) = read_display_size();
+    let density = read_display_density().unwrap_or(420);
     SysEnv {
         width: dw,
         height: dh,
-        density: 420,
+        density,
         sysui_uid: 1000,
         ime_pkg: "com.android.inputmethod.latin".to_string(),
         ime_uid: 1000,
@@ -199,9 +200,64 @@ fn read_caller_apk_path(pid: u32, pkg: &str) -> Option<String> {
     None
 }
 
-/// Returns conservative fallback display resolution with no retired-shim file lookup.
+/// Returns display resolution from `/sys`, falling back to `(1080, 2400)`.
 fn read_display_size() -> (u32, u32) {
+    if let Ok(text) = std::fs::read_to_string("/sys/class/graphics/fb0/virtual_size") {
+        let parts: Vec<&str> = text.trim().split([',', 'x', 'X']).collect();
+        if parts.len() >= 2 {
+            if let (Ok(w), Ok(h)) = (
+                parts[0].trim().parse::<u32>(),
+                parts[1].trim().parse::<u32>(),
+            ) {
+                if w > 0 && h > 0 {
+                    return (w, h);
+                }
+            }
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
+        for ent in entries.flatten() {
+            let name = ent.file_name();
+            let name = name.to_string_lossy();
+            if !name.starts_with("card") || !name.contains('-') {
+                continue;
+            }
+            if let Ok(text) = std::fs::read_to_string(ent.path().join("modes")) {
+                if let Some(line) = text.lines().next() {
+                    let mut it = line.split('x');
+                    if let (Some(w), Some(h)) = (it.next(), it.next()) {
+                        let h_digits: String =
+                            h.chars().take_while(|c| c.is_ascii_digit()).collect();
+                        if let (Ok(w), Ok(h)) = (w.parse::<u32>(), h_digits.parse::<u32>()) {
+                            if w > 0 && h > 0 {
+                                return (w, h);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     (1080, 2400)
+}
+
+/// Reads display density from `getprop ro.sf.lcd_density`, falling back to `None`.
+fn read_display_density() -> Option<u32> {
+    for bin in ["/system/bin/getprop", "getprop"] {
+        let Ok(out) = Command::new(bin).arg("ro.sf.lcd_density").output() else {
+            continue;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        let s = String::from_utf8_lossy(&out.stdout);
+        if let Ok(v) = s.trim().parse::<u32>() {
+            if (120..=960).contains(&v) {
+                return Some(v);
+            }
+        }
+    }
+    None
 }
 
 /// Computes a deterministic 7-hex-digit synthetic object ID for `(pid, uid, salt)`.
@@ -650,11 +706,19 @@ fn answer_pm_list_packages(c: &str) -> String {
         }
     }
     let (pid, uid, pkg) = caller_identity();
-    let sys_pkgs: [(&str, u32); 4] = [
+    let sys_pkgs: [(&str, u32); 12] = [
         ("android", 1000),
         ("com.android.systemui", 1000),
         ("com.android.settings", 1000),
         ("com.android.shell", 2000),
+        ("com.android.phone", 1001),
+        ("com.android.bluetooth", 1002),
+        ("com.android.nfc", 1027),
+        ("com.android.providers.settings", 1000),
+        ("com.android.providers.media", 1000),
+        ("com.android.providers.downloads", 1000),
+        ("com.android.inputmethod.latin", 1000),
+        ("com.android.webview", 1000),
     ];
     let mut entries: Vec<(String, bool, u32)> = Vec::new();
     let add_caller = |entries: &mut Vec<(String, bool, u32)>| {
@@ -956,14 +1020,17 @@ fn pigment(c: &mut Command) {
 
 /// Converts a child status into the code the caller should see.
 fn status_code(status: std::process::ExitStatus) -> i32 {
-    use std::os::unix::process::ExitStatusExt;
     if let Some(code) = status.code() {
         return code;
     }
-    match status.signal() {
-        Some(sig) => 128 + sig,
-        None => 1,
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = status.signal() {
+            return 128 + sig;
+        }
     }
+    1
 }
 
 /// Runs a command string as the caller (no elevation is possible here by construction).
@@ -1249,6 +1316,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn signal_death_reports_128_plus_signal() {
         let st = std::process::Command::new("/system/bin/sh")
@@ -1268,6 +1336,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn normal_exit_code_is_forwarded_unchanged() {
         let sh = if std::path::Path::new("/system/bin/sh").exists() {
@@ -1278,6 +1347,16 @@ mod tests {
         let st = std::process::Command::new(sh)
             .arg("-c")
             .arg("exit 3")
+            .status()
+            .expect("spawn");
+        assert_eq!(status_code(st), 3);
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn normal_exit_code_is_forwarded_unchanged() {
+        let st = std::process::Command::new("cmd")
+            .args(["/C", "exit 3"])
             .status()
             .expect("spawn");
         assert_eq!(status_code(st), 3);

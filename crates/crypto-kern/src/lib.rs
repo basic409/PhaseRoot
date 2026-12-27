@@ -167,14 +167,11 @@ impl Sha256 {
     }
 
     #[inline(never)]
-    fn update(&mut self, mut data: &[u8]) {
+    fn update(&mut self, data: &[u8]) {
         self.total_len = self.total_len.wrapping_add(data.len() as u64);
-        while !data.is_empty() {
-            let space = BLOCK_LEN - self.buf_len;
-            let take = data.len().min(space);
-            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
-            self.buf_len += take;
-            data = &data[take..];
+        for &b in data {
+            self.buf[self.buf_len] = b;
+            self.buf_len += 1;
             if self.buf_len == BLOCK_LEN {
                 let block = self.buf;
                 self.compress(&block);
@@ -184,31 +181,26 @@ impl Sha256 {
     }
 
     #[inline(never)]
-    fn finalize(mut self) -> [u8; TAG_LEN] {
+    fn finalize_reset(&mut self) -> [u8; TAG_LEN] {
         let bit_len = self.total_len.wrapping_mul(8);
-        self.buf[self.buf_len] = 0x80;
-        self.buf_len += 1;
-        if self.buf_len > 56 {
-            for b in &mut self.buf[self.buf_len..] {
-                *b = 0;
-            }
-            let block = self.buf;
-            self.compress(&block);
-            self.buf_len = 0;
+        self.update(&[0x80]);
+        while self.buf_len != 56 {
+            self.update(&[0]);
         }
-        for b in &mut self.buf[self.buf_len..56] {
-            *b = 0;
-        }
-        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
-        let block = self.buf;
-        self.compress(&block);
+        self.update(&bit_len.to_be_bytes());
 
         let mut out = [0u8; TAG_LEN];
         for (chunk, &word) in out.as_chunks_mut::<4>().0.iter_mut().zip(self.state.iter()) {
-            chunk.copy_from_slice(&word.to_be_bytes());
+            let b = word.to_be_bytes();
+            chunk[0] = b[0];
+            chunk[1] = b[1];
+            chunk[2] = b[2];
+            chunk[3] = b[3];
         }
         self.buf.zeroize();
-        self.state.zeroize();
+        self.state = INIT_STATE;
+        self.buf_len = 0;
+        self.total_len = 0;
         out
     }
 }
@@ -227,38 +219,35 @@ pub enum CryptoError {
 /// Accepts segmented slices to avoid allocating a concatenated buffer in a `no_std` environment.
 #[inline(never)]
 pub fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> Result<[u8; TAG_LEN], CryptoError> {
-    let mut key_block = [0u8; BLOCK_LEN];
+    let mut pad = [0u8; BLOCK_LEN];
+    let mut sha = Sha256::new();
     if key.len() > BLOCK_LEN {
-        let mut hk = Sha256::new();
-        hk.update(key);
-        let hashed = hk.finalize();
-        key_block[..TAG_LEN].copy_from_slice(&hashed);
+        sha.update(key);
+        let mut hashed = sha.finalize_reset();
+        for (d, &s) in pad.iter_mut().take(TAG_LEN).zip(hashed.iter()) {
+            *d = s;
+        }
+        hashed.zeroize();
     } else {
-        key_block[..key.len()].copy_from_slice(key);
+        for (d, &s) in pad.iter_mut().zip(key.iter()) {
+            *d = s;
+        }
     }
-
-    let mut ipad = [0x36u8; BLOCK_LEN];
-    let mut opad = [0x5cu8; BLOCK_LEN];
-    for i in 0..BLOCK_LEN {
-        ipad[i] ^= key_block[i];
-        opad[i] ^= key_block[i];
+    for b in &mut pad {
+        *b ^= 0x36;
     }
-
-    let mut inner = Sha256::new();
-    inner.update(&ipad);
+    sha.update(&pad);
     for part in parts {
-        inner.update(part);
+        sha.update(part);
     }
-    let mut inner_digest = inner.finalize();
-
-    let mut outer = Sha256::new();
-    outer.update(&opad);
-    outer.update(&inner_digest);
-    let tag = outer.finalize();
-
-    key_block.zeroize();
-    ipad.zeroize();
-    opad.zeroize();
+    let mut inner_digest = sha.finalize_reset();
+    for b in &mut pad {
+        *b ^= 0x36 ^ 0x5c;
+    }
+    sha.update(&pad);
+    sha.update(&inner_digest);
+    let tag = sha.finalize_reset();
+    pad.zeroize();
     inner_digest.zeroize();
     Ok(tag)
 }

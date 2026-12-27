@@ -6,7 +6,6 @@
 //! to another app within the same boot could let the new occupant inherit the old grant until the
 //! next reboot.
 
-use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::process::Command;
@@ -211,6 +210,11 @@ fn extract_bracket_list(line: &str, key: &str) -> Option<Vec<String>> {
     Some(items)
 }
 
+fn u16_le(buf: &[u8], at: usize) -> Option<u16> {
+    let b = buf.get(at..at + 2)?;
+    Some(u16::from_le_bytes([b[0], b[1]]))
+}
+
 fn u32_le(buf: &[u8], at: usize) -> Option<u32> {
     let b = buf.get(at..at + 4)?;
     Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
@@ -263,11 +267,23 @@ fn certs_from_block(block: &[u8]) -> Result<Vec<String>, String> {
 
 /// Reads the sorted hex SHA-256 digests of an APK's current v2/v3 signing certificate set.
 pub fn cert_digests(apk: &Path) -> Result<Vec<String>, String> {
-    let mut file = File::open(apk).map_err(|e| format!("open {}: {e}", apk.display()))?;
-    let len = file
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts
+        .open(apk)
+        .map_err(|e| format!("open {}: {e}", apk.display()))?;
+    let meta = file
         .metadata()
-        .map_err(|e| format!("stat {}: {e}", apk.display()))?
-        .len();
+        .map_err(|e| format!("stat {}: {e}", apk.display()))?;
+    if !meta.file_type().is_file() {
+        return Err("apk is not a regular file".into());
+    }
+    let len = meta.len();
     if len < 64 {
         return Err("apk too small".into());
     }
@@ -282,8 +298,13 @@ pub fn cert_digests(apk: &Path) -> Result<Vec<String>, String> {
     let mut i = tail_len.saturating_sub(22);
     loop {
         if u32_le(&tail, i) == Some(EOCD_SIG) {
-            eocd = Some(i);
-            break;
+            // The EOCD comment length must end exactly at the end of the file.
+            if let Some(comment_len) = u16_le(&tail, i + 20) {
+                if i + 22 + comment_len as usize == tail_len {
+                    eocd = Some(i);
+                    break;
+                }
+            }
         }
         if i == 0 {
             break;
@@ -325,7 +346,7 @@ pub fn cert_digests(apk: &Path) -> Result<Vec<String>, String> {
     while at + 12 <= pairs_end {
         let pair_len = u64_le(&block, at).ok_or("pair len")? as usize;
         at += 8;
-        if pair_len < 4 || at + pair_len > pairs_end {
+        if pair_len < 4 || at.checked_add(pair_len).is_none_or(|end| end > pairs_end) {
             return Err("invalid signing block pair".into());
         }
         let id = u32_le(&block, at).ok_or("pair id")?;

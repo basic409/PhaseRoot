@@ -411,6 +411,7 @@ pub fn atomic_write(path: &Path, body: &[u8]) -> Result<(), String> {
         if faults::dir_sync(path) {
             return Err(std::io::Error::other("injected: directory sync failed"));
         }
+        #[cfg(unix)]
         match std::fs::File::open(parent) {
             Ok(dir) => dir.sync_all()?,
             Err(e) => {

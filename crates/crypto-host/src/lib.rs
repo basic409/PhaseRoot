@@ -112,23 +112,23 @@ pub fn derive_secrets(master: &[u8], salt: &[u8]) -> Result<Secrets, DeriveError
 
     let hk = Hkdf::<Sha256>::new(Some(salt), &root[..]);
 
-    let mut entry_buf = [0u8; 2];
-    hk.expand(b"phaseroot/entry-id/v1", &mut entry_buf)
+    let mut entry_buf = zeroize::Zeroizing::new([0u8; 2]);
+    hk.expand(b"phaseroot/entry-id/v1", entry_buf.as_mut())
         .map_err(|_| DeriveError::HkdfFailed)?;
 
-    let mut fail_buf = [0u8; 8];
-    hk.expand(b"phaseroot/fast-fail-key/v1", &mut fail_buf)
+    let mut fail_buf = zeroize::Zeroizing::new([0u8; 8]);
+    hk.expand(b"phaseroot/fast-fail-key/v1", fail_buf.as_mut())
         .map_err(|_| DeriveError::HkdfFailed)?;
 
-    let mut verify_key = [0u8; 32];
-    hk.expand(b"phaseroot/verify-key/v1", &mut verify_key)
+    let mut verify_key = zeroize::Zeroizing::new([0u8; 32]);
+    hk.expand(b"phaseroot/verify-key/v1", verify_key.as_mut())
         .map_err(|_| DeriveError::HkdfFailed)?;
 
-    let mut priv_dir_hash = [0u8; 16];
-    hk.expand(b"phaseroot/priv-dir/v1", &mut priv_dir_hash)
+    let mut priv_dir_hash = zeroize::Zeroizing::new([0u8; 16]);
+    hk.expand(b"phaseroot/priv-dir/v1", priv_dir_hash.as_mut())
         .map_err(|_| DeriveError::HkdfFailed)?;
 
-    let mut fast_fail_key = u64::from_le_bytes(fail_buf);
+    let mut fast_fail_key = u64::from_le_bytes(*fail_buf);
     if fast_fail_key == 0 {
         // 0 means "unconfigured" in the stub and must never occur.
         fast_fail_key = 1;
@@ -137,10 +137,10 @@ pub fn derive_secrets(master: &[u8], salt: &[u8]) -> Result<Secrets, DeriveError
     Ok(Secrets {
         // 10..=13 selects the app-direct pool in `patch-engine`; deriving 0..=3 would land on
         // `openat` and make the payload re-enter its own hook while establishing the allow table.
-        entry_id: 10 + (u16::from_le_bytes(entry_buf) % ENTRY_CANDIDATES),
+        entry_id: 10 + (u16::from_le_bytes(*entry_buf) % ENTRY_CANDIDATES),
         fast_fail_key,
-        verify_key,
-        priv_dir_hash,
+        verify_key: *verify_key,
+        priv_dir_hash: *priv_dir_hash,
     })
 }
 

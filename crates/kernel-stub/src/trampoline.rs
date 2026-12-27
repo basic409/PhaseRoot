@@ -543,6 +543,9 @@ __orig_cfi_slowpath:
     movk   w12, #0x002f, lsl #16       // "/su"
     cmp    w15, w12
     b.eq   .Lpf_yes
+    // Trailing '/' (e.g. "/data/adb/", "/proc/123/", "/product/bin/su/") or root "/" -> enter Rust.
+    cmp    w12, #0x2f
+    b.eq   .Lpf_yes
     ldrb   w10, [x9, #1]
     cmp    w10, #0x64                  // 'd' /data, /debug_ramdisk
     b.eq   .Lpf_chk_d
@@ -578,6 +581,8 @@ __orig_cfi_slowpath:
     b.eq   .Lpf_yes
     b      .Lpf_no
 .Lpf_chk_p:
+    cmp    w13, #5
+    b.eq   .Lpf_yes                    // exact "/proc"
     cmp    w13, #7
     b.lo   .Lpf_no
     ldrb   w12, [x9, #5]
@@ -917,6 +922,7 @@ __orig_clock_getres:
 __stub_init_module:
     .inst  0xd503245f                  // bti c
     adr    x1, __orig_init_module
+    mov    x3, #0
     b      .Lmod_load_common
     .size  __stub_init_module, . - __stub_init_module
 
@@ -926,6 +932,7 @@ __stub_init_module:
 __stub_finit_module:
     .inst  0xd503245f                  // bti c
     adr    x1, __orig_finit_module
+    mov    x3, #1
 .Lmod_load_common:
     mrs    x16, daif
     msr    daifset, #2
@@ -933,7 +940,7 @@ __stub_finit_module:
     mov    x29, sp
     stp    x16, x18, [sp, #-16]!
     mov    x2, x18                     // arg2 = saved_x18
-    bl     rust_sys_module_load        // x0=regs, x1=orig_va, x2=saved_x18 -> i64
+    bl     rust_sys_module_load        // x0=regs, x1=orig_va, x2=saved_x18, x3=is_finit -> i64
     ldp    x16, x18, [sp], #16
     ldp    x29, x30, [sp], #16
     msr    daif, x16
@@ -1043,7 +1050,12 @@ __stub_pid_sched_aff:
     mov    w9, #0
     mov    x12, #-3                    // -ESRCH
 .Lpid_loaded:
-    tbnz   w10, #31, .Lpid_pass        // negative pid -> pass through
+    // Preserve -1 (all-processes broadcast) by passing through; normalize negative pgid <= -2 to +pgid.
+    cmn    w10, #1
+    b.eq   .Lpid_pass
+    tbz    w10, #31, .Lpid_pos
+    neg    w10, w10
+.Lpid_pos:
     cmp    w10, #1
     b.ls   .Lpid_pass                  // pid <= 1 -> pass through
 .Lpid_enter:

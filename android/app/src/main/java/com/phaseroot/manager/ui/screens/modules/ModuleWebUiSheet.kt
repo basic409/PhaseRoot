@@ -29,10 +29,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -64,6 +67,7 @@ import java.net.URI
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
 
 private const val WEBUI_HOST = "mui.kernelsu.org"
@@ -189,6 +193,9 @@ fun ModuleWebUiOverlay(
     var isFullScreen by remember { mutableStateOf(false) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var pendingFileCallback by remember { mutableStateOf<ValueCallback<Array<Uri>>?>(null) }
+    var execApproved by remember(module.id) { mutableStateOf(false) }
+    var pendingExecApproval by remember(module.id) { mutableStateOf<Pair<String, CompletableDeferred<Boolean>>?>(null) }
+    val execApprovalLock = remember(module.id) { kotlinx.coroutines.sync.Mutex() }
     val fileChooserLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument(),
     ) { uri ->
@@ -309,6 +316,28 @@ fun ModuleWebUiOverlay(
                                                             }
                                                         }
                                                         return@launch
+                                                    }
+                                                    if (!execApproved) {
+                                                        val approved = execApprovalLock.withLock {
+                                                            if (execApproved) {
+                                                                true
+                                                            } else {
+                                                                val deferred = CompletableDeferred<Boolean>()
+                                                                post { pendingExecApproval = cmd to deferred }
+                                                                deferred.await().also { ok ->
+                                                                    if (ok) execApproved = true
+                                                                }
+                                                            }
+                                                        }
+                                                        if (!approved) {
+                                                            post {
+                                                                if (isTrustedWebUiUrlString(webView.url)) {
+                                                                    val js = "window[${JSONObject.quote(callback)}] && window[${JSONObject.quote(callback)}](1, \"\", \"denied by user\");"
+                                                                    evaluateJavascript(js, null)
+                                                                }
+                                                            }
+                                                            return@launch
+                                                        }
                                                     }
                                                     val res = onExecShell(cmd)
                                                     val (rc, out, err) = when (res) {
@@ -466,7 +495,37 @@ fun ModuleWebUiOverlay(
                     }
                 }
             }
-        }
+
+    pendingExecApproval?.let { (cmd, deferred) ->
+        val preview = if (cmd.length > 240) cmd.take(240) + "…" else cmd
+        AlertDialog(
+            onDismissRequest = {
+                pendingExecApproval = null
+                if (!deferred.isCompleted) deferred.complete(false)
+            },
+            title = { Text("允许模块执行 Shell 命令？") },
+            text = {
+                Text("模块 ${module.name.ifBlank { module.id }} 的 WebUI 请求执行：\n\n$preview\n\n本次允许将在当前 WebUI 会话内生效。")
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    pendingExecApproval = null
+                    if (!deferred.isCompleted) deferred.complete(false)
+                }) {
+                    Text("拒绝")
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    pendingExecApproval = null
+                    if (!deferred.isCompleted) deferred.complete(true)
+                }) {
+                    Text("允许本次会话")
+                }
+            },
+        )
+    }
+}
 
 private val ICON_PKG_RE = Regex("^[A-Za-z0-9_.]+$")
 internal val WEBUI_CALLBACK_RE = Regex("^[A-Za-z0-9_$]{1,128}$")
