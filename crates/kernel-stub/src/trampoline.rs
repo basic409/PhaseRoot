@@ -908,59 +908,6 @@ __orig_clock_getres:
     .inst  0x14000000                  // b .
     .size  __orig_clock_getres, . - __orig_clock_getres
 
-    // `binder_transaction` entry hook: fast-path skips replies, servicemanager (`handle == 0`),
-    // and all codes outside [19, 48, 58, 67, 128]; Rust verifies OEM Parcel UTF-16 interface descriptor.
-    .globl __stub_binder_transaction
-    .type  __stub_binder_transaction,%function
-    .p2align 2
-__stub_binder_transaction:
-    .inst  0xd503245f                  // bti c
-    cbnz   x3, __orig_binder_transaction
-    tbz    x2, #63, __orig_binder_transaction
-    ldr    x9, [x2]
-    cbz    w9, __orig_binder_transaction
-    ldr    x9, [x2, #16]
-    cmp    w9, #19
-    b.eq   .Lbnd_hit
-    cmp    w9, #48
-    b.eq   .Lbnd_hit
-    cmp    w9, #58
-    b.eq   .Lbnd_hit
-    cmp    w9, #67
-    b.eq   .Lbnd_hit
-    cmp    w9, #128
-    b.ne   __orig_binder_transaction
-.Lbnd_hit:
-    mrs    x16, daif
-    msr    daifset, #2
-    stp    x29, x30, [sp, #-16]!
-    mov    x29, sp
-    stp    x16, x18, [sp, #-16]!
-    stp    x0, x1, [sp, #-16]!
-    stp    x2, x3, [sp, #-16]!
-    stp    x4, x5, [sp, #-16]!
-    mov    x0, x2                      // tr
-    mov    x1, x18                     // saved_x18
-    bl     rust_binder_transaction
-    ldp    x4, x5, [sp], #16
-    ldp    x2, x3, [sp], #16
-    ldp    x0, x1, [sp], #16
-    ldp    x16, x18, [sp], #16
-    ldp    x29, x30, [sp], #16
-    msr    daif, x16
-    b      __orig_binder_transaction
-    .size  __stub_binder_transaction, . - __stub_binder_transaction
-
-    .globl __orig_binder_transaction
-    .type  __orig_binder_transaction,%function
-    .p2align 2
-__orig_binder_transaction:
-    .inst  0xd503245f                  // bti c
-    .inst  0xd503201f                  // nop
-    .inst  0xd503201f                  // nop
-    .inst  0x14000000                  // b .
-    .size  __orig_binder_transaction, . - __orig_binder_transaction
-
     // Entry hook dispatch for `__arm64_sys_init_module` / `__arm64_sys_finit_module`.
     // Plan produces `adr x10,#8; b stub`, so disassemble/emulate: stub does `bti c; adr x1, __orig_*;`
     // and Rust gets `x0=regs, x1=orig_va, x2=saved_x18`.
@@ -1015,6 +962,40 @@ __orig_finit_module:
 
     // Shared cross-PID syscall hiding hooks (returns `-ESRCH` = -3 for protected PIDs/TIDs
     // queried by active SVE subjects, keeping all channels consistent with `/proc/<pid>`).
+    //
+    // `find_task_by_vpid` is the central pid->task lookup used by the sched_* query family,
+    // getpriority/setpriority, prlimit64, ioprio_get/set, process_vm_*, kcmp, ptrace and
+    // perf_event_open. Returning NULL for protected IDs makes all of those fail with their
+    // own native "no such process" errno instead of leaking the task's existence via the
+    // remaining unhooked interfaces (the 13/3/22/13 cross-syscall side channel).
+    .globl __stub_find_task_by_vpid
+    .type  __stub_find_task_by_vpid,%function
+    .p2align 2
+__stub_find_task_by_vpid:
+    .inst  0xd503245f                  // bti c
+    cmp    w0, #2
+    b.lo   __orig_find_task_by_vpid    // pid 0/1 can never be protected
+    mrs    x16, daif
+    msr    daifset, #2
+    stp    x29, x30, [sp, #-16]!
+    mov    x29, sp
+    stp    x16, x18, [sp, #-16]!
+    stp    x0, xzr, [sp, #-16]!        // preserve nr across the Rust call
+    mov    w1, #0
+    mov    x2, #1
+    bl     rust_pid_check              // (nr, 0, 1) -> 1 when hidden
+    ldp    x17, xzr, [sp], #16         // x17 = saved nr
+    ldp    x16, x18, [sp], #16
+    ldp    x29, x30, [sp], #16
+    msr    daif, x16
+    cbnz   x0, .Lft_hidden
+    mov    x0, x17
+    b      __orig_find_task_by_vpid
+.Lft_hidden:
+    mov    x0, xzr
+    ret
+    .size  __stub_find_task_by_vpid, . - __stub_find_task_by_vpid
+
     .globl __stub_pid_kill
     .type  __stub_pid_kill,%function
     .p2align 2
@@ -1061,6 +1042,7 @@ __stub_pid_sched_aff:
     ldr    w10, [x0]                   // regs->regs[0] = pid
     mov    w9, #0
     mov    x12, #-3                    // -ESRCH
+.Lpid_loaded:
     tbnz   w10, #31, .Lpid_pass        // negative pid -> pass through
     cmp    w10, #1
     b.ls   .Lpid_pass                  // pid <= 1 -> pass through
@@ -1091,6 +1073,73 @@ __stub_pid_sched_aff:
     msr    daif, x16
     ret
     .size  __stub_pid_sched_aff, . - __stub_pid_sched_aff
+
+    // Remaining sched_* query syscalls all take the target pid as regs[0]. They share
+    // `.Lpid_common` so sched_getscheduler / sched_getparam / sched_rr_get_interval /
+    // sched_getattr report `-ESRCH` for protected PIDs exactly like kill/tgkill.
+    .globl __stub_pid_sched_getscheduler
+    .type  __stub_pid_sched_getscheduler,%function
+    .p2align 2
+__stub_pid_sched_getscheduler:
+    .inst  0xd503245f                  // bti c
+    adr    x11, __orig_pid_sched_getscheduler
+    b      .Lpid_common
+    .size  __stub_pid_sched_getscheduler, . - __stub_pid_sched_getscheduler
+
+    .globl __stub_pid_sched_getparam
+    .type  __stub_pid_sched_getparam,%function
+    .p2align 2
+__stub_pid_sched_getparam:
+    .inst  0xd503245f                  // bti c
+    adr    x11, __orig_pid_sched_getparam
+    b      .Lpid_common
+    .size  __stub_pid_sched_getparam, . - __stub_pid_sched_getparam
+
+    .globl __stub_pid_sched_rr
+    .type  __stub_pid_sched_rr,%function
+    .p2align 2
+__stub_pid_sched_rr:
+    .inst  0xd503245f                  // bti c
+    adr    x11, __orig_pid_sched_rr
+    b      .Lpid_common
+    .size  __stub_pid_sched_rr, . - __stub_pid_sched_rr
+
+    .globl __stub_pid_sched_getattr
+    .type  __stub_pid_sched_getattr,%function
+    .p2align 2
+__stub_pid_sched_getattr:
+    .inst  0xd503245f                  // bti c
+    adr    x11, __orig_pid_sched_getattr
+    b      .Lpid_common
+    .size  __stub_pid_sched_getattr, . - __stub_pid_sched_getattr
+
+    // prlimit64(pid, resource, new, old): regs[0] = pid; nonexistent pid -> -ESRCH.
+    .globl __stub_pid_prlimit64
+    .type  __stub_pid_prlimit64,%function
+    .p2align 2
+__stub_pid_prlimit64:
+    .inst  0xd503245f                  // bti c
+    adr    x11, __orig_pid_prlimit64
+    b      .Lpid_common
+    .size  __stub_pid_prlimit64, . - __stub_pid_prlimit64
+
+    // rt_sigqueueinfo(pid, sig, uinfo): only a valid signal (1..64) reaches the pid lookup;
+    // an invalid sig must keep returning native -EINVAL, so pre-filter it before hiding.
+    .globl __stub_pid_rt_sigqueueinfo
+    .type  __stub_pid_rt_sigqueueinfo,%function
+    .p2align 2
+__stub_pid_rt_sigqueueinfo:
+    .inst  0xd503245f                  // bti c
+    adr    x11, __orig_pid_rt_sigqueueinfo
+    ldr    w13, [x0, #8]               // regs->regs[1] = sig
+    sub    w13, w13, #1
+    cmp    w13, #63
+    b.hi   .Lpid_pass                  // invalid signal -> stock -EINVAL
+    ldr    w10, [x0]                   // regs->regs[0] = pid
+    mov    w9, #0
+    mov    x12, #-3                    // -ESRCH
+    b      .Lpid_loaded
+    .size  __stub_pid_rt_sigqueueinfo, . - __stub_pid_rt_sigqueueinfo
 
     .globl __stub_pid_tgkill
     .type  __stub_pid_tgkill,%function
@@ -1170,5 +1219,75 @@ __orig_pid_sched_aff:
     .inst  0xd503201f                  // nop
     .inst  0x14000000                  // b .
     .size  __orig_pid_sched_aff, . - __orig_pid_sched_aff
+
+    .globl __orig_find_task_by_vpid
+    .type  __orig_find_task_by_vpid,%function
+    .p2align 2
+__orig_find_task_by_vpid:
+    .inst  0xd503245f                  // bti c
+    .inst  0xd503201f                  // nop
+    .inst  0xd503201f                  // nop
+    .inst  0x14000000                  // b .
+    .size  __orig_find_task_by_vpid, . - __orig_find_task_by_vpid
+
+    .globl __orig_pid_sched_getscheduler
+    .type  __orig_pid_sched_getscheduler,%function
+    .p2align 2
+__orig_pid_sched_getscheduler:
+    .inst  0xd503245f                  // bti c
+    .inst  0xd503201f                  // nop
+    .inst  0xd503201f                  // nop
+    .inst  0x14000000                  // b .
+    .size  __orig_pid_sched_getscheduler, . - __orig_pid_sched_getscheduler
+
+    .globl __orig_pid_sched_getparam
+    .type  __orig_pid_sched_getparam,%function
+    .p2align 2
+__orig_pid_sched_getparam:
+    .inst  0xd503245f                  // bti c
+    .inst  0xd503201f                  // nop
+    .inst  0xd503201f                  // nop
+    .inst  0x14000000                  // b .
+    .size  __orig_pid_sched_getparam, . - __orig_pid_sched_getparam
+
+    .globl __orig_pid_sched_rr
+    .type  __orig_pid_sched_rr,%function
+    .p2align 2
+__orig_pid_sched_rr:
+    .inst  0xd503245f                  // bti c
+    .inst  0xd503201f                  // nop
+    .inst  0xd503201f                  // nop
+    .inst  0x14000000                  // b .
+    .size  __orig_pid_sched_rr, . - __orig_pid_sched_rr
+
+    .globl __orig_pid_sched_getattr
+    .type  __orig_pid_sched_getattr,%function
+    .p2align 2
+__orig_pid_sched_getattr:
+    .inst  0xd503245f                  // bti c
+    .inst  0xd503201f                  // nop
+    .inst  0xd503201f                  // nop
+    .inst  0x14000000                  // b .
+    .size  __orig_pid_sched_getattr, . - __orig_pid_sched_getattr
+
+    .globl __orig_pid_prlimit64
+    .type  __orig_pid_prlimit64,%function
+    .p2align 2
+__orig_pid_prlimit64:
+    .inst  0xd503245f                  // bti c
+    .inst  0xd503201f                  // nop
+    .inst  0xd503201f                  // nop
+    .inst  0x14000000                  // b .
+    .size  __orig_pid_prlimit64, . - __orig_pid_prlimit64
+
+    .globl __orig_pid_rt_sigqueueinfo
+    .type  __orig_pid_rt_sigqueueinfo,%function
+    .p2align 2
+__orig_pid_rt_sigqueueinfo:
+    .inst  0xd503245f                  // bti c
+    .inst  0xd503201f                  // nop
+    .inst  0xd503201f                  // nop
+    .inst  0x14000000                  // b .
+    .size  __orig_pid_rt_sigqueueinfo, . - __orig_pid_rt_sigqueueinfo
 "#
 );

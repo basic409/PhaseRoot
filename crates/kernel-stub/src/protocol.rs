@@ -749,9 +749,14 @@ pub const KGSL_OWNER_SLOTS: usize = 512;
 
 /// Runtime SVE kernel extension feature flag: KGSL exact-cmd + sysfs telemetry isolation.
 pub const SVE_FEAT_KGSL: u32 = 1 << 0;
-/// Runtime SVE kernel extension feature flag: protected-PID `clock_gettime` + `/proc/<pid>` consistency.
+/// Runtime SVE kernel extension feature flag: protected-PID cross-syscall consistency
+/// (`/proc/<pid>`, `clock_gettime/getres`, `kill/tgkill`, `pidfd_open`, `getpgid/getsid`,
+/// the `sched_*` query family, `prlimit64`, `rt_sigqueueinfo` and the central `find_task_by_vpid`
+/// lookup).
 pub const SVE_FEAT_PID_CLOCK: u32 = 1 << 1;
-/// Runtime SVE kernel extension feature flag: descriptor-verified OEM Binder extension guard.
+/// Retired feature bit: the `binder_transaction` OEM guard hook was removed because it was an
+/// always-installed, detector-visible fingerprint (MK-10) for a default-off capability. The bit
+/// stays in the ABI mask so older `sve.conf` / `sve.ext` files remain parseable; setting it is inert.
 pub const SVE_FEAT_OEM_BINDER: u32 = 1 << 2;
 /// Bitmask of all known runtime SVE kernel extension feature flags.
 pub const SVE_FEAT_KNOWN_MASK: u32 = SVE_FEAT_KGSL | SVE_FEAT_PID_CLOCK | SVE_FEAT_OEM_BINDER;

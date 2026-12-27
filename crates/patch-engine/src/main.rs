@@ -1268,10 +1268,12 @@ fn cmd_patch(args: &[String]) -> CmdResult {
     }
 
     // (2) Auxiliary hooks: hijack after `entry::judge` verification and populate stock replay trampolines.
-    // All three SVE runtime extensions (`vfs_ioctl`, `__arm64_sys_clock_gettime`/`getres`,
-    // `binder_transaction`) use zero-stack assembly fast-paths and are runtime feature-gated via
-    // `SveRuntimeExt` (exact 32-bit KGSL cmd + SVE-only, protected-PID clock consistency, and
-    // Parcel UTF-16 OEM descriptor verification).
+    // SVE runtime extensions (`vfs_ioctl`, `__arm64_sys_clock_gettime`/`getres`) use zero-stack
+    // assembly fast-paths gated via `SveRuntimeExt`; the protected-PID guards below all report
+    // the same "no such process" errno family for hidden PIDs/TIDs across every hooked channel.
+    // `binder_transaction` was retired: it was an always-installed hook (a confirmed detector
+    // fingerprint) for a default-off OEM guard, and its 152 B of stub code are needed by the
+    // cross-syscall PID consistency hooks.
     for (sym_name, stub_off, orig_off) in [
         (
             "filename_lookup",
@@ -1329,14 +1331,44 @@ fn cmd_patch(args: &[String]) -> CmdResult {
             hook_offs.orig_pid_sched_aff,
         ),
         (
+            "find_task_by_vpid",
+            hook_offs.stub_find_task_by_vpid,
+            hook_offs.orig_find_task_by_vpid,
+        ),
+        (
+            "__arm64_sys_sched_getscheduler",
+            hook_offs.stub_pid_sched_getscheduler,
+            hook_offs.orig_pid_sched_getscheduler,
+        ),
+        (
+            "__arm64_sys_sched_getparam",
+            hook_offs.stub_pid_sched_getparam,
+            hook_offs.orig_pid_sched_getparam,
+        ),
+        (
+            "__arm64_sys_sched_rr_get_interval",
+            hook_offs.stub_pid_sched_rr,
+            hook_offs.orig_pid_sched_rr,
+        ),
+        (
+            "__arm64_sys_sched_getattr",
+            hook_offs.stub_pid_sched_getattr,
+            hook_offs.orig_pid_sched_getattr,
+        ),
+        (
+            "__arm64_sys_prlimit64",
+            hook_offs.stub_pid_prlimit64,
+            hook_offs.orig_pid_prlimit64,
+        ),
+        (
+            "__arm64_sys_rt_sigqueueinfo",
+            hook_offs.stub_pid_rt_sigqueueinfo,
+            hook_offs.orig_pid_rt_sigqueueinfo,
+        ),
+        (
             "slow_avc_audit",
             hook_offs.stub_slow_avc_audit,
             hook_offs.orig_slow_avc_audit,
-        ),
-        (
-            "binder_transaction",
-            hook_offs.stub_binder_transaction,
-            hook_offs.orig_binder_transaction,
         ),
     ] {
         if stub_off == 0 || orig_off == 0 {

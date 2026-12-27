@@ -2613,42 +2613,6 @@ pub unsafe extern "C" fn rust_pid_check(pid0: u64, pid1: u64, err: i64) -> i64 {
     }
 }
 
-/// Descriptor-verified OEM Binder extension guard (Oplus/OnePlus/Realme, Nubia/RedMagic, ZUI).
-///
-/// # Safety
-///
-/// Called only by `__stub_binder_transaction` at EL1 with a kernel-range `struct binder_transaction_data *`.
-#[cfg(target_arch = "aarch64")]
-#[no_mangle]
-pub unsafe extern "C" fn rust_binder_transaction(tr: u64, saved_x18: u64) {
-    if !is_valid_kernel_ptr(tr) {
-        return;
-    }
-    let Some((_state, _ext, kernel_base)) =
-        (unsafe { live_sve_ctx(protocol::SVE_FEAT_OEM_BINDER) })
-    else {
-        return;
-    };
-    // `struct binder_transaction_data`: target.handle @ +0, data_size @ +32, data.ptr.buffer @ +48.
-    let data_size = unsafe { read_u64_at(tr, 32) };
-    if !(24..=8192).contains(&data_size) {
-        return;
-    }
-    let buf_ptr = unsafe { read_u64_at(tr, 48) };
-    let mut head = [0u8; 96];
-    let copy_len = (data_size as usize).min(head.len());
-    let Some(dst) = head.get_mut(..copy_len) else {
-        return;
-    };
-    if !unsafe { copy_user_bytes(kernel_base, saved_x18, buf_ptr, dst) } {
-        return;
-    };
-    if crate::pathrules::parcel_has_oem_vendor_descriptor(dst) {
-        // Invalidate target handle so the stock binder driver returns BR_FAILED_REPLY safely.
-        unsafe { write_u32_at(tr, 0, 0xFFFF_FFFF) };
-    }
-}
-
 /// `unlocked_ioctl` callback body.
 ///
 /// Signature: `long (*)(struct file *, unsigned int, unsigned long)` (assembly stub forwards `saved_x18`).

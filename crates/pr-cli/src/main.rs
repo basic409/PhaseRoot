@@ -901,14 +901,8 @@ pub(crate) fn sync_sve_kernel_ext(dir: &Path, session: &client::PhaseRootSession
     if let Err(e) = sve::publish_sve_ext(dir, flags) {
         eprintln!("warn: publish_sve_ext({flags}) failed: {e}");
     }
-    if let Err(rc) = session.set_sve_features(flags) {
-        if rc != -38 {
-            eprintln!("warn: set_sve_features(0x{flags:x}) rc={rc}");
-        }
-        return;
-    }
     let synced_path = dir.join("run").join("sve.synced.pids");
-    if enabled && cfg.pid_clock_isolation {
+    let feature_result = if enabled && cfg.pid_clock_isolation {
         let prev: Vec<u32> = std::fs::read_to_string(&synced_path)
             .ok()
             .map(|s| {
@@ -933,9 +927,25 @@ pub(crate) fn sync_sve_kernel_ext(dir: &Path, session: &client::PhaseRootSession
         }
         let body: String = next.iter().map(|p| format!("{p}\n")).collect();
         let _ = safe_fs::write_private_atomic(&synced_path, body.as_bytes());
+        // Enable the feature bits only after the protected-PID table is fully populated.
+        // On the first enable this removes the visible window in which the hooks were live
+        // while the table was still empty; later syncs already keep the old PIDs hidden
+        // until their replacements have been added (add-before-remove above).
+        session.set_sve_features(flags)
     } else {
-        let _ = session.clear_hidden_pids();
-        let _ = std::fs::remove_file(&synced_path);
+        // Disable the hooks first, then tear the table down, so no probe can observe
+        // feature-on/table-empty or a partially cleared table.
+        let result = session.set_sve_features(flags);
+        if result.is_ok() {
+            let _ = session.clear_hidden_pids();
+            let _ = std::fs::remove_file(&synced_path);
+        }
+        result
+    };
+    if let Err(rc) = feature_result {
+        if rc != -38 {
+            eprintln!("warn: set_sve_features(0x{flags:x}) rc={rc}");
+        }
     }
 }
 

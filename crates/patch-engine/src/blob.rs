@@ -649,6 +649,34 @@ pub struct HookElfOffsets {
     pub stub_pid_sched_aff: usize,
     /// `__orig_pid_sched_aff` offset (stock resume trampoline; 0 when absent).
     pub orig_pid_sched_aff: usize,
+    /// `__stub_find_task_by_vpid` offset (central pid->task lookup guard; 0 when absent).
+    pub stub_find_task_by_vpid: usize,
+    /// `__orig_find_task_by_vpid` offset (stock resume trampoline; 0 when absent).
+    pub orig_find_task_by_vpid: usize,
+    /// `__stub_pid_sched_getscheduler` offset (cross-PID sched_getscheduler consistency).
+    pub stub_pid_sched_getscheduler: usize,
+    /// `__orig_pid_sched_getscheduler` offset (stock resume trampoline).
+    pub orig_pid_sched_getscheduler: usize,
+    /// `__stub_pid_sched_getparam` offset (cross-PID sched_getparam consistency).
+    pub stub_pid_sched_getparam: usize,
+    /// `__orig_pid_sched_getparam` offset (stock resume trampoline).
+    pub orig_pid_sched_getparam: usize,
+    /// `__stub_pid_sched_rr` offset (cross-PID sched_rr_get_interval consistency).
+    pub stub_pid_sched_rr: usize,
+    /// `__orig_pid_sched_rr` offset (stock resume trampoline).
+    pub orig_pid_sched_rr: usize,
+    /// `__stub_pid_sched_getattr` offset (cross-PID sched_getattr consistency).
+    pub stub_pid_sched_getattr: usize,
+    /// `__orig_pid_sched_getattr` offset (stock resume trampoline).
+    pub orig_pid_sched_getattr: usize,
+    /// `__stub_pid_prlimit64` offset (cross-PID prlimit64 consistency).
+    pub stub_pid_prlimit64: usize,
+    /// `__orig_pid_prlimit64` offset (stock resume trampoline).
+    pub orig_pid_prlimit64: usize,
+    /// `__stub_pid_rt_sigqueueinfo` offset (cross-PID rt_sigqueueinfo consistency).
+    pub stub_pid_rt_sigqueueinfo: usize,
+    /// `__orig_pid_rt_sigqueueinfo` offset (stock resume trampoline).
+    pub orig_pid_rt_sigqueueinfo: usize,
     /// `__stub_init_module` offset (module blacklist hook; 0 when absent).
     pub stub_init_module: usize,
     /// `__orig_init_module` offset (stock resume trampoline; 0 when absent).
@@ -732,6 +760,20 @@ pub fn find_hook_symbols(elf_path: &Path) -> Result<HookElfOffsets, BlobError> {
     let mut orig_pid_getsid = None;
     let mut stub_pid_sched_aff = None;
     let mut orig_pid_sched_aff = None;
+    let mut stub_find_task_by_vpid = None;
+    let mut orig_find_task_by_vpid = None;
+    let mut stub_pid_sched_getscheduler = None;
+    let mut orig_pid_sched_getscheduler = None;
+    let mut stub_pid_sched_getparam = None;
+    let mut orig_pid_sched_getparam = None;
+    let mut stub_pid_sched_rr = None;
+    let mut orig_pid_sched_rr = None;
+    let mut stub_pid_sched_getattr = None;
+    let mut orig_pid_sched_getattr = None;
+    let mut stub_pid_prlimit64 = None;
+    let mut orig_pid_prlimit64 = None;
+    let mut stub_pid_rt_sigqueueinfo = None;
+    let mut orig_pid_rt_sigqueueinfo = None;
     let mut orig_slow_avc_audit = None;
     let mut stub_init_module = None;
     let mut orig_init_module = None;
@@ -792,6 +834,28 @@ pub fn find_hook_symbols(elf_path: &Path) -> Result<HookElfOffsets, BlobError> {
                             "__orig_pid_getsid" => orig_pid_getsid = Some(st_value),
                             "__stub_pid_sched_aff" => stub_pid_sched_aff = Some(st_value),
                             "__orig_pid_sched_aff" => orig_pid_sched_aff = Some(st_value),
+                            "__stub_find_task_by_vpid" => stub_find_task_by_vpid = Some(st_value),
+                            "__orig_find_task_by_vpid" => orig_find_task_by_vpid = Some(st_value),
+                            "__stub_pid_sched_getscheduler" => {
+                                stub_pid_sched_getscheduler = Some(st_value)
+                            }
+                            "__orig_pid_sched_getscheduler" => {
+                                orig_pid_sched_getscheduler = Some(st_value)
+                            }
+                            "__stub_pid_sched_getparam" => stub_pid_sched_getparam = Some(st_value),
+                            "__orig_pid_sched_getparam" => orig_pid_sched_getparam = Some(st_value),
+                            "__stub_pid_sched_rr" => stub_pid_sched_rr = Some(st_value),
+                            "__orig_pid_sched_rr" => orig_pid_sched_rr = Some(st_value),
+                            "__stub_pid_sched_getattr" => stub_pid_sched_getattr = Some(st_value),
+                            "__orig_pid_sched_getattr" => orig_pid_sched_getattr = Some(st_value),
+                            "__stub_pid_prlimit64" => stub_pid_prlimit64 = Some(st_value),
+                            "__orig_pid_prlimit64" => orig_pid_prlimit64 = Some(st_value),
+                            "__stub_pid_rt_sigqueueinfo" => {
+                                stub_pid_rt_sigqueueinfo = Some(st_value)
+                            }
+                            "__orig_pid_rt_sigqueueinfo" => {
+                                orig_pid_rt_sigqueueinfo = Some(st_value)
+                            }
                             "__stub_slow_avc_audit" => stub_slow_avc_audit = Some(st_value),
                             "__orig_slow_avc_audit" => orig_slow_avc_audit = Some(st_value),
                             "__stub_init_module" => stub_init_module = Some(st_value),
@@ -858,6 +922,20 @@ pub fn find_hook_symbols(elf_path: &Path) -> Result<HookElfOffsets, BlobError> {
         orig_pid_getsid: orig_pid_getsid.unwrap_or(0),
         stub_pid_sched_aff: stub_pid_sched_aff.unwrap_or(0),
         orig_pid_sched_aff: orig_pid_sched_aff.unwrap_or(0),
+        stub_find_task_by_vpid: stub_find_task_by_vpid.unwrap_or(0),
+        orig_find_task_by_vpid: orig_find_task_by_vpid.unwrap_or(0),
+        stub_pid_sched_getscheduler: stub_pid_sched_getscheduler.unwrap_or(0),
+        orig_pid_sched_getscheduler: orig_pid_sched_getscheduler.unwrap_or(0),
+        stub_pid_sched_getparam: stub_pid_sched_getparam.unwrap_or(0),
+        orig_pid_sched_getparam: orig_pid_sched_getparam.unwrap_or(0),
+        stub_pid_sched_rr: stub_pid_sched_rr.unwrap_or(0),
+        orig_pid_sched_rr: orig_pid_sched_rr.unwrap_or(0),
+        stub_pid_sched_getattr: stub_pid_sched_getattr.unwrap_or(0),
+        orig_pid_sched_getattr: orig_pid_sched_getattr.unwrap_or(0),
+        stub_pid_prlimit64: stub_pid_prlimit64.unwrap_or(0),
+        orig_pid_prlimit64: orig_pid_prlimit64.unwrap_or(0),
+        stub_pid_rt_sigqueueinfo: stub_pid_rt_sigqueueinfo.unwrap_or(0),
+        orig_pid_rt_sigqueueinfo: orig_pid_rt_sigqueueinfo.unwrap_or(0),
         stub_init_module: stub_init_module.unwrap_or(0),
         orig_init_module: orig_init_module.unwrap_or(0),
         stub_finit_module: stub_finit_module.unwrap_or(0),

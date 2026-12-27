@@ -21,8 +21,9 @@ PhaseRoot 的隐蔽策略不是全局隐藏，而是**按 UID 分档收敛**：�
 - 三张表独立维护：`shell`（uid 2000）可被授权 `su`，但可同时列入 `tree.deny`，使普通终端进程看不到模块配置；
 - `uid 0` 永不作为主体写入任何表（写命令返回 `-EINVAL`）；
 - 当 writable scratch 容量 ≥ 11,776 B 时，内核自动启用 Page 2 `SveUidExtTable`（主用户 `10000..=20239` 走 O(1) 原子位图，多用户/平台 UID 走 16+64 溢出槽，并附带 128 槽受保护 PID/TID 扩展表与 **4,096-bit** 原子布隆过滤器，与 Page 0 主表 53 槽合计 **181 槽**）；小 scratch 内核回退至 16 槽；
-- 受保护 PID/TID 变更经 `pid_lock` 串行化，用户态 `sync_sve_kernel_ext` 基于 `<state>/run/sve.synced.pids` 执行先增后删增量同步，避免刷新期间出现可见窗口；
-- 跨进程系统调用钩子覆盖 `clock_gettime`、`clock_getres`、`kill`、`tgkill`、`pidfd_open`、`getpgid`、`getsid`、`sched_getaffinity`（统一经 `rust_pid_check` 判定，同进程工作线程 TID 自豁免）；
+- 受保护 PID/TID 变更经 `pid_lock` 串行化，用户态 `sync_sve_kernel_ext` 基于 `<state>/run/sve.synced.pids` 执行先增后删增量同步，并且**先填表、后置位**：首次开启时先写入全部受保护 PID/TID，再一次性写入 `SVE_FEAT_PID_CLOCK` 特性位；关闭时先清特性位、再清表，避免“钩子已生效而表仍为空”的可见窗口；
+- 跨进程系统调用钩子覆盖 `clock_gettime`、`clock_getres`、`kill`、`tgkill`、`pidfd_open`、`getpgid`、`getsid`、`sched_getaffinity`、`sched_getscheduler`、`sched_getparam`、`sched_rr_get_interval`、`sched_getattr`、`prlimit64`、`rt_sigqueueinfo`，并新增中心化 `find_task_by_vpid` 钩子：对活跃 SVE 主体隐藏的 PID/TID 在任务查找层直接返回 `NULL`，使 `getpriority`/`setpriority`、`ioprio_*`、`process_vm_*`、`kcmp`、`ptrace`、`perf_event_open` 等所有走该查找路径的系统调用自然返回各自的“无此进程”errno（统一经 `rust_pid_check` 判定，同进程工作线程 TID 自豁免）；`rt_sigqueueinfo` 仅在信号号合法（1..64）时隐藏，非法信号保持原厂 `-EINVAL`；
+- 已退役 `binder_transaction` OEM 守卫钩子：该钩子即使特性默认关闭也会常驻 `.text`，是已被外部探针（PhaseProbe MK-10）证实的可检测指纹；`SVE_FEAT_OEM_BINDER` 位仅为旧配置兼容保留且不再生效；
 - `normalize_filename_into` 在 `dfd >= 0` 且（非 root 或可写打开）时解析相对路径，覆盖 root 可写 `openat(keystore_dirfd, basename)` 场景；`AT_FDCWD` 不做 `cwd` 解析。
 - 冷启动重放改为 16 KiB（32 × 512 B）流式解析，彻底消除 512 B / 64 UID 截断；
 - 每次变更均走 [ARCHITECTURE.md](ARCHITECTURE.md#8-主体两阶段提交与启动对账) 所述的两阶段提交与回执机制。

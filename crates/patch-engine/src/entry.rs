@@ -188,6 +188,48 @@ pub fn classify(insn: u32) -> Insn {
             mnemonic: "mov x29,sp",
         };
     }
+    // `mrs xN, sp_el0`: reads the current task pointer. Not PC-relative, no flags/memory
+    // side effects; safe to replay verbatim. Needed by `find_task_by_vpid`, whose prologue
+    // begins with `mrs x8, sp_el0; ldr x8, [x8, #imm]` on GKI 6.6.
+    if insn & 0xFFFF_FFE0 == 0xD538_4100 {
+        return Insn {
+            raw: insn,
+            replay: Replay::MustReplay,
+            mnemonic: "mrs xN,sp_el0",
+        };
+    }
+    // `ldr xN/wN, [xM, #imm]` (unsigned offset, integer): relocatable load. Replaying it in
+    // the stock trampoline yields the same value; it is rejected later if it reads x10.
+    if insn & 0xFFC0_0000 == 0xF940_0000 {
+        return Insn {
+            raw: insn,
+            replay: Replay::MustReplay,
+            mnemonic: "ldr xN,[xM,#imm]",
+        };
+    }
+    if insn & 0xFFC0_0000 == 0xB940_0000 {
+        return Insn {
+            raw: insn,
+            replay: Replay::MustReplay,
+            mnemonic: "ldr wN,[xM,#imm]",
+        };
+    }
+    // `mov xD, xM` / `mov wD, wM` (ORR with XZR/WZR, no shift): register copy, no PC-relative
+    // component. Kept for kernels whose `find_task_by_vpid` prologue starts with a register move.
+    if insn & 0xFFE0_FFE0 == 0xAA00_03E0 {
+        return Insn {
+            raw: insn,
+            replay: Replay::MustReplay,
+            mnemonic: "mov xD,xM",
+        };
+    }
+    if insn & 0xFFE0_FFE0 == 0x2A00_03E0 {
+        return Insn {
+            raw: insn,
+            replay: Replay::MustReplay,
+            mnemonic: "mov wD,wM",
+        };
+    }
 
     // PC-relative instructions: on trampoline return `x10` holds the resume address, so
     // these instructions would compute wrong targets from inside the trampoline.
@@ -516,7 +558,19 @@ pub fn reads_x10(insn: u32) -> bool {
     }
     // Single-register load/store (`ldr`/`str`): Rt = bits[4:0].
     if insn & 0x3A00_0000 == 0x3800_0000 || insn & 0x3A00_0000 == 0x3A00_0000 {
+        // Unsigned-offset loads also read their base register (Rn = bits[9:5]).
+        let reads_rt = (insn & 0x1F) == X10;
+        let unsigned_off_load =
+            insn & 0xFFC0_0000 == 0xF940_0000 || insn & 0xFFC0_0000 == 0xB940_0000;
+        return reads_rt || (unsigned_off_load && ((insn >> 5) & 0x1F) == X10);
+    }
+    // `mrs xN, sp_el0`: writes Rt.
+    if insn & 0xFFFF_FFE0 == 0xD538_4100 {
         return (insn & 0x1F) == X10;
+    }
+    // `mov xD/wD, xM/wM`: reads Rm (bits[20:16]) and writes Rd (bits[4:0]).
+    if insn & 0xFFE0_FFE0 == 0xAA00_03E0 || insn & 0xFFE0_FFE0 == 0x2A00_03E0 {
+        return (insn & 0x1F) == X10 || ((insn >> 16) & 0x1F) == X10;
     }
     false
 }
@@ -742,6 +796,49 @@ mod tests {
         assert_eq!(classify(0xD503_233F).replay, Replay::MustReplay); // paciasp
         assert_eq!(classify(0xD105_43FF).replay, Replay::MustReplay); // sub sp,sp,#0x150
         assert_eq!(classify(0xA9BF_7BFD).replay, Replay::MustReplay); // stp x29,x30,[sp,#-16]!
+    }
+
+    #[test]
+    fn classifies_non_pc_relative_lookup_prologue_forms() {
+        // GKI 6.6 `find_task_by_vpid` prologue: mrs x8, sp_el0 ; ldr x8, [x8, #imm].
+        let mrs = classify(0xD538_4108);
+        assert_eq!(mrs.replay, Replay::MustReplay);
+        assert_eq!(mrs.mnemonic, "mrs xN,sp_el0");
+        let ldr = classify(0xF943_4108);
+        assert_eq!(ldr.replay, Replay::MustReplay);
+        assert_eq!(ldr.mnemonic, "ldr xN,[xM,#imm]");
+        assert_eq!(classify(0xB940_0509).replay, Replay::MustReplay); // ldr w9,[x8,#4]
+        assert_eq!(classify(0xAA00_03E8).replay, Replay::MustReplay); // mov x8,x0
+        assert_eq!(classify(0x2A00_03E8).replay, Replay::MustReplay); // mov w8,w0
+                                                                      // Forms that read x10 must be caught by reads_x10 (x10 is rewritten to `adr x10,#8`).
+        assert!(reads_x10(0xD538_410A)); // mrs x10, sp_el0
+        assert!(reads_x10(0xF943_4148)); // ldr x8,[x10,#imm]
+        assert!(reads_x10(0xF943_410A)); // ldr x10,[x8,#imm]
+        assert!(reads_x10(0xAA0A_03E8)); // mov x8,x10
+        assert!(reads_x10(0xAA00_03EA)); // mov x10,x0
+        assert!(!reads_x10(0xD538_4108));
+        assert!(!reads_x10(0xF943_4108));
+        assert!(!reads_x10(0xAA08_03E0)); // mov x0,x8
+    }
+
+    #[test]
+    fn find_task_by_vpid_prologue_is_usable_at_entry() {
+        // Real-device (OnePlus 6.6.57-android15) first four instructions of find_task_by_vpid.
+        let mut buf = vec![0u8; 0x100];
+        emit(&mut buf, 0x20, 0xD538_4108); // mrs x8, sp_el0
+        emit(&mut buf, 0x24, 0xF943_4108); // ldr x8, [x8, #0x680]
+        emit(&mut buf, 0x28, 0xB400_0088); // cbz x8, ...
+        emit(&mut buf, 0x2c, 0xB940_0509); // ldr w9, [x8, #4]
+        match judge(&buf, 0x20, Some(Some(EMPTY_MCOUNT))) {
+            Verdict::Usable { patch_at, prologue } => {
+                assert_eq!(patch_at, 0x20);
+                assert_eq!(prologue[0].raw, 0xD538_4108);
+                assert_eq!(prologue[1].raw, 0xF943_4108);
+                assert_eq!(prologue[0].replay, Replay::MustReplay);
+                assert_eq!(prologue[1].replay, Replay::MustReplay);
+            }
+            Verdict::Rejected { why } => panic!("find_task_by_vpid must be hookable: {why}"),
+        }
     }
 
     #[test]

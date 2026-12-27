@@ -1738,6 +1738,172 @@ fn stub_pid_hooks_fast_miss_and_esrch_dispatch() {
 }
 
 #[test]
+fn stub_find_task_by_vpid_null_for_hidden_and_restores_arguments() {
+    let Some((mut blob, syms)) = load_stub_and_syms() else {
+        return;
+    };
+    let _orig_va = prepare_orig_trampoline(&mut blob, &syms, "__orig_find_task_by_vpid");
+    let rust_body = syms["rust_pid_check"];
+
+    // 1. pid 0/1 fast-miss: no Rust call, original lookup path resumes.
+    for pid in [0u64, 1u64] {
+        let mut cpu = Cpu::new(&blob);
+        cpu.x[0] = pid;
+        cpu.x[18] = 0x1818_AAAA;
+        cpu.x[30] = ORIG_X30;
+        cpu.pc = syms["__stub_find_task_by_vpid"];
+        let exit_pc = cpu
+            .step_until_exit(|_, target| panic!("pid={pid} must fast-miss, got call 0x{target:x}"));
+        assert_eq!(exit_pc, RESUME_PC);
+        assert_eq!(cpu.x[0], pid);
+    }
+
+    // 2. Hidden pid: rust_pid_check(nr, 0, 1) returns 1 -> stub returns NULL to the caller.
+    let mut cpu = Cpu::new(&blob);
+    cpu.x[0] = 8800;
+    cpu.x[18] = 0x1818_BBBB;
+    cpu.x[29] = STACK_TOP + 0x80;
+    cpu.x[30] = ORIG_X30;
+    cpu.pc = syms["__stub_find_task_by_vpid"];
+    let exit_pc = cpu.step_until_exit(|c, target| {
+        assert_eq!(target, rust_body);
+        assert_eq!(c.x[0] as u32, 8800);
+        assert_eq!(c.x[1], 0);
+        assert_eq!(c.x[2], 1);
+        c.x[0] = 1;
+    });
+    assert_eq!(exit_pc, ORIG_X30);
+    assert_eq!(cpu.x[0], 0);
+    assert_eq!(cpu.sp, STACK_TOP);
+    assert_eq!(cpu.x[18], 0x1818_BBBB);
+    assert_eq!(cpu.daif, 0);
+
+    // 3. Visible pid: rust_pid_check returns 0 -> original lookup runs with the original nr in x0.
+    let mut cpu = Cpu::new(&blob);
+    cpu.x[0] = 8800;
+    cpu.x[18] = 0x1818_CCCC;
+    cpu.x[29] = STACK_TOP + 0x80;
+    cpu.x[30] = ORIG_X30;
+    cpu.pc = syms["__stub_find_task_by_vpid"];
+    let exit_pc = cpu.step_until_exit(|c, target| {
+        assert_eq!(target, rust_body);
+        assert_eq!(c.x[0] as u32, 8800);
+        c.x[0] = 0;
+    });
+    assert_eq!(exit_pc, RESUME_PC);
+    assert_eq!(cpu.x[0], 8800);
+    assert_eq!(cpu.x[18], 0x1818_CCCC);
+    assert_eq!(cpu.daif, 0);
+}
+
+#[test]
+fn stub_sched_family_and_prlimit_report_esrch_for_hidden_pids() {
+    let Some((mut blob, syms)) = load_stub_and_syms() else {
+        return;
+    };
+    let rust_body = syms["rust_pid_check"];
+    for (stub_sym, orig_sym) in [
+        (
+            "__stub_pid_sched_getscheduler",
+            "__orig_pid_sched_getscheduler",
+        ),
+        ("__stub_pid_sched_getparam", "__orig_pid_sched_getparam"),
+        ("__stub_pid_sched_rr", "__orig_pid_sched_rr"),
+        ("__stub_pid_sched_getattr", "__orig_pid_sched_getattr"),
+        ("__stub_pid_prlimit64", "__orig_pid_prlimit64"),
+    ] {
+        let _orig_va = prepare_orig_trampoline(&mut blob, &syms, orig_sym);
+        let regs_va = MEM_BASE + 0x18500;
+        for pid in [0u64, 1u64, (-1i32) as u64] {
+            let mut cpu = Cpu::new(&blob);
+            cpu.wr64(regs_va, pid);
+            cpu.x[0] = regs_va;
+            cpu.x[30] = ORIG_X30;
+            cpu.pc = syms[stub_sym];
+            let exit_pc = cpu.step_until_exit(|_, target| {
+                panic!("{stub_sym} pid={pid} must fast-miss, got 0x{target:x}")
+            });
+            assert_eq!(exit_pc, RESUME_PC);
+        }
+        let mut cpu = Cpu::new(&blob);
+        cpu.wr64(regs_va, 8800);
+        cpu.x[0] = regs_va;
+        cpu.x[18] = 0x1818_5555;
+        cpu.x[29] = STACK_TOP + 0x80;
+        cpu.x[30] = ORIG_X30;
+        cpu.pc = syms[stub_sym];
+        let exit_pc = cpu.step_until_exit(|c, target| {
+            assert_eq!(target, rust_body);
+            assert_eq!(c.x[0] as u32, 8800);
+            assert_eq!(c.x[1], 0);
+            assert_eq!(c.x[2], (-3i64) as u64);
+            c.x[0] = (-3i64) as u64;
+        });
+        assert_eq!(exit_pc, ORIG_X30);
+        assert_eq!(cpu.x[0], (-3i64) as u64);
+        assert_eq!(cpu.sp, STACK_TOP);
+        assert_eq!(cpu.x[18], 0x1818_5555);
+        assert_eq!(cpu.daif, 0);
+    }
+}
+
+#[test]
+fn stub_rt_sigqueueinfo_keeps_invalid_signal_errno_and_hides_valid_signal() {
+    let Some((mut blob, syms)) = load_stub_and_syms() else {
+        return;
+    };
+    let _orig_va = prepare_orig_trampoline(&mut blob, &syms, "__orig_pid_rt_sigqueueinfo");
+    let rust_body = syms["rust_pid_check"];
+    let regs_va = MEM_BASE + 0x18500;
+    // Invalid signals (0, 65, negative) must pass through without hiding so stock returns -EINVAL.
+    for sig in [0u64, 65u64, (-1i32) as u64] {
+        let mut cpu = Cpu::new(&blob);
+        cpu.wr64(regs_va, 8800);
+        cpu.wr64(regs_va + 8, sig);
+        cpu.x[0] = regs_va;
+        cpu.x[30] = ORIG_X30;
+        cpu.pc = syms["__stub_pid_rt_sigqueueinfo"];
+        let exit_pc = cpu.step_until_exit(|_, target| {
+            panic!("sig={sig} must pass through, got call 0x{target:x}")
+        });
+        assert_eq!(exit_pc, RESUME_PC);
+    }
+    // Valid signal + hidden pid -> -ESRCH.
+    let mut cpu = Cpu::new(&blob);
+    cpu.wr64(regs_va, 8800);
+    cpu.wr64(regs_va + 8, 10);
+    cpu.x[0] = regs_va;
+    cpu.x[18] = 0x1818_6666;
+    cpu.x[29] = STACK_TOP + 0x80;
+    cpu.x[30] = ORIG_X30;
+    cpu.pc = syms["__stub_pid_rt_sigqueueinfo"];
+    let exit_pc = cpu.step_until_exit(|c, target| {
+        assert_eq!(target, rust_body);
+        assert_eq!(c.x[0] as u32, 8800);
+        assert_eq!(c.x[1], 0);
+        assert_eq!(c.x[2], (-3i64) as u64);
+        c.x[0] = (-3i64) as u64;
+    });
+    assert_eq!(exit_pc, ORIG_X30);
+    assert_eq!(cpu.x[0], (-3i64) as u64);
+    assert_eq!(cpu.sp, STACK_TOP);
+    assert_eq!(cpu.x[18], 0x1818_6666);
+    assert_eq!(cpu.daif, 0);
+    // Valid signal + visible pid -> original syscall resumes.
+    let mut cpu = Cpu::new(&blob);
+    cpu.wr64(regs_va, 8800);
+    cpu.wr64(regs_va + 8, 10);
+    cpu.x[0] = regs_va;
+    cpu.x[30] = ORIG_X30;
+    cpu.pc = syms["__stub_pid_rt_sigqueueinfo"];
+    let exit_pc = cpu.step_until_exit(|c, target| {
+        assert_eq!(target, rust_body);
+        c.x[0] = 0;
+    });
+    assert_eq!(exit_pc, RESUME_PC);
+}
+
+#[test]
 fn stub_filename_lookup_admits_metadata_vendor_helper() {
     let Some((mut blob, syms)) = load_stub_and_syms() else {
         return;
