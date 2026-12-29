@@ -8,6 +8,7 @@ import android.net.Uri
 import android.util.LruCache
 import android.view.MotionEvent
 import android.view.ViewGroup
+import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
@@ -20,18 +21,25 @@ import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -64,6 +72,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.net.URI
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -72,8 +81,52 @@ import org.json.JSONObject
 
 private const val WEBUI_HOST = "mui.kernelsu.org"
 private const val WEBUI_ORIGIN = "https://$WEBUI_HOST"
+private const val TAKR_HOST = "keybox.kowx712.cc"
 private const val WEBUI_CSP =
     "default-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob:; frame-src 'none'; object-src 'none'; connect-src 'self'; base-uri 'self'"
+
+private val TAKR_ALLOWED_CAPTCHA_HOSTS = setOf(
+    TAKR_HOST,
+    "challenges.cloudflare.com",
+    "www.google.com",
+    "www.gstatic.com",
+    "recaptcha.net",
+    "www.recaptcha.net",
+)
+
+internal fun isAllowedTakrPageUrl(url: String?): Boolean {
+    if (url.isNullOrBlank()) return false
+    return runCatching {
+        val parsed = URI(url.trim())
+        parsed.scheme.equals("https", ignoreCase = true) &&
+            parsed.userInfo.isNullOrEmpty() &&
+            parsed.host.equals(TAKR_HOST, ignoreCase = true) &&
+            (parsed.port == -1 || parsed.port == 443)
+    }.getOrDefault(false)
+}
+
+internal fun isAllowedTakrDownloadUrl(url: String?): Boolean {
+    if (!isAllowedTakrPageUrl(url)) return false
+    return runCatching {
+        val path = URI(url!!.trim()).path?.lowercase().orEmpty()
+        path.startsWith("/api/download/") ||
+            path.startsWith("/download/") ||
+            path.startsWith("/d/") ||
+            path.endsWith(".xml")
+    }.getOrDefault(false)
+}
+
+private fun isAllowedTakrNavHost(url: String?): Boolean {
+    if (url.isNullOrBlank()) return false
+    return runCatching {
+        val parsed = URI(url.trim())
+        val host = parsed.host?.lowercase() ?: return@runCatching false
+        parsed.scheme.equals("https", ignoreCase = true) &&
+            parsed.userInfo.isNullOrEmpty() &&
+            (parsed.port == -1 || parsed.port == 443) &&
+            host in TAKR_ALLOWED_CAPTCHA_HOSTS
+    }.getOrDefault(false)
+}
 
 internal object WebUiDisplayPolicy {
     const val SUPPORT_ZOOM = false
@@ -195,6 +248,7 @@ fun ModuleWebUiOverlay(
     var pendingFileCallback by remember { mutableStateOf<ValueCallback<Array<Uri>>?>(null) }
     var execApproved by remember(module.id) { mutableStateOf(false) }
     var pendingExecApproval by remember(module.id) { mutableStateOf<Pair<String, CompletableDeferred<Boolean>>?>(null) }
+    var pendingTakrPicker by remember(module.id) { mutableStateOf<Pair<String, (String?, String?) -> Unit>?>(null) }
     val execApprovalLock = remember(module.id) { kotlinx.coroutines.sync.Mutex() }
     val fileChooserLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument(),
@@ -378,6 +432,27 @@ fun ModuleWebUiOverlay(
                                                 .put("version", module.version)
                                                 .put("moduleDir", "/data/adb/phaseroot/modules/${module.id}")
                                                 .toString()
+
+                                            @JavascriptInterface
+                                            fun openTakrPicker(url: String, callback: String) {
+                                                if (!WEBUI_CALLBACK_RE.matches(callback)) return
+                                                post {
+                                                    if (!isTrustedWebUiUrlString(webView.url)) return@post
+                                                    if (!isAllowedTakrPageUrl(url)) {
+                                                        val js = "window[${JSONObject.quote(callback)}] && window[${JSONObject.quote(callback)}](\"\", \"blocked: untrusted picker url\");"
+                                                        evaluateJavascript(js, null)
+                                                        return@post
+                                                    }
+                                                    pendingTakrPicker = url to { dlUrl, err ->
+                                                        post {
+                                                            if (isTrustedWebUiUrlString(webView.url)) {
+                                                                val js = "window[${JSONObject.quote(callback)}] && window[${JSONObject.quote(callback)}](${JSONObject.quote(dlUrl ?: "")}, ${JSONObject.quote(err ?: "")});"
+                                                                evaluateJavascript(js, null)
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
                                         }
                                         addJavascriptInterface(bridge, "ksu")
                                         webChromeClient = object : WebChromeClient() {
@@ -496,6 +571,20 @@ fun ModuleWebUiOverlay(
                 }
             }
 
+    pendingTakrPicker?.let { (pickerUrl, onResult) ->
+        TakrPickerDialog(
+            initialUrl = pickerUrl,
+            onDownloadUrl = { dlUrl ->
+                pendingTakrPicker = null
+                onResult(dlUrl, null)
+            },
+            onCancel = {
+                pendingTakrPicker = null
+                onResult(null, "cancelled")
+            },
+        )
+    }
+
     pendingExecApproval?.let { (cmd, deferred) ->
         val preview = if (cmd.length > 240) cmd.take(240) + "…" else cmd
         AlertDialog(
@@ -528,6 +617,164 @@ fun ModuleWebUiOverlay(
 }
 
 private val ICON_PKG_RE = Regex("^[A-Za-z0-9_.]+$")
+
+/**
+ * Isolated sandbox WebView dialog for completing T.A.K.R. human verification inside the app.
+ * Deliberately exposes zero JavascriptInterface bridges (no window.ksu) and only captures
+ * temporary download URLs belonging to https://keybox.kowx712.cc/.
+ */
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+private fun TakrPickerDialog(
+    initialUrl: String,
+    onDownloadUrl: (String) -> Unit,
+    onCancel: () -> Unit,
+) {
+    val colors = PhaseRootThemeTokens.colors
+    val delivered = remember(initialUrl) { AtomicBoolean(false) }
+
+    fun deliverOnce(url: String) {
+        if (delivered.compareAndSet(false, true)) {
+            onDownloadUrl(url)
+        }
+    }
+
+    fun cancelOnce() {
+        if (delivered.compareAndSet(false, true)) {
+            onCancel()
+        }
+    }
+
+    Dialog(
+        onDismissRequest = { cancelOnce() },
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false,
+        ),
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth(0.96f)
+                .fillMaxHeight(0.88f),
+            shape = RoundedCornerShape(20.dp),
+            color = colors.surface1,
+        ) {
+            Column(modifier = Modifier.fillMaxSize()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "T.A.K.R. 下载验证",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = colors.textPrimary,
+                        )
+                        Text(
+                            text = "点击网页中的下载按钮，完成后自动校验并启用",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.textSecondary,
+                        )
+                    }
+                    TextButton(onClick = { cancelOnce() }) {
+                        Text("取消")
+                    }
+                }
+                HorizontalDivider(color = colors.divider)
+                AndroidView(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    factory = { ctx ->
+                        WebView(ctx).apply {
+                            layoutParams = ViewGroup.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                            )
+                            settings.javaScriptEnabled = true
+                            settings.domStorageEnabled = true
+                            settings.setSupportMultipleWindows(true)
+                            settings.javaScriptCanOpenWindowsAutomatically = true
+                            settings.allowFileAccess = false
+                            settings.allowContentAccess = false
+                            settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                            CookieManager.getInstance().setAcceptCookie(true)
+                            CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+
+                            setDownloadListener { dlUrl, _, _, _, _ ->
+                                if (isAllowedTakrDownloadUrl(dlUrl)) {
+                                    post { deliverOnce(dlUrl) }
+                                }
+                            }
+
+                            webViewClient = object : WebViewClient() {
+                                override fun shouldOverrideUrlLoading(
+                                    view: WebView?,
+                                    request: WebResourceRequest?,
+                                ): Boolean {
+                                    val target = request?.url?.toString() ?: return true
+                                    if (isAllowedTakrDownloadUrl(target)) {
+                                        post { deliverOnce(target) }
+                                        return true
+                                    }
+                                    return !isAllowedTakrNavHost(target)
+                                }
+                            }
+
+                            webChromeClient = object : WebChromeClient() {
+                                override fun onCreateWindow(
+                                    view: WebView?,
+                                    isDialog: Boolean,
+                                    isUserGesture: Boolean,
+                                    resultMsg: android.os.Message?,
+                                ): Boolean {
+                                    val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+                                    val child = WebView(ctx).apply {
+                                        settings.javaScriptEnabled = true
+                                        settings.allowFileAccess = false
+                                        settings.allowContentAccess = false
+                                        settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                                        setDownloadListener { dlUrl, _, _, _, _ ->
+                                            if (isAllowedTakrDownloadUrl(dlUrl)) {
+                                                post {
+                                                    deliverOnce(dlUrl)
+                                                    destroy()
+                                                }
+                                            }
+                                        }
+                                        webViewClient = object : WebViewClient() {
+                                            override fun shouldOverrideUrlLoading(
+                                                childView: WebView?,
+                                                request: WebResourceRequest?,
+                                            ): Boolean {
+                                                val target = request?.url?.toString() ?: return true
+                                                if (isAllowedTakrDownloadUrl(target)) {
+                                                    post {
+                                                        deliverOnce(target)
+                                                        childView?.destroy()
+                                                    }
+                                                }
+                                                return true
+                                            }
+                                        }
+                                    }
+                                    transport.webView = child
+                                    resultMsg.sendToTarget()
+                                    return true
+                                }
+                            }
+                            loadUrl(initialUrl)
+                        }
+                    },
+                    onRelease = { it.destroy() },
+                )
+            }
+        }
+    }
+}
 internal val WEBUI_CALLBACK_RE = Regex("^[A-Za-z0-9_$]{1,128}$")
 private val iconCache = LruCache<String, ByteArray>(128)
 

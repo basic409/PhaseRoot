@@ -71,4 +71,21 @@ class ModuleWebUiSecurityTest {
         assertFalse(WEBUI_CALLBACK_RE.matches("cb;alert(1)"))
         assertFalse(WEBUI_CALLBACK_RE.matches("cb\"test"))
     }
+
+    @Test
+    fun takrPickerUrlValidatorsEnforceExactHostAndDownloadPath() {
+        assertTrue(isAllowedTakrPageUrl("https://keybox.kowx712.cc/?id=84"))
+        assertTrue(isAllowedTakrPageUrl("https://keybox.kowx712.cc/"))
+        assertFalse(isAllowedTakrPageUrl("http://keybox.kowx712.cc/?id=84"))
+        assertFalse(isAllowedTakrPageUrl("https://keybox.kowx712.cc.evil.test/?id=84"))
+        assertFalse(isAllowedTakrPageUrl("https://keybox.kowx712.cc@evil.test/?id=84"))
+        assertFalse(isAllowedTakrPageUrl("https://keybox.kowx712.cc:8443/?id=84"))
+
+        assertTrue(isAllowedTakrDownloadUrl("https://keybox.kowx712.cc/api/download/tok123"))
+        assertTrue(isAllowedTakrDownloadUrl("https://keybox.kowx712.cc/download/tok123"))
+        assertTrue(isAllowedTakrDownloadUrl("https://keybox.kowx712.cc/d/tok123"))
+        assertTrue(isAllowedTakrDownloadUrl("https://keybox.kowx712.cc/files/keybox.xml"))
+        assertFalse(isAllowedTakrDownloadUrl("https://keybox.kowx712.cc/"))
+        assertFalse(isAllowedTakrDownloadUrl("https://evil.test/api/download/tok123"))
+    }
 }
