@@ -85,8 +85,9 @@ pub fn resolve_partition(base: &str, slot: &str) -> PathBuf {
         }
         for dir in &dirs {
             if let Ok(sub_entries) = fs::read_dir(dir) {
-                let mut subdirs: Vec<PathBuf> =
-                    sub_entries.filter_map(|e| e.ok().map(|x| x.path())).collect();
+                let mut subdirs: Vec<PathBuf> = sub_entries
+                    .filter_map(|e| e.ok().map(|x| x.path()))
+                    .collect();
                 subdirs.sort();
                 for sub in &subdirs {
                     let nested = sub.join("by-name").join(&target);
@@ -306,10 +307,7 @@ fn find_patch_config_in_boot_reader(
             f.read_exact(&mut compressed)
                 .map_err(|e| format!("read compressed kernel payload: {e}"))?;
             let plain = patch_engine::image::decompress(&compressed).map_err(|e| {
-                format!(
-                    "failed to decompress {} kernel payload: {e}",
-                    comp.as_str()
-                )
+                format!("failed to decompress {} kernel payload: {e}", comp.as_str())
             })?;
             Ok(patch_engine::find_patch_config(&plain).map(|(_, cfg)| cfg))
         }
@@ -1403,7 +1401,11 @@ fn validate_and_extract_magisk_backup(
 pub fn cmd_find_magisk_backup(args: &[String]) -> Result<(), String> {
     let sha1 = crate::take_opt(args, "--sha1").ok_or("find-magisk-backup needs --sha1 <40hex>")?;
     let out = crate::take_opt(args, "--out").ok_or("find-magisk-backup needs --out <path>")?;
-    let kind = parse_partition_kind(crate::take_opt(args, "--partition").as_deref().or(Some("init_boot")))?;
+    let kind = parse_partition_kind(
+        crate::take_opt(args, "--partition")
+            .as_deref()
+            .or(Some("init_boot")),
+    )?;
     let chown_uid = crate::take_opt(args, "--chown-uid").and_then(|s| s.parse::<u32>().ok());
     let cleaned = sha1.trim().to_ascii_lowercase();
     if cleaned.len() != 40 || !cleaned.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -1423,7 +1425,13 @@ pub fn cmd_find_magisk_backup(args: &[String]) -> Result<(), String> {
     let max_bytes = validate_block_target(kind, &resolve_partition(kind.base(), &active))
         .ok()
         .map(|(_, part_size)| part_size);
-    match validate_and_extract_magisk_backup(&candidate, kind, Path::new(&out), max_bytes, chown_uid)? {
+    match validate_and_extract_magisk_backup(
+        &candidate,
+        kind,
+        Path::new(&out),
+        max_bytes,
+        chown_uid,
+    )? {
         Some((bytes, sha256)) => {
             println!(
                 "{{\"found\":true,\"source\":\"{}\",\"out\":\"{}\",\"bytes\":{},\"sha256\":\"{}\"}}",
@@ -2776,9 +2784,11 @@ mod tests {
             ("init", b"MAGISKINIT"),
             (".backup/.magisk", b"KEEPVERITY=true\n"),
         ]));
-        let patched_init_gz =
-            patch_engine::image::compress(&patched_init_raw, patch_engine::image::Compression::Gzip)
-                .unwrap();
+        let patched_init_gz = patch_engine::image::compress(
+            &patched_init_raw,
+            patch_engine::image::Compression::Gzip,
+        )
+        .unwrap();
         let patched_init_path = dir.join("magisk_backup_patched.gz");
         fs::write(&patched_init_path, &patched_init_gz).unwrap();
         assert!(validate_and_extract_magisk_backup(

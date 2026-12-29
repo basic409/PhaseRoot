@@ -843,7 +843,8 @@ pub fn restore_ksu_boot(data: &[u8]) -> Result<(Vec<u8>, KsuRestoreReport), KsuR
     let out = if !restored_apatch && !ramdisk_emptied {
         if let Some(recompressed) = &new_ramdisk_buf {
             let ramdisk_slot = (img.header.ramdisk_size as usize).saturating_add(img.ramdisk_pad);
-            if recompressed.len() <= ramdisk_slot && img.ramdisk_start() + ramdisk_slot <= data.len()
+            if recompressed.len() <= ramdisk_slot
+                && img.ramdisk_start() + ramdisk_slot <= data.len()
             {
                 let mut out = data.to_vec();
                 out[12..16].copy_from_slice(&(recompressed.len() as u32).to_le_bytes());
@@ -1297,7 +1298,10 @@ mod tests {
             ("_stext", 0x10000),
             ("ksu_handle_execveat", 0x20000),
         ]);
-        assert_eq!(detect_ksu_gki_in_kallsyms(&gki), Some("ksu_handle_execveat"));
+        assert_eq!(
+            detect_ksu_gki_in_kallsyms(&gki),
+            Some("ksu_handle_execveat")
+        );
     }
 
     #[test]
