@@ -10,6 +10,7 @@ import com.phaseroot.manager.data.bridge.KeyDerivation
 import com.phaseroot.manager.data.model.AppPreferences
 import com.phaseroot.manager.data.model.BootPropStatus
 import com.phaseroot.manager.data.model.BridgeResult
+import com.phaseroot.manager.data.model.MigrationReport
 import com.phaseroot.manager.data.model.SveStatus
 import com.phaseroot.manager.data.model.ThemeMode
 import com.phaseroot.manager.data.repo.PhaseRootRepository
@@ -58,6 +59,9 @@ data class SettingsUiState(
     val restoreDone: Boolean = false,
     val restoreVerifiedSha: String? = null,
     val restorePartition: String? = null,
+    val migrationReport: MigrationReport? = null,
+    val isScanningMigration: Boolean = false,
+    val isCleaningMigration: Boolean = false,
 )
 
 class SettingsViewModel(
@@ -566,5 +570,75 @@ class SettingsViewModel(
                 _uiState.update { it.copy(snackbarMessage = err.message ?: "重启失败") }
             }
         }
+    }
+
+    fun scanMigrationManual() {
+        if (_uiState.value.isScanningMigration || _uiState.value.isCleaningMigration) return
+        _uiState.update { it.copy(isScanningMigration = true) }
+        viewModelScope.launch {
+            when (val res = repository.scanMigration()) {
+                is BridgeResult.Success -> {
+                    val report = res.data
+                    _uiState.update {
+                        if (report.detections.isNotEmpty()) {
+                            it.copy(isScanningMigration = false, migrationReport = report)
+                        } else {
+                            it.copy(isScanningMigration = false, snackbarMessage = "未检测到旧框架残留")
+                        }
+                    }
+                }
+                is BridgeResult.Error -> _uiState.update {
+                    it.copy(
+                        isScanningMigration = false,
+                        snackbarMessage = res.message.ifBlank { "扫描旧框架残留失败" },
+                    )
+                }
+            }
+        }
+    }
+
+    fun cleanMigrationManual() {
+        if (_uiState.value.isCleaningMigration) return
+        _uiState.update { it.copy(isCleaningMigration = true) }
+        viewModelScope.launch {
+            when (val res = repository.cleanMigration()) {
+                is BridgeResult.Success -> {
+                    val removed = res.data.removed.size
+                    val failed = res.data.failed.size
+                    val refused = res.data.refused.size
+                    if (res.data.isComplete) {
+                        _uiState.update {
+                            it.copy(
+                                isCleaningMigration = false,
+                                migrationReport = null,
+                                snackbarMessage = "已清理 $removed 项旧框架残留",
+                            )
+                        }
+                    } else {
+                        val refreshed = (repository.scanMigration() as? BridgeResult.Success)?.data
+                            ?.takeIf { it.detections.isNotEmpty() }
+                            ?: _uiState.value.migrationReport
+                        _uiState.update {
+                            it.copy(
+                                isCleaningMigration = false,
+                                migrationReport = refreshed,
+                                snackbarMessage = "部分清理：已移除 $removed 项，失败 $failed 项，拒绝 $refused 项",
+                            )
+                        }
+                    }
+                }
+                is BridgeResult.Error -> _uiState.update {
+                    it.copy(
+                        isCleaningMigration = false,
+                        snackbarMessage = res.message.ifBlank { "清理旧框架残留失败" },
+                    )
+                }
+            }
+        }
+    }
+
+    fun dismissMigrationManual() {
+        if (_uiState.value.isCleaningMigration) return
+        _uiState.update { it.copy(migrationReport = null) }
     }
 }

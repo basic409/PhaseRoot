@@ -25,6 +25,7 @@ data class MigrationEntry(
             "apatch" -> "APatch"
             "magisk" -> "Magisk"
             "zygisk" -> "Zygisk"
+            "foreign" -> "第三方框架"
             "shared" -> "共享模块目录"
             else -> owner
         }

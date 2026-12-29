@@ -19,7 +19,7 @@ pub const MARKER: &str = "migrate.state";
 
 /// `(name, owner, shared)`. Shared trees are used by more than one manager: removing them is still
 /// allowed, but the caller is told, because a module the user wants may live there.
-pub const CANDIDATES: [(&str, &str, bool); 23] = [
+pub const CANDIDATES: [(&str, &str, bool); 25] = [
     ("ksu", "kernelsu", false),
     ("ksud", "kernelsu", false),
     ("ksu-modules", "kernelsu", false),
@@ -33,26 +33,36 @@ pub const CANDIDATES: [(&str, &str, bool); 23] = [
     ("magisk", "magisk", false),
     ("magisk.db", "magisk", false),
     ("kitsune", "magisk", false),
+    ("zygisksu", "zygisk", false),
+    ("rezygisk", "zygisk", false),
+    ("neozygisk", "zygisk", false),
+    ("nyazygisk", "zygisk", false),
+    ("shamiko", "zygisk", false),
+    ("tricky_store", "foreign", false),
+    ("lspd", "foreign", false),
+    ("susfs4ksu", "foreign", false),
     ("modules", "shared", true),
     ("modules_update", "shared", true),
     ("post-fs-data.d", "shared", true),
     ("service.d", "shared", true),
-    ("zygisksu", "shared", true),
-    ("rezygisk", "shared", true),
-    ("tricky_store", "shared", true),
-    ("lspd", "shared", true),
-    ("shamiko", "shared", true),
-    ("susfs4ksu", "shared", true),
 ];
 
 /// System-level working directories left outside `/data/adb` by Zygisk/HMA/LSPosed/Riru forks.
 /// Each entry is `(parent_dir, name, owner, shared)`.
-pub const EXTRA_SYSTEM_CANDIDATES: [(&str, &str, &str, bool); 5] = [
-    ("/data/system", "nyazygisk", "zygisk", true),
-    ("/data/system", "hma", "shared", true),
-    ("/data/system", "hide_my_applist", "shared", true),
-    ("/data/misc", "lspd", "shared", true),
-    ("/data/misc", "riru", "shared", true),
+pub const EXTRA_SYSTEM_CANDIDATES: [(&str, &str, &str, bool); 13] = [
+    ("/data/system", "nyazygisk", "zygisk", false),
+    ("/data/system", "neozygisk", "zygisk", false),
+    ("/data/system", "rezygisk", "zygisk", false),
+    ("/data/system", "hma", "foreign", false),
+    ("/data/system", "hide_my_applist", "foreign", false),
+    ("/data/misc", "lspd", "foreign", false),
+    ("/data/misc", "riru", "zygisk", false),
+    ("/data", "magisk", "magisk", false),
+    ("/data/local/tmp", "ksud", "kernelsu", false),
+    ("/data/local/tmp", "magisk", "magisk", false),
+    ("/data/local/tmp", "magiskboot", "magisk", false),
+    ("/data/local/tmp", "kptools", "apatch", false),
+    ("/data/local/tmp", "apd", "apatch", false),
 ];
 
 /// A detection as reported to the manager.
@@ -601,5 +611,32 @@ mod tests {
         assert!(!nya.exists());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn kept_marker_reprompts_when_foreign_non_shared_residue_appears() {
+        let root = scratch("reprompt-nya");
+        record_answer(&root, "kept:ksu");
+        let ksu = Detection {
+            name: "ksu".into(),
+            path: "/data/adb/ksu".into(),
+            owner: "kernelsu".into(),
+            kind: "dir".into(),
+            bytes: 1,
+            entries: 1,
+            shared: false,
+        };
+        let nya = Detection {
+            name: "nyazygisk".into(),
+            path: "/data/system/nyazygisk".into(),
+            owner: "zygisk".into(),
+            kind: "dir".into(),
+            bytes: 1,
+            entries: 1,
+            shared: false,
+        };
+        assert!(asked_before_for(&root, std::slice::from_ref(&ksu)));
+        assert!(!asked_before_for(&root, &[ksu, nya]));
+        let _ = fs::remove_dir_all(&root);
     }
 }

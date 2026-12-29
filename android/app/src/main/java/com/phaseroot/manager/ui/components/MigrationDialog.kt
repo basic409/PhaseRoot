@@ -89,7 +89,7 @@ fun MigrationDialog(
                     .heightIn(max = 200.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                items(report.detections, key = { it.name }) { entry ->
+                items(report.detections, key = { it.path.ifBlank { it.name } }) { entry ->
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()

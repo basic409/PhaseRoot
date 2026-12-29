@@ -75,6 +75,7 @@ import com.phaseroot.manager.data.model.ThemeMode
 import com.phaseroot.manager.ui.components.AntCard
 import com.phaseroot.manager.ui.components.AntDivider
 import com.phaseroot.manager.ui.components.AppUpdateActionFooter
+import com.phaseroot.manager.ui.components.MigrationDialog
 import com.phaseroot.manager.ui.components.PhaseRootMark
 import com.phaseroot.manager.ui.components.PhaseRootSegmentedControl
 import com.phaseroot.manager.ui.components.ReleaseNotesPanel
@@ -464,6 +465,43 @@ fun SettingsScreen(
                                 Text("导出", style = MaterialTheme.typography.labelMedium)
                             }
                         }
+                        Spacer(modifier = Modifier.height(12.dp))
+                        HorizontalDivider(color = colors.outlineSubtle, thickness = 1.dp)
+                        Spacer(modifier = Modifier.height(12.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "清理旧框架残留",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = colors.textPrimary,
+                                )
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = "扫描并移除 /data/adb、/data/system、/data/misc 下残留目录",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.textSecondary,
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = viewModel::scanMigrationManual,
+                                enabled = !state.isScanningMigration && !state.isCleaningMigration,
+                                shape = RoundedCornerShape(14.dp),
+                                border = BorderStroke(1.dp, colors.outlineSubtle),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                                modifier = Modifier
+                                    .height(36.dp)
+                                    .pressScale(),
+                            ) {
+                                Text(
+                                    text = if (state.isScanningMigration) "扫描中…" else "扫描",
+                                    style = MaterialTheme.typography.labelMedium,
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -650,6 +688,15 @@ fun SettingsScreen(
             }
         }
         }
+    }
+
+    state.migrationReport?.let { report ->
+        MigrationDialog(
+            report = report,
+            isCleaning = state.isCleaningMigration,
+            onClean = viewModel::cleanMigrationManual,
+            onKeep = viewModel::dismissMigrationManual,
+        )
     }
 
     if (state.showRestoreSheet) {
