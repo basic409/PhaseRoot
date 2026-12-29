@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 package com.phaseroot.manager
 
+import android.content.Intent
 import android.graphics.Color as AndroidColor
+import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -86,6 +88,7 @@ import com.phaseroot.manager.ui.motion.LocalTabVisible
 import com.phaseroot.manager.ui.motion.MotionSpecs
 import com.phaseroot.manager.ui.motion.rememberEffectiveReducedMotion
 import com.phaseroot.manager.util.AppIconCache
+import com.phaseroot.manager.util.extractIncomingModuleZipUri
 import com.phaseroot.manager.ui.screens.home.HomeScreen
 import com.phaseroot.manager.ui.screens.home.HomeViewModel
 import com.phaseroot.manager.ui.screens.modules.ModuleWebUiOverlay
@@ -110,9 +113,26 @@ enum class PhaseRootTab(
 }
 
 class MainActivity : ComponentActivity() {
+    private var incomingZipSeq = 0L
+    private val incomingZipRequest = mutableStateOf<Pair<Long, Uri>?>(null)
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        val uri = extractIncomingModuleZipUri(intent) ?: return
+        incomingZipRequest.value = (++incomingZipSeq) to uri
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        if (savedInstanceState == null) {
+            handleIncomingIntent(intent)
+        }
 
         val container = (application as PhaseRootApp).container
 
@@ -143,7 +163,11 @@ class MainActivity : ComponentActivity() {
 
             CompositionLocalProvider(LocalReducedMotion provides effectiveReducedMotion) {
                 PhaseRootTheme(themeMode = prefs.themeMode) {
-                    PhaseRootRootShell(container = container)
+                    PhaseRootRootShell(
+                        container = container,
+                        incomingZipRequest = incomingZipRequest.value,
+                        onConsumeIncomingZip = { incomingZipRequest.value = null },
+                    )
                 }
             }
         }
@@ -151,7 +175,11 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun PhaseRootRootShell(container: AppContainer) {
+private fun PhaseRootRootShell(
+    container: AppContainer,
+    incomingZipRequest: Pair<Long, Uri>? = null,
+    onConsumeIncomingZip: () -> Unit = {},
+) {
     val factory = remember(container) {
         object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
@@ -186,6 +214,14 @@ private fun PhaseRootRootShell(container: AppContainer) {
 
     var selectedTabIndex by rememberSaveable { mutableIntStateOf(0) }
     var activeWebUiModule by remember { mutableStateOf<L0Module?>(null) }
+
+    LaunchedEffect(incomingZipRequest) {
+        val req = incomingZipRequest ?: return@LaunchedEffect
+        activeWebUiModule = null
+        selectedTabIndex = PhaseRootTab.MODULES.ordinal
+        modulesVm.previewZip(req.second)
+        onConsumeIncomingZip()
+    }
     val selectedTab = PhaseRootTab.entries[selectedTabIndex]
     val colors = PhaseRootThemeTokens.colors
     val reducedMotion = LocalReducedMotion.current

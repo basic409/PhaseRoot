@@ -87,7 +87,7 @@ class ModulesViewModel(
 
     private val app = context.applicationContext
     private val packageLibrary = ModulePackageLibrary(File(app.noBackupFilesDir, "module-packages"), app.cacheDir)
-    private var pendingZip: Uri? = null
+    private var pendingZipFile: File? = null
     private var refreshGeneration = 0L
     private var lastUpdateCheckAtMs = 0L
     private val _uiState = MutableStateFlow(ModulesUiState())
@@ -110,26 +110,46 @@ class ModulesViewModel(
         }
     }
 
+    private fun clearPendingZipFile() {
+        runCatching { pendingZipFile?.delete() }
+        pendingZipFile = null
+    }
+
+    override fun onCleared() {
+        clearPendingZipFile()
+        super.onCleared()
+    }
+
     fun previewZip(uri: Uri) = packageAction("无法读取 ZIP，请检查文件是否完整") {
-        val preview = withContext(Dispatchers.IO) { openZip(uri).use(packageLibrary::preview) }
-        pendingZip = uri
+        val (staged, preview) = withContext(Dispatchers.IO) {
+            val file = stageZipToCache(uri)
+            try {
+                val p = file.inputStream().use(packageLibrary::preview)
+                file to p
+            } catch (t: Throwable) {
+                runCatching { file.delete() }
+                throw t
+            }
+        }
+        clearPendingZipFile()
+        pendingZipFile = staged
         _uiState.update { it.copy(zipPreview = preview) }
     }
 
     fun savePreviewedZip() {
-        val uri = pendingZip ?: return
+        val file = pendingZipFile ?: return
         val preview = _uiState.value.zipPreview ?: return
         packageAction("无法保存模块包") {
             withContext(Dispatchers.IO) {
-                openZip(uri).use { input -> packageLibrary.save(input, preview.sha256) }
+                file.inputStream().use { input -> packageLibrary.save(input, preview.sha256) }
             }
-            pendingZip = null
+            clearPendingZipFile()
             _uiState.update { it.copy(zipPreview = null, snackbarMessage = "模块包已保存") }
         }
     }
 
     fun installPreviewedZip() {
-        val uri = pendingZip ?: return
+        val file = pendingZipFile ?: return
         val preview = _uiState.value.zipPreview ?: return
         packageAction("无法读取或解压模块包") {
             val result = withContext(Dispatchers.IO) {
@@ -140,7 +160,7 @@ class ModulesViewModel(
                         is BridgeResult.Success -> Unit
                     }
                 }
-                openZip(uri).use { packageLibrary.save(it, preview.sha256) }
+                file.inputStream().use { packageLibrary.save(it, preview.sha256) }
                 val installRes = installPackage(preview.sha256)
                 if (installRes is BridgeResult.Success && wasRunning) {
                     repository.runModule(preview.metadata.id)
@@ -148,7 +168,7 @@ class ModulesViewModel(
                 installRes
             }
             if (result is BridgeResult.Success) {
-                pendingZip = null
+                clearPendingZipFile()
                 _uiState.update { it.copy(zipPreview = null) }
             }
             showInstallationResult(result)
@@ -176,7 +196,7 @@ class ModulesViewModel(
 
     fun dismissZipPreview() {
         if (_uiState.value.isInspectingZip) return
-        pendingZip = null
+        clearPendingZipFile()
         _uiState.update { it.copy(zipPreview = null) }
     }
 
@@ -197,8 +217,36 @@ class ModulesViewModel(
         }
     }
 
-    private fun openZip(uri: Uri): InputStream = app.contentResolver.openInputStream(uri)
-        ?: throw IOException("无法打开所选文件")
+    private fun openZip(uri: Uri): InputStream =
+        if (uri.scheme.equals("file", ignoreCase = true)) {
+            File(uri.path ?: throw IOException("无法打开所选文件")).inputStream()
+        } else {
+            app.contentResolver.openInputStream(uri) ?: throw IOException("无法打开所选文件")
+        }
+
+    private fun stageZipToCache(uri: Uri): File {
+        val maxBytes = 32L * 1024L * 1024L
+        val target = File(app.cacheDir, "incoming_module_${System.nanoTime()}.zip")
+        try {
+            openZip(uri).use { input ->
+                target.outputStream().use { out ->
+                    val buf = ByteArray(16 * 1024)
+                    var total = 0L
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        total += n
+                        require(total <= maxBytes) { "支持最大 32 MiB 的 ZIP 文件" }
+                        out.write(buf, 0, n)
+                    }
+                }
+            }
+            return target
+        } catch (t: Throwable) {
+            runCatching { target.delete() }
+            throw t
+        }
+    }
 
     private fun showPackageError(message: String) {
         _uiState.update {
