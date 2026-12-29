@@ -24,6 +24,7 @@ data class MigrationEntry(
             "kernelsu" -> "KernelSU"
             "apatch" -> "APatch"
             "magisk" -> "Magisk"
+            "zygisk" -> "Zygisk"
             "shared" -> "共享模块目录"
             else -> owner
         }

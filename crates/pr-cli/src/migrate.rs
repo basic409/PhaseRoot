@@ -45,6 +45,16 @@ pub const CANDIDATES: [(&str, &str, bool); 23] = [
     ("susfs4ksu", "shared", true),
 ];
 
+/// System-level working directories left outside `/data/adb` by Zygisk/HMA/LSPosed/Riru forks.
+/// Each entry is `(parent_dir, name, owner, shared)`.
+pub const EXTRA_SYSTEM_CANDIDATES: [(&str, &str, &str, bool); 5] = [
+    ("/data/system", "nyazygisk", "zygisk", true),
+    ("/data/system", "hma", "shared", true),
+    ("/data/system", "hide_my_applist", "shared", true),
+    ("/data/misc", "lspd", "shared", true),
+    ("/data/misc", "riru", "shared", true),
+];
+
 /// A detection as reported to the manager.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Detection {
@@ -145,37 +155,58 @@ fn measure(path: &Path) -> (u64, usize) {
     (bytes, entries)
 }
 
-/// Everything the previous owner left under `root`.
+/// Everything the previous owner left under `root` (and allowlisted system dirs when `root == DEFAULT_ROOT`).
 pub fn scan(root: &Path) -> Result<Vec<Detection>, String> {
+    let extras: &[(&str, &str, &str, bool)] = if root == Path::new(DEFAULT_ROOT) {
+        &EXTRA_SYSTEM_CANDIDATES
+    } else {
+        &[]
+    };
+    scan_with_extras(root, extras)
+}
+
+/// Scans `root` plus explicit allowlisted `(parent_dir, name, owner, shared)` locations.
+pub fn scan_with_extras(
+    root: &Path,
+    extras: &[(&str, &str, &str, bool)],
+) -> Result<Vec<Detection>, String> {
     let mut out = Vec::new();
     for (name, owner, shared) in CANDIDATES {
         let path = root.join(name);
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        let kind = if meta.file_type().is_symlink() {
-            "symlink"
-        } else if meta.is_dir() {
-            "dir"
-        } else {
-            "file"
-        };
-        let (bytes, entries) = if kind == "symlink" {
-            (0, 1)
-        } else {
-            measure(&path)
-        };
-        out.push(Detection {
-            name: name.to_string(),
-            path: path.display().to_string(),
-            owner: owner.to_string(),
-            kind: kind.to_string(),
-            bytes,
-            entries,
-            shared,
-        });
+        push_detection(&mut out, &path, name, owner, shared);
+    }
+    for &(parent_str, name, owner, shared) in extras {
+        let path = Path::new(parent_str).join(name);
+        push_detection(&mut out, &path, name, owner, shared);
     }
     Ok(out)
+}
+
+fn push_detection(out: &mut Vec<Detection>, path: &Path, name: &str, owner: &str, shared: bool) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    let kind = if meta.file_type().is_symlink() {
+        "symlink"
+    } else if meta.is_dir() {
+        "dir"
+    } else {
+        "file"
+    };
+    let (bytes, entries) = if kind == "symlink" {
+        (0, 1)
+    } else {
+        measure(path)
+    };
+    out.push(Detection {
+        name: name.to_string(),
+        path: path.display().to_string(),
+        owner: owner.to_string(),
+        kind: kind.to_string(),
+        bytes,
+        entries,
+        shared,
+    });
 }
 
 /// What `clean` did, per path.
@@ -238,23 +269,41 @@ pub fn clean(root: &Path, yes: bool) -> Result<CleanOutcome, String> {
 }
 
 pub fn clean_with(root: &Path, opts: CleanOptions) -> Result<CleanOutcome, String> {
+    let extras: &[(&str, &str, &str, bool)] = if root == Path::new(DEFAULT_ROOT) {
+        &EXTRA_SYSTEM_CANDIDATES
+    } else {
+        &[]
+    };
+    clean_with_extras(root, opts, extras)
+}
+
+pub fn clean_with_extras(
+    root: &Path,
+    opts: CleanOptions,
+    extras: &[(&str, &str, &str, bool)],
+) -> Result<CleanOutcome, String> {
     if !opts.yes {
         return Err("migrate clean needs --yes: the previous owner's files are removed only after the question is answered".into());
     }
     let mut outcome = CleanOutcome::default();
-    for detection in scan(root)? {
+    for detection in scan_with_extras(root, extras)? {
         if opts.skip_shared && detection.shared {
             continue;
         }
         let path = PathBuf::from(&detection.path);
-        if !removable(root, &path) {
+        let parent = extras
+            .iter()
+            .find(|&&(p, name, _, _)| name == detection.name && Path::new(p).join(name) == path)
+            .map(|&(p, _, _, _)| Path::new(p))
+            .unwrap_or(root);
+        if !removable(parent, &path) {
             outcome.refused.push((
                 detection.path.clone(),
                 "outside the scanned root, our own state, or a symlink".into(),
             ));
             continue;
         }
-        match crate::safe_fs::remove_entry_beneath_dirfd(root, &detection.name) {
+        match crate::safe_fs::remove_entry_beneath_dirfd(parent, &detection.name) {
             Ok(()) => outcome.removed.push(detection.path),
             Err(e) => outcome.failed.push((detection.path, e)),
         }
@@ -516,5 +565,41 @@ mod tests {
             parsed_clean["refused"][0]["reason"],
             "reason\"with\\quote\n"
         );
+    }
+
+    #[test]
+    fn scans_and_cleans_extra_system_leftovers_safely() {
+        let base = scratch("extras");
+        let adb_root = base.join("adb");
+        let sys_root = base.join("system");
+        fs::create_dir_all(&adb_root).unwrap();
+        let nya = sys_root.join("nyazygisk");
+        fs::create_dir_all(&nya).unwrap();
+        fs::write(nya.join("state"), b"1").unwrap();
+
+        let sys_str = sys_root.to_string_lossy().into_owned();
+        let extras = [(sys_str.as_str(), "nyazygisk", "zygisk", true)];
+
+        let found = scan_with_extras(&adb_root, &extras).expect("scan extras");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "nyazygisk");
+        assert_eq!(found[0].owner, "zygisk");
+        assert_eq!(PathBuf::from(&found[0].path), nya);
+
+        let outcome = clean_with_extras(
+            &adb_root,
+            CleanOptions {
+                yes: true,
+                skip_shared: false,
+            },
+            &extras,
+        )
+        .expect("clean extras");
+        assert_eq!(outcome.removed, vec![nya.display().to_string()]);
+        assert!(outcome.refused.is_empty());
+        assert!(outcome.failed.is_empty());
+        assert!(!nya.exists());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
