@@ -1964,6 +1964,25 @@ class DirectKernelBridgeClient(
         )
     }
 
+    private fun parseBootPropStatusJson(
+        stdout: String,
+    ): com.phaseroot.manager.data.model.BootPropStatus? {
+        val line = stdout.lineSequence().map { it.trim() }
+            .lastOrNull { it.startsWith("{") && it.contains("\"hardened\"") }
+            ?: return null
+        return runCatching {
+            val o = JSONObject(line)
+            com.phaseroot.manager.data.model.BootPropStatus(
+                persisted = o.optBoolean("persisted", false),
+                hardened = o.optBoolean("hardened", false),
+                flashLocked = o.optString("flash_locked", ""),
+                verifiedBootState = o.optString("verifiedbootstate", ""),
+                vbmetaState = o.optString("vbmeta_state", ""),
+                verityMode = o.optString("veritymode", ""),
+            )
+        }.getOrNull()
+    }
+
     override suspend fun propStatus(): BridgeResult<com.phaseroot.manager.data.model.BootPropStatus> =
         withContext(prctlDispatcher) {
             val completed = when (val outcome = launchPrctlWithKey("prop", "status", "--state", storageDir.absolutePath)) {
@@ -1971,25 +1990,12 @@ class DirectKernelBridgeClient(
                 is PolicyCliOutcome.NotStarted -> return@withContext BridgeResult.Error("ENOTSTARTED", outcome.reason)
                 is PolicyCliOutcome.Unknown -> return@withContext BridgeResult.Error("EIO", outcome.reason)
             }
-            val line = completed.stdout.lineSequence().map { it.trim() }
-                .lastOrNull { it.startsWith("{") && it.contains("\"hardened\"") }
-            if (completed.rc != 0 || line == null) {
+            if (completed.rc != 0) {
                 return@withContext BridgeResult.Error("EIO", completed.stderr.ifBlank { "属性状态查询失败 (rc=${completed.rc})" })
             }
-            runCatching {
-                val o = JSONObject(line)
-                com.phaseroot.manager.data.model.BootPropStatus(
-                    persisted = o.optBoolean("persisted", false),
-                    hardened = o.optBoolean("hardened", false),
-                    flashLocked = o.optString("flash_locked", ""),
-                    verifiedBootState = o.optString("verifiedbootstate", ""),
-                    vbmetaState = o.optString("vbmeta_state", ""),
-                    verityMode = o.optString("veritymode", ""),
-                )
-            }.fold(
-                onSuccess = { BridgeResult.Success(it) },
-                onFailure = { BridgeResult.Error("EPARSE", it.message ?: "属性状态解析失败") },
-            )
+            parseBootPropStatusJson(completed.stdout)?.let {
+                BridgeResult.Success(it)
+            } ?: BridgeResult.Error("EPARSE", "属性状态解析失败")
         }
 
     override suspend fun propHarden(enable: Boolean): BridgeResult<com.phaseroot.manager.data.model.BootPropStatus> =
@@ -2007,7 +2013,7 @@ class DirectKernelBridgeClient(
             if (completed.rc != 0) {
                 return@withContext BridgeResult.Error("EIO", completed.stderr.ifBlank { "属性隐匿操作失败 (rc=${completed.rc})" })
             }
-            propStatus()
+            parseBootPropStatusJson(completed.stdout)?.let { BridgeResult.Success(it) } ?: propStatus()
         }
 
     override suspend fun propApplyPersisted(): BridgeResult<com.phaseroot.manager.data.model.BootPropStatus> =
@@ -2022,7 +2028,7 @@ class DirectKernelBridgeClient(
             if (completed.rc != 0) {
                 return@withContext BridgeResult.Error("EIO", completed.stderr.ifBlank { "属性持久化对齐失败 (rc=${completed.rc})" })
             }
-            propStatus()
+            parseBootPropStatusJson(completed.stdout)?.let { BridgeResult.Success(it) } ?: propStatus()
         }
 
     override suspend fun listInstalledAppsElevated(

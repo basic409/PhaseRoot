@@ -2784,7 +2784,17 @@ fn cmd_prop(args: &[String]) -> CmdResult {
                     return Ok(());
                 }
                 let n = prop::apply_conf(area, conf)?;
-                println!("{{\"applied\":{n},\"file\":\"{path}\"}}");
+                let st = prop::evaluate_bootloader_status(area);
+                println!(
+                    "{{\"applied\":{n},\"file\":\"{}\",\"persisted\":{},\"hardened\":{},\"flash_locked\":\"{}\",\"verifiedbootstate\":\"{}\",\"vbmeta_state\":\"{}\",\"veritymode\":\"{}\"}}",
+                    policy::json_escape(&path),
+                    state_dir(args).join("boot-props.conf").is_file(),
+                    st.hardened,
+                    policy::json_escape(&st.flash_locked),
+                    policy::json_escape(&st.verifiedbootstate),
+                    policy::json_escape(&st.vbmeta_state),
+                    policy::json_escape(&st.veritymode)
+                );
                 Ok(())
             }
             "harden" => {
@@ -2828,7 +2838,15 @@ fn cmd_prop(args: &[String]) -> CmdResult {
                     std::fs::remove_file(&conf)
                         .map_err(|e| format!("remove {}: {e}", conf.display()))?;
                 }
-                println!("{{\"persisted\":false,\"hardened\":false}}");
+                let st = prop::evaluate_bootloader_status(area);
+                println!(
+                    "{{\"persisted\":false,\"hardened\":{},\"flash_locked\":\"{}\",\"verifiedbootstate\":\"{}\",\"vbmeta_state\":\"{}\",\"veritymode\":\"{}\"}}",
+                    st.hardened,
+                    policy::json_escape(&st.flash_locked),
+                    policy::json_escape(&st.verifiedbootstate),
+                    policy::json_escape(&st.vbmeta_state),
+                    policy::json_escape(&st.veritymode)
+                );
                 Ok(())
             }
             other => Err(format!("unknown prop subcommand: {other}")),

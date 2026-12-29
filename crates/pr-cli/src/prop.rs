@@ -11,14 +11,22 @@
 //! 3. Write the value length back into the high byte, inline short values, and reject overly long values (never touch the long area);
 //! 4. Leave the `prop_area` header and area serial untouched so structural scans see no area modification.
 
+#[cfg(not(unix))]
+use std::fs::File;
 use std::fs::OpenOptions;
-use std::io::{Seek, SeekFrom, Write};
-use std::path::Path;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 
 /// Inline value buffer size in `prop_info` (Bionic: `PROP_VALUE_MAX` = 92).
 const INLINE_VALUE_MAX: usize = 92;
 /// Fixed header length of `prop_info`: serial(4) + value(92).
 const PROP_INFO_HEAD: usize = 4 + INLINE_VALUE_MAX;
+/// Bionic `prop_area` header length (128 bytes: `bytes_used_`, `serial_`, `magic_`, `version_`, `reserved_[28]`).
+const PROP_AREA_HEADER_LEN: usize = 128;
+/// Bionic `prop_area` magic (`"PROP"` little-endian).
+const PROP_AREA_MAGIC: u32 = 0x504F_5250;
+/// Extra slack read past `bytes_used_` to cover inline padding around the final `prop_info`.
+const PROP_AREA_ACTIVE_SLACK: usize = 256;
 
 /// Validates a `prop_info` header at `serial_at` and returns its inline value length.
 ///
@@ -38,7 +46,7 @@ fn valid_prop_info_header(bytes: &[u8], serial_at: usize) -> Option<usize> {
     let len = (serial >> 24) as usize;
     let dirty = serial & 1;
     let seq = serial & 0x00FF_FFFE;
-    if len > INLINE_VALUE_MAX || dirty != 0 || seq > 0x1000 {
+    if len > INLINE_VALUE_MAX || dirty != 0 || seq > 0x1_0000 {
         return None;
     }
     let value_at = serial_at + 4;
@@ -122,10 +130,23 @@ pub fn patch_area_bytes(
 }
 
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || hay.len() < needle.len() {
+    let nlen = needle.len();
+    if nlen == 0 || hay.len() < nlen {
         return None;
     }
-    hay.windows(needle.len()).position(|w| w == needle)
+    let first = needle[0];
+    let last = needle[nlen - 1];
+    let limit = hay.len() - nlen;
+    let mut i = 0usize;
+    while i <= limit {
+        let rel = hay[i..=limit].iter().position(|&b| b == first)?;
+        let pos = i + rel;
+        if hay[pos + nlen - 1] == last && &hay[pos..pos + nlen] == needle {
+            return Some(pos);
+        }
+        i = pos + 1;
+    }
+    None
 }
 
 pub const BOOTLOADER_HARDEN_PROPS: [(&str, &str); 15] = [
@@ -255,103 +276,166 @@ fn mmap_write_ranges(path: &Path, buf: &[u8], ranges: &[(usize, usize)]) -> std:
     Ok(true)
 }
 
-/// Modifies a single property by scanning all area files under `/dev/__properties__` and writing back matches.
-pub fn set_prop(area_dir: &Path, name: &str, value: &str) -> Result<usize, String> {
-    #[cfg(unix)]
-    use std::io::Read as _;
-    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(area_dir)
+fn list_area_files(area_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(area_dir)
         .map_err(|e| format!("read_dir {}: {e}", area_dir.display()))?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .map(|n| n.contains("object_r"))
-                .unwrap_or(false)
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.contains("object_r"))
+                && e.file_type().is_ok_and(|ft| !ft.is_dir())
         })
+        .map(|e| e.path())
         .collect();
     files.sort();
-    let mut changed = 0usize;
-    let mut opened_ok = 0usize;
-    let mut first_open_err: Option<String> = None;
-    for path in files {
-        let mut buf = Vec::new();
-        #[cfg(unix)]
-        let read_ok = match open_noatime(&path, false) {
-            Ok(mut rf) => {
-                opened_ok += 1;
-                rf.read_to_end(&mut buf).is_ok()
-            }
-            Err(e) => {
-                if first_open_err.is_none() {
-                    first_open_err = Some(format!("open {}: {e}", path.display()));
-                }
-                false
-            }
-        };
-        #[cfg(not(unix))]
-        let read_ok = match std::fs::read(&path) {
-            Ok(bytes) => {
-                opened_ok += 1;
-                buf = bytes;
-                true
-            }
-            Err(e) => {
-                if first_open_err.is_none() {
-                    first_open_err = Some(format!("open {}: {e}", path.display()));
-                }
-                false
-            }
-        };
-        if !read_ok {
-            continue;
+    Ok(files)
+}
+
+fn read_area_active_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
+    #[cfg(unix)]
+    let mut rf = open_noatime(path, false)?;
+    #[cfg(not(unix))]
+    let mut rf = File::open(path)?;
+
+    let mut hdr = [0u8; PROP_AREA_HEADER_LEN];
+    let mut read_hdr = 0usize;
+    while read_hdr < PROP_AREA_HEADER_LEN {
+        let n = rf.read(&mut hdr[read_hdr..])?;
+        if n == 0 {
+            break;
         }
-        if let Ok(ranges) = patch_area_bytes(&mut buf, name, value) {
-            #[cfg(unix)]
-            let wrote = match mmap_write_ranges(&path, &buf, &ranges) {
-                Ok(true) => true,
-                _ => {
-                    use std::os::unix::io::AsRawFd;
-                    let Ok(mut f) = OpenOptions::new().read(true).write(true).open(&path) else {
-                        continue;
-                    };
-                    let times = capture_fd_times(f.as_raw_fd());
-                    let mut ok = false;
-                    for &(start, end) in &ranges {
-                        if f.seek(SeekFrom::Start(start as u64)).is_ok()
-                            && f.write_all(&buf[start..end]).is_ok()
-                        {
-                            ok = true;
-                        }
-                    }
-                    restore_fd_times(f.as_raw_fd(), times);
-                    ok
-                }
-            };
-            #[cfg(not(unix))]
-            let wrote = {
+        read_hdr += n;
+    }
+    if read_hdr == PROP_AREA_HEADER_LEN
+        && u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) == PROP_AREA_MAGIC
+    {
+        let bytes_used = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+        if bytes_used == 0 {
+            return Ok(hdr.to_vec());
+        }
+        let want = bytes_used.saturating_add(PROP_AREA_ACTIVE_SLACK);
+        let mut buf = Vec::with_capacity(PROP_AREA_HEADER_LEN.saturating_add(want));
+        buf.extend_from_slice(&hdr);
+        rf.take(want as u64).read_to_end(&mut buf)?;
+        Ok(buf)
+    } else {
+        let mut buf = Vec::with_capacity(read_hdr.saturating_add(4096));
+        buf.extend_from_slice(&hdr[..read_hdr]);
+        rf.read_to_end(&mut buf)?;
+        Ok(buf)
+    }
+}
+
+fn write_patched_ranges(path: &Path, buf: &[u8], ranges: &[(usize, usize)]) -> bool {
+    #[cfg(unix)]
+    {
+        match mmap_write_ranges(path, buf, ranges) {
+            Ok(true) => true,
+            _ => {
+                use std::os::unix::io::AsRawFd;
+                let Ok(mut f) = OpenOptions::new().read(true).write(true).open(path) else {
+                    return false;
+                };
+                let times = capture_fd_times(f.as_raw_fd());
                 let mut ok = false;
-                if let Ok(mut f) = OpenOptions::new().read(true).write(true).open(&path) {
-                    for &(start, end) in &ranges {
-                        if f.seek(SeekFrom::Start(start as u64)).is_ok()
-                            && f.write_all(&buf[start..end]).is_ok()
-                        {
-                            ok = true;
-                        }
+                for &(start, end) in ranges {
+                    if f.seek(SeekFrom::Start(start as u64)).is_ok()
+                        && f.write_all(&buf[start..end]).is_ok()
+                    {
+                        ok = true;
                     }
                 }
+                restore_fd_times(f.as_raw_fd(), times);
                 ok
-            };
-            if wrote {
-                changed += 1;
             }
         }
     }
-    if changed == 0 && opened_ok == 0 {
+    #[cfg(not(unix))]
+    {
+        let mut ok = false;
+        if let Ok(mut f) = OpenOptions::new().read(true).write(true).open(path) {
+            for &(start, end) in ranges {
+                if f.seek(SeekFrom::Start(start as u64)).is_ok()
+                    && f.write_all(&buf[start..end]).is_ok()
+                {
+                    ok = true;
+                }
+            }
+        }
+        ok
+    }
+}
+
+/// Updates multiple properties in a **single pass** over `/dev/__properties__`, reading only the
+/// active `bytes_used_` prefix of each Bionic `prop_area` file and preserving all zero-trace invariants.
+pub fn set_props_batch(area_dir: &Path, props: &[(&str, &str)]) -> Result<Vec<usize>, String> {
+    let mut hits = vec![0usize; props.len()];
+    if props.is_empty() {
+        return Ok(hits);
+    }
+    for &(_, value) in props {
+        if value.len() > INLINE_VALUE_MAX {
+            return Err(format!(
+                "value too long: {} > {INLINE_VALUE_MAX}",
+                value.len()
+            ));
+        }
+        if value.as_bytes().contains(&0) {
+            return Err("value contains NUL".into());
+        }
+    }
+    let files = list_area_files(area_dir)?;
+    let mut opened_ok = 0usize;
+    let mut first_open_err: Option<String> = None;
+    for path in files {
+        let mut buf = match read_area_active_bytes(&path) {
+            Ok(b) => {
+                opened_ok += 1;
+                b
+            }
+            Err(e) => {
+                if first_open_err.is_none() {
+                    first_open_err = Some(format!("open {}: {e}", path.display()));
+                }
+                continue;
+            }
+        };
+        if buf.len() < PROP_INFO_HEAD {
+            continue;
+        }
+        if buf.len() == PROP_AREA_HEADER_LEN
+            && u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]) == PROP_AREA_MAGIC
+            && u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) == 0
+        {
+            continue;
+        }
+        let mut file_ranges: Vec<(usize, usize)> = Vec::new();
+        let mut matched_indices: Vec<usize> = Vec::new();
+        for (idx, &(name, value)) in props.iter().enumerate() {
+            if let Ok(r) = patch_area_bytes(&mut buf, name, value) {
+                file_ranges.extend(r);
+                matched_indices.push(idx);
+            }
+        }
+        if !file_ranges.is_empty() && write_patched_ranges(&path, &buf, &file_ranges) {
+            for idx in matched_indices {
+                hits[idx] += 1;
+            }
+        }
+    }
+    if opened_ok == 0 && hits.iter().all(|&h| h == 0) {
         return Err(first_open_err.unwrap_or_else(|| {
             format!("no property area files writable in {}", area_dir.display())
         }));
     }
-    Ok(changed)
+    Ok(hits)
+}
+
+/// Modifies a single property by scanning `/dev/__properties__` in one pass and writing back matches.
+pub fn set_prop(area_dir: &Path, name: &str, value: &str) -> Result<usize, String> {
+    let hits = set_props_batch(area_dir, &[(name, value)])?;
+    Ok(hits.first().copied().unwrap_or(0))
 }
 
 /// Clears a single property's inline value and length in place (resetprop --delete equivalent).
@@ -359,56 +443,73 @@ pub fn unset_prop(area_dir: &Path, name: &str) -> Result<usize, String> {
     set_prop(area_dir, name, "")
 }
 
-/// Reads a single inline property value directly from `/dev/__properties__`.
-pub fn read_prop_from_area(area_dir: &Path, name: &str) -> Option<String> {
-    #[cfg(unix)]
-    use std::io::Read as _;
-    let entries = std::fs::read_dir(area_dir).ok()?;
-    let mut needle = name.as_bytes().to_vec();
-    needle.push(0);
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.contains("object_r"))
+/// Reads multiple inline property values in a **single pass** over `/dev/__properties__`.
+pub fn read_props_batch(area_dir: &Path, names: &[&str]) -> Vec<Option<String>> {
+    let mut results = vec![None; names.len()];
+    if names.is_empty() {
+        return results;
+    }
+    let Ok(files) = list_area_files(area_dir) else {
+        return results;
+    };
+    let needles: Vec<Vec<u8>> = names
+        .iter()
+        .map(|n| {
+            let mut v = Vec::with_capacity(n.len() + 1);
+            v.extend_from_slice(n.as_bytes());
+            v.push(0);
+            v
+        })
+        .collect();
+    let mut remaining = names.len();
+    for path in files {
+        if remaining == 0 {
+            break;
+        }
+        let Ok(buf) = read_area_active_bytes(&path) else {
+            continue;
+        };
+        if buf.len() < PROP_INFO_HEAD {
+            continue;
+        }
+        if buf.len() == PROP_AREA_HEADER_LEN
+            && u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]) == PROP_AREA_MAGIC
+            && u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) == 0
         {
             continue;
         }
-        #[cfg(unix)]
-        let buf = {
-            let mut bytes = Vec::new();
-            if let Ok(mut rf) = open_noatime(&path, false) {
-                if rf.read_to_end(&mut bytes).is_err() {
+        for (idx, needle) in needles.iter().enumerate() {
+            if results[idx].is_some() {
+                continue;
+            }
+            let mut from = 0usize;
+            while let Some(rel) = find(&buf[from..], needle) {
+                let name_at = from + rel;
+                if name_at < PROP_INFO_HEAD {
+                    from = name_at + 1;
                     continue;
                 }
-            } else if let Ok(b) = std::fs::read(&path) {
-                bytes = b;
-            } else {
-                continue;
-            }
-            bytes
-        };
-        #[cfg(not(unix))]
-        let Ok(buf) = std::fs::read(&path) else {
-            continue;
-        };
-        let mut from = 0usize;
-        while let Some(rel) = find(&buf[from..], &needle) {
-            let name_at = from + rel;
-            if name_at < PROP_INFO_HEAD {
+                let serial_at = name_at - PROP_INFO_HEAD;
+                if let Some(len) = valid_prop_info_header(&buf, serial_at) {
+                    let val_bytes = &buf[serial_at + 4..serial_at + 4 + len];
+                    results[idx] = Some(String::from_utf8_lossy(val_bytes).into_owned());
+                    remaining -= 1;
+                    break;
+                }
                 from = name_at + 1;
-                continue;
             }
-            let serial_at = name_at - PROP_INFO_HEAD;
-            if let Some(len) = valid_prop_info_header(&buf, serial_at) {
-                let val_bytes = &buf[serial_at + 4..serial_at + 4 + len];
-                return Some(String::from_utf8_lossy(val_bytes).into_owned());
-            }
-            from = name_at + 1;
         }
     }
-    None
+    results
+}
+
+/// Reads a single inline property value directly from `/dev/__properties__`.
+#[allow(dead_code)]
+pub fn read_prop_from_area(area_dir: &Path, name: &str) -> Option<String> {
+    read_props_batch(area_dir, &[name])
+        .into_iter()
+        .next()
+        .flatten()
 }
 
 /// Verified read-back status of all bootloader hardening properties.
@@ -422,24 +523,31 @@ pub struct BootloaderStatus {
 }
 
 /// Evaluates whether bootloader hardening is genuinely active by reading back all
-/// `BOOTLOADER_HARDEN_PROPS` from `area_dir`.
+/// `BOOTLOADER_HARDEN_PROPS` from `area_dir` in a single pass.
 ///
 /// At least one of the 3 core properties (`flash.locked`, `verifiedbootstate`, `vbmeta.device_state`)
 /// must exist and every property present in the area must match its target value.
 pub fn evaluate_bootloader_status(area_dir: &Path) -> BootloaderStatus {
-    let flash_locked = read_prop_from_area(area_dir, "ro.boot.flash.locked").unwrap_or_default();
-    let verifiedbootstate =
-        read_prop_from_area(area_dir, "ro.boot.verifiedbootstate").unwrap_or_default();
-    let vbmeta_state =
-        read_prop_from_area(area_dir, "ro.boot.vbmeta.device_state").unwrap_or_default();
-    let veritymode = read_prop_from_area(area_dir, "ro.boot.veritymode").unwrap_or_default();
+    let prop_names: Vec<&str> = BOOTLOADER_HARDEN_PROPS.iter().map(|&(n, _)| n).collect();
+    let vals = read_props_batch(area_dir, &prop_names);
+    let get_val = |target: &str| -> String {
+        BOOTLOADER_HARDEN_PROPS
+            .iter()
+            .position(|&(n, _)| n == target)
+            .and_then(|i| vals[i].clone())
+            .unwrap_or_default()
+    };
+    let flash_locked = get_val("ro.boot.flash.locked");
+    let verifiedbootstate = get_val("ro.boot.verifiedbootstate");
+    let vbmeta_state = get_val("ro.boot.vbmeta.device_state");
+    let veritymode = get_val("ro.boot.veritymode");
 
     let core_present =
         !flash_locked.is_empty() || !verifiedbootstate.is_empty() || !vbmeta_state.is_empty();
     let mut hardened = core_present;
     if hardened {
-        for (name, expected) in BOOTLOADER_HARDEN_PROPS {
-            if let Some(actual) = read_prop_from_area(area_dir, name) {
+        for (i, &(_, expected)) in BOOTLOADER_HARDEN_PROPS.iter().enumerate() {
+            if let Some(actual) = vals[i].as_deref() {
                 if actual != expected {
                     hardened = false;
                     break;
@@ -457,24 +565,21 @@ pub fn evaluate_bootloader_status(area_dir: &Path) -> BootloaderStatus {
     }
 }
 
-/// Hardens unlocked bootloader properties in-place and optionally persists them to `boot-props.conf`.
+/// Hardens unlocked bootloader properties in-place (single pass) and optionally persists them to `boot-props.conf`.
 pub fn harden_bootloader(
     area_dir: &Path,
     conf_path: Option<&Path>,
 ) -> Result<(usize, usize), String> {
+    let hits = set_props_batch(area_dir, &BOOTLOADER_HARDEN_PROPS)?;
     let mut applied = 0usize;
     let mut skipped = 0usize;
     let mut lines = String::from("# PhaseRoot zero-trace bootloader property hardening\n");
-    for (name, value) in BOOTLOADER_HARDEN_PROPS {
-        match set_prop(area_dir, name, value) {
-            Ok(n) if n > 0 => {
-                applied += 1;
-                lines.push_str(&format!("{name}={value}\n"));
-            }
-            Ok(_) => {
-                skipped += 1;
-            }
-            Err(e) => return Err(format!("{name}: {e}")),
+    for (idx, &(name, value)) in BOOTLOADER_HARDEN_PROPS.iter().enumerate() {
+        if hits[idx] > 0 {
+            applied += 1;
+            lines.push_str(&format!("{name}={value}\n"));
+        } else {
+            skipped += 1;
         }
     }
     if let Some(path) = conf_path {
@@ -487,17 +592,14 @@ pub fn harden_bootloader(
     Ok((applied, skipped))
 }
 
-/// Applies a `name=value` configuration file and returns the number of entries applied.
+/// Applies a `name=value` configuration file in a single pass and returns the number of entries applied.
 pub fn apply_conf(area_dir: &Path, conf: &Path) -> Result<usize, String> {
-    // The file is optional: a device that needs no property corrections is not a failed boot stage.
-    // Reporting it as a failure made every healthy boot log end in "props: failed", which is the kind
-    // of permanent noise that hides a real failure later.
     let raw = match std::fs::read_to_string(conf) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
         Err(e) => return Err(format!("read {}: {e}", conf.display())),
     };
-    let mut applied = 0usize;
+    let mut pairs: Vec<(&str, &str)> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
     for (i, line) in raw.lines().enumerate() {
         let line = line.trim();
@@ -508,15 +610,19 @@ pub fn apply_conf(area_dir: &Path, conf: &Path) -> Result<usize, String> {
             errors.push(format!("line {}: missing '='", i + 1));
             continue;
         };
-        match set_prop(area_dir, name.trim(), value.trim()) {
-            Ok(n) if n > 0 => applied += 1,
-            Ok(_) => {
-                eprintln!(
-                    "prop: {}: not found in the property area, skipping",
-                    name.trim()
-                );
-            }
-            Err(e) => errors.push(format!("{name}: {e}")),
+        pairs.push((name.trim(), value.trim()));
+    }
+    let hits = if pairs.is_empty() {
+        Vec::new()
+    } else {
+        set_props_batch(area_dir, &pairs)?
+    };
+    let mut applied = 0usize;
+    for (idx, &(name, _)) in pairs.iter().enumerate() {
+        if hits[idx] > 0 {
+            applied += 1;
+        } else {
+            eprintln!("prop: {name}: not found in the property area, skipping");
         }
     }
     if !errors.is_empty() {
@@ -833,6 +939,84 @@ mod tests {
             super::read_prop_from_area(&dir, "ro.boot.flash.locked").as_deref(),
             Some("1")
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prop_area_header_bounds_active_read_and_patches_in_place() {
+        let dir = std::env::temp_dir().join(format!("pr-prop-bionic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let area_path = dir.join("u_object_r_bootloader_prop_s0");
+        let mut area = vec![0u8; 128 * 1024];
+        let e1 = fixture("ro.boot.verifiedbootstate", "orange");
+        let e2 = fixture("ro.boot.flash.locked", "0");
+        let bytes_used = (e1.len() + e2.len()) as u32;
+        area[0..4].copy_from_slice(&bytes_used.to_le_bytes());
+        area[4..8].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes()); // area serial must remain untouched
+        area[8..12].copy_from_slice(&super::PROP_AREA_MAGIC.to_le_bytes());
+        let off1 = super::PROP_AREA_HEADER_LEN;
+        area[off1..off1 + e1.len()].copy_from_slice(&e1);
+        let off2 = off1 + e1.len();
+        area[off2..off2 + e2.len()].copy_from_slice(&e2);
+        std::fs::write(&area_path, &area).unwrap();
+
+        // Also add an empty Bionic prop_area (`bytes_used = 0`).
+        let mut empty_area = vec![0u8; 128 * 1024];
+        empty_area[8..12].copy_from_slice(&super::PROP_AREA_MAGIC.to_le_bytes());
+        std::fs::write(dir.join("u_object_r_empty_prop_s0"), &empty_area).unwrap();
+
+        let (applied, _skipped) = super::harden_bootloader(&dir, None).unwrap();
+        assert_eq!(applied, 2);
+
+        let st = super::evaluate_bootloader_status(&dir);
+        assert!(st.hardened);
+        assert_eq!(st.verifiedbootstate, "green");
+        assert_eq!(st.flash_locked, "1");
+
+        let after = std::fs::read(&area_path).unwrap();
+        assert_eq!(after.len(), 128 * 1024);
+        assert_eq!(&after[0..12], &area[0..12]);
+        let seq1 = u32::from_le_bytes([
+            after[off1],
+            after[off1 + 1],
+            after[off1 + 2],
+            after[off1 + 3],
+        ]) & 0x00FF_FFFE;
+        assert_eq!(seq1, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch_harden_and_status_scale_across_hundreds_of_areas() {
+        let dir = std::env::temp_dir().join(format!("pr-prop-scale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        for i in 0..300 {
+            let mut area = vec![0u8; 128 * 1024];
+            area[8..12].copy_from_slice(&super::PROP_AREA_MAGIC.to_le_bytes());
+            if i == 250 {
+                let e = fixture("ro.boot.verifiedbootstate", "orange");
+                area[0..4].copy_from_slice(&(e.len() as u32).to_le_bytes());
+                area[super::PROP_AREA_HEADER_LEN..super::PROP_AREA_HEADER_LEN + e.len()]
+                    .copy_from_slice(&e);
+            } else if i == 299 {
+                let e = fixture("ro.boot.flash.locked", "0");
+                area[0..4].copy_from_slice(&(e.len() as u32).to_le_bytes());
+                area[super::PROP_AREA_HEADER_LEN..super::PROP_AREA_HEADER_LEN + e.len()]
+                    .copy_from_slice(&e);
+            }
+            std::fs::write(dir.join(format!("u_object_r_area_{i:03}_prop_s0")), &area).unwrap();
+        }
+
+        let (applied, _skipped) = super::harden_bootloader(&dir, None).unwrap();
+        assert_eq!(applied, 2);
+        let st = super::evaluate_bootloader_status(&dir);
+        assert!(st.hardened);
+        assert_eq!(st.verifiedbootstate, "green");
+        assert_eq!(st.flash_locked, "1");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
