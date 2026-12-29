@@ -42,12 +42,13 @@ enum class BootInspectState {
     UNKNOWN,
 }
 
-/** Explicit state of KernelSU `init_boot` inspection; check failures must block writing. */
+/** Explicit state of KernelSU / Magisk `init_boot` inspection; check failures must block writing. */
 enum class InitBootCheckState {
     NOT_APPLICABLE,
     UNCHECKED,
     CLEAN,
     KSU_PATCHED,
+    MAGISK_PATCHED,
     CHECK_FAILED,
 }
 
@@ -81,6 +82,8 @@ data class BootSlotInfo(
     val initBootCheckState: InitBootCheckState = if (hasInitBoot) InitBootCheckState.UNCHECKED else InitBootCheckState.NOT_APPLICABLE,
     val initBootCheckError: String? = null,
     val initBootKsuStockSha1: String = "",
+    val initBootForeignManager: String = "",
+    val bootForeignKernel: String = "",
     val installedStubFp: String = "",
     val bundledStubFp: String = "",
     val installedPayloadVersion: Int? = null,
@@ -90,10 +93,12 @@ data class BootSlotInfo(
     val bootPartitionName: String get() = "boot$slotSuffix"
     val initBootPartitionName: String get() = "init_boot$slotSuffix"
     val initBootChecked: Boolean get() = initBootCheckState != InitBootCheckState.UNCHECKED
-    val initBootKsuPatched: Boolean get() = initBootCheckState == InitBootCheckState.KSU_PATCHED
+    val initBootKsuPatched: Boolean
+        get() = initBootCheckState == InitBootCheckState.KSU_PATCHED ||
+            initBootCheckState == InitBootCheckState.MAGISK_PATCHED
     val isFlashBlockedByCheck: Boolean
         get() = bootInspectState == BootInspectState.UNKNOWN ||
-            (hasInitBoot && initBootCheckState !in setOf(InitBootCheckState.CLEAN, InitBootCheckState.KSU_PATCHED))
+            (hasInitBoot && initBootCheckState !in setOf(InitBootCheckState.CLEAN, InitBootCheckState.KSU_PATCHED, InitBootCheckState.MAGISK_PATCHED))
     val updateState: KernelUpdateState
         get() = when {
             bootInspectState == BootInspectState.UNKNOWN -> KernelUpdateState.UNKNOWN
@@ -145,6 +150,14 @@ data class UninstallStageEvent(
     val error: String? = null,
 )
 
+internal data class ForeignRamdiskInspect(
+    val patched: Boolean,
+    val manager: String,
+    val stockSha1: String,
+    val foreignKernel: String = "none",
+    val ksuGkiSymbol: String = "",
+)
+
 /** Injectable privileged-command seam so JVM tests can deterministically fault-inject timeouts and flash failures. */
 internal interface DirectCommandExecutor {
     fun runSuProbe(path: String, timeoutSeconds: Long = 5L): Boolean
@@ -156,6 +169,8 @@ internal interface DirectCommandExecutor {
         timeoutSeconds: Long = 90L,
     ): Triple<Int, String, String>
     fun inspectKsuBoot(file: File): Pair<Boolean, String>?
+    fun inspectForeignRamdisk(file: File): ForeignRamdiskInspect? =
+        inspectKsuBoot(file)?.let { ForeignRamdiskInspect(it.first, if (it.first) "kernelsu" else "none", it.second) }
     fun restoreKsuBoot(inputFile: File, outFile: File): Boolean
     fun unpatchBoot(
         inputFile: File,
@@ -206,8 +221,13 @@ class BootDirectFlasher internal constructor(
             "/product/bin/su",
             "/vendor/bin/su",
             "/sbin/su",
+            "/debug_ramdisk/su",
             "/data/adb/ksu/bin/su",
+            "/data/adb/sukisu/bin/su",
+            "/data/adb/ksun/bin/su",
+            "/data/adb/rksu/bin/su",
             "/data/adb/ap/bin/su",
+            "/data/adb/magisk/su",
             "su",
         )
 
@@ -270,6 +290,7 @@ class BootDirectFlasher internal constructor(
                 bootInspectError = inspectError ?: if (bootInspectState == BootInspectState.UNKNOWN) "无法识别当前 boot 分区状态" else null,
                 initBootCheckState = initialInitState,
                 initBootCheckError = null,
+                bootForeignKernel = json.str("foreign_kernel").trim(),
                 installedStubFp = json.str("stub_fp").trim(),
                 bundledStubFp = bundledStubFp,
                 installedPayloadVersion = json.intOrNull("payload_version")?.takeIf { it > 0 },
@@ -334,12 +355,18 @@ class BootDirectFlasher internal constructor(
     }
 
     internal fun detectExternalSu(): DirectRootChannel.ExternalSu? {
+        val sukisuPresent = File("/data/adb/sukisu").exists()
+        val ksunPresent = File("/data/adb/ksun").exists()
         val ksuPresent = File("/data/adb/ksu").exists()
-        val apPresent = File("/data/adb/ap").exists()
+        val apPresent = File("/data/adb/ap").exists() || File("/data/adb/folkpatch").exists()
+        val kitsunePresent = File("/data/adb/kitsune").exists()
         val magiskPresent = File("/data/adb/magisk").exists()
         val label = when {
+            sukisuPresent -> "SukiSU"
+            ksunPresent -> "KernelSU-Next"
             ksuPresent -> "KernelSU"
             apPresent -> "APatch"
+            kitsunePresent -> "Kitsune Mask"
             magiskPresent -> "Magisk"
             else -> "Root su"
         }
@@ -412,16 +439,22 @@ class BootDirectFlasher internal constructor(
                         initBootCheckError = "无法读取 ${info.initBootPartitionName}（权限不足或读取超时）",
                     )
                 } else {
-                    val ksu = executor.inspectKsuBoot(initFile)
-                    if (ksu == null) {
+                    val foreign = executor.inspectForeignRamdisk(initFile)
+                    if (foreign == null) {
                         info = info.copy(
                             initBootCheckState = InitBootCheckState.CHECK_FAILED,
                             initBootCheckError = "${info.initBootPartitionName} 镜像解析失败或检测超时",
                         )
                     } else {
+                        val state = when {
+                            !foreign.patched -> InitBootCheckState.CLEAN
+                            foreign.manager == "magisk" -> InitBootCheckState.MAGISK_PATCHED
+                            else -> InitBootCheckState.KSU_PATCHED
+                        }
                         info = info.copy(
-                            initBootCheckState = if (ksu.first) InitBootCheckState.KSU_PATCHED else InitBootCheckState.CLEAN,
-                            initBootKsuStockSha1 = ksu.second,
+                            initBootCheckState = state,
+                            initBootKsuStockSha1 = foreign.stockSha1,
+                            initBootForeignManager = if (foreign.patched) foreign.manager else "",
                             initBootCheckError = null,
                         )
                     }
@@ -482,8 +515,8 @@ class BootDirectFlasher internal constructor(
         if (info.bootInspectState == BootInspectState.UNKNOWN) {
             return "无法确认 ${info.bootPartitionName} 当前状态，已阻止刷写：${info.bootInspectError ?: "分区检测失败"}"
         }
-        if (info.hasInitBoot && info.initBootCheckState !in setOf(InitBootCheckState.CLEAN, InitBootCheckState.KSU_PATCHED)) {
-            return "${info.initBootPartitionName} 检测失败，已阻止刷写以防止 KernelSU 残留：${info.initBootCheckError ?: "状态未知"}"
+        if (info.hasInitBoot && info.initBootCheckState !in setOf(InitBootCheckState.CLEAN, InitBootCheckState.KSU_PATCHED, InitBootCheckState.MAGISK_PATCHED)) {
+            return "${info.initBootPartitionName} 检测失败，已阻止刷写以防止旧 Root 残留：${info.initBootCheckError ?: "状态未知"}"
         }
         return null
     }
@@ -658,13 +691,94 @@ class BootDirectFlasher internal constructor(
             )
         )
 
+        // Handle KernelSU GKI built-in kernel, APatch / KernelPatch, and KernelSU / Magisk ramdisks
+        // patched directly inside boot.img.
+        var patchInputBoot: File = inputBoot
+        var bootForeignRestoredMsg: String? = null
+        val bootForeign = executor.inspectForeignRamdisk(inputBoot)
+        if (bootForeign?.foreignKernel == "kernelsu-gki") {
+            val sym = bootForeign.ksuGkiSymbol.ifBlank { "built-in" }
+            val msg = "检测到 ${info.bootPartitionName} 为 KernelSU / SukiSU GKI 内置内核（$sym），无法直接叠加修补；请点击「选择本地原厂 boot.img」提供官方原厂镜像后再执行刷入。"
+            emit(
+                DirectFlashStageEvent(
+                    stepIndex = 3, totalSteps = 7, stageTitle = "需要原厂 boot.img（KSU GKI）",
+                    logLine = msg,
+                    error = msg,
+                )
+            )
+            return@flow
+        }
+        val isApatchKernel = bootForeign?.foreignKernel == "apatch"
+        if (bootForeign?.patched == true || isApatchKernel) {
+            val cleanedBoot = File(workDir, "ksu_cleaned_${info.bootPartitionName}.img")
+            if (cleanedBoot.exists()) cleanedBoot.delete()
+            var restoredFromBackup = false
+            if (isApatchKernel) {
+                val (arc, aout, _) = runBootPrctl(
+                    channel,
+                    "find-apatch-backup",
+                    "--out", cleanedBoot.absolutePath,
+                    "--chown-uid", uidProvider().toString(),
+                )
+                if (arc == 0 && cleanedBoot.isFile && cleanedBoot.length() > 4096L) {
+                    val aj = parseLastJsonObject(aout)
+                    if (aj?.get("found") == true) {
+                        restoredFromBackup = true
+                        bootForeignRestoredMsg = "已从 APatch 原厂备份还原 ${info.bootPartitionName}"
+                    }
+                }
+            }
+            val sha1 = bootForeign.stockSha1.trim()
+            if (!restoredFromBackup && !isApatchKernel && bootForeign.manager == "magisk" && sha1.length == 40) {
+                val (brc, bout, _) = runBootPrctl(
+                    channel,
+                    "find-magisk-backup",
+                    "--sha1", sha1,
+                    "--partition", "boot",
+                    "--out", cleanedBoot.absolutePath,
+                    "--chown-uid", uidProvider().toString(),
+                )
+                if (brc == 0 && cleanedBoot.isFile && cleanedBoot.length() > 4096L) {
+                    val bj = parseLastJsonObject(bout)
+                    if (bj?.get("found") == true) {
+                        restoredFromBackup = true
+                        bootForeignRestoredMsg = "已从 Magisk 原厂备份还原 ${info.bootPartitionName}"
+                    }
+                }
+            }
+            if (!restoredFromBackup) {
+                if (!executor.restoreKsuBoot(inputBoot, cleanedBoot)) {
+                    val mgrLabel = when {
+                        isApatchKernel -> "APatch"
+                        bootForeign.manager == "magisk" -> "Magisk"
+                        else -> "KernelSU"
+                    }
+                    emit(
+                        DirectFlashStageEvent(
+                            stepIndex = 3, totalSteps = 7, stageTitle = "剥离 boot $mgrLabel 失败",
+                            logLine = "检测到 ${info.bootPartitionName} 含 $mgrLabel 修改，但自动剥离失败。",
+                            error = "boot $mgrLabel 剥离失败",
+                        )
+                    )
+                    return@flow
+                }
+                bootForeignRestoredMsg = when {
+                    isApatchKernel -> "已先剥离 ${info.bootPartitionName} 中的 APatch (KernelPatch) 补丁"
+                    bootForeign.manager == "magisk" -> "已先剥离 ${info.bootPartitionName} 中的 Magisk 修改"
+                    bootForeign.manager == "both" -> "已先剥离 ${info.bootPartitionName} 中的 KernelSU / Magisk 修改"
+                    else -> "已先剥离 ${info.bootPartitionName} ramdisk 中的 KernelSU"
+                }
+            }
+            patchInputBoot = cleanedBoot
+        }
+
         // Step 3: patch image with libpatch_engine.so.
         val patchedOut = File(workDir, "patched_${info.bootPartitionName}.img")
         val cleanStockOut = File(workDir, "stock_${info.bootPartitionName}.img")
         if (patchedOut.exists()) patchedOut.delete()
         if (cleanStockOut.exists()) cleanStockOut.delete()
         val (patchOk, patchLog, patchErr) = executor.patchBoot(
-            inputFile = inputBoot,
+            inputFile = patchInputBoot,
             outFile = patchedOut,
             entryId = entryId,
             secretsName = secretsName,
@@ -685,7 +799,8 @@ class BootDirectFlasher internal constructor(
         emit(
             DirectFlashStageEvent(
                 stepIndex = 3, totalSteps = 7, stageTitle = "镜像修补完成",
-                logLine = patchLog ?: "已生成 ${patchedOut.name} · SHA-256 ${patchedSha.take(16)}…",
+                logLine = (bootForeignRestoredMsg?.let { "$it · " } ?: "") +
+                    (patchLog ?: "已生成 ${patchedOut.name} · SHA-256 ${patchedSha.take(16)}…"),
             )
         )
 
@@ -698,7 +813,7 @@ class BootDirectFlasher internal constructor(
         if (cleanStockOut.isFile) {
             flashArgs += listOf("--backup-stock", cleanStockOut.absolutePath)
         } else if (!info.isPatched && !info.hasStockBackup) {
-            flashArgs += listOf("--backup-stock", inputBoot.absolutePath)
+            flashArgs += listOf("--backup-stock", patchInputBoot.absolutePath)
         }
         flashArgs += listOf("--expect-sha256", patchedSha)
         val (frc, fout, ferr) = runBootPrctl(channel, *flashArgs.toTypedArray())
@@ -817,7 +932,7 @@ class BootDirectFlasher internal constructor(
         )
     }.flowOn(Dispatchers.IO)
 
-    /** Prepares a KernelSU-stripped `init_boot` image, preferring KernelSU's own stock backup. */
+    /** Prepares a KernelSU- or Magisk-stripped `init_boot` image, preferring the manager's own stock backup. */
     private fun restoreKsuInitBoot(
         channel: DirectRootChannel,
         info: BootSlotInfo,
@@ -825,26 +940,49 @@ class BootDirectFlasher internal constructor(
     ): Pair<File, String>? {
         if (restoredOut.exists()) restoredOut.delete()
         val sha1 = info.initBootKsuStockSha1.trim()
+        val mgr = info.initBootForeignManager
         if (sha1.length == 40) {
-            val (rc, out, _) = runBootPrctl(
-                channel,
-                "find-ksu-backup",
-                "--sha1", sha1,
-                "--out", restoredOut.absolutePath,
-                "--chown-uid", uidProvider().toString(),
-            )
-            if (rc == 0 && restoredOut.isFile && restoredOut.length() > 4096L) {
-                val j = parseLastJsonObject(out)
-                if (j?.get("found") == true) {
-                    return restoredOut to "KernelSU 原厂备份 (ksu_backup_${sha1.take(8)}…)"
+            if (mgr == "magisk") {
+                val (rc, out, _) = runBootPrctl(
+                    channel,
+                    "find-magisk-backup",
+                    "--sha1", sha1,
+                    "--partition", "init_boot",
+                    "--out", restoredOut.absolutePath,
+                    "--chown-uid", uidProvider().toString(),
+                )
+                if (rc == 0 && restoredOut.isFile && restoredOut.length() > 4096L) {
+                    val j = parseLastJsonObject(out)
+                    if (j?.get("found") == true) {
+                        return restoredOut to "Magisk 原厂备份 (magisk_backup_${sha1.take(8)}….gz)"
+                    }
+                }
+            } else {
+                val (rc, out, _) = runBootPrctl(
+                    channel,
+                    "find-ksu-backup",
+                    "--sha1", sha1,
+                    "--out", restoredOut.absolutePath,
+                    "--chown-uid", uidProvider().toString(),
+                )
+                if (rc == 0 && restoredOut.isFile && restoredOut.length() > 4096L) {
+                    val j = parseLastJsonObject(out)
+                    if (j?.get("found") == true) {
+                        return restoredOut to "KernelSU 原厂备份 (ksu_backup_${sha1.take(8)}…)"
+                    }
                 }
             }
         }
-        // Fallback: strip KernelSU directly from current init_boot dump using patch-engine ksu-restore.
+        // Fallback: strip KernelSU / Magisk directly from current init_boot dump using patch-engine ksu-restore.
         val dumped = dumpPartitionToCache(channel, "init_boot", info.initBootDevice, "probe_init_boot.img")
             ?: return null
         val ok = executor.restoreKsuBoot(dumped, restoredOut)
-        return if (ok) (restoredOut to "剥离 kernelsu.ko 并还原 init.real -> init") else null
+        val method = when (mgr) {
+            "magisk" -> "剥离 Magisk 并还原 .backup/init -> init"
+            "both" -> "剥离 KernelSU / Magisk 修改并还原原厂 init"
+            else -> "剥离 kernelsu.ko 并还原 init.real -> init"
+        }
+        return if (ok) (restoredOut to method) else null
     }
 
     /** Flashes an already-patched local artifact with pre-validated KernelSU `init_boot` restoration and rollback. */
@@ -1371,7 +1509,10 @@ internal class RealDirectCommandExecutor(
         return Triple(proc.exitValue(), stdoutBuf.toString(), stderrBuf.toString())
     }
 
-    override fun inspectKsuBoot(file: File): Pair<Boolean, String>? {
+    override fun inspectKsuBoot(file: File): Pair<Boolean, String>? =
+        inspectForeignRamdisk(file)?.let { it.patched to it.stockSha1 }
+
+    override fun inspectForeignRamdisk(file: File): ForeignRamdiskInspect? {
         val p = patcher
         if (!p.canExecute() || !file.isFile) return null
         return runCatching {
@@ -1396,7 +1537,19 @@ internal class RealDirectCommandExecutor(
                 ?: return@runCatching null
             val parsed = runCatching { MiniJson.parse(line.trim()) }.getOrNull() as? Map<*, *>
                 ?: return@runCatching null
-            (parsed["ksu_patched"] as? Boolean ?: false) to (parsed["stock_sha1"] as? String ?: "")
+            val ksu = parsed["ksu_patched"] as? Boolean ?: false
+            val magisk = parsed["magisk_patched"] as? Boolean ?: false
+            val foreign = parsed["foreign_patched"] as? Boolean ?: (ksu || magisk)
+            val manager = (parsed["foreign_manager"] as? String)?.takeIf { it.isNotBlank() }
+                ?: when {
+                    ksu && magisk -> "both"
+                    magisk -> "magisk"
+                    ksu -> "kernelsu"
+                    else -> "none"
+                }
+            val foreignKernel = (parsed["foreign_kernel_manager"] as? String)?.takeIf { it.isNotBlank() } ?: "none"
+            val gkiSym = parsed["ksu_gki_symbol"] as? String ?: ""
+            ForeignRamdiskInspect(foreign, manager, parsed["stock_sha1"] as? String ?: "", foreignKernel, gkiSym)
         }.getOrNull()
     }
 

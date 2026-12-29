@@ -181,18 +181,27 @@ class DirectKernelBridgeClient(
                 if (v == "_a" || v == "_b") slot = v
             }
         }
-        if (slot.isNotEmpty() && !File("/dev/block/by-name/boot$slot").exists()) {
-            if (File("/dev/block/by-name/boot").exists()) return ""
+        if (slot.isNotEmpty() && !File("/dev/block/by-name/boot$slot").exists() &&
+            !File("/dev/block/bootdevice/by-name/boot$slot").exists()
+        ) {
+            if (File("/dev/block/by-name/boot").exists() ||
+                File("/dev/block/bootdevice/by-name/boot").exists()
+            ) return ""
         }
         return slot
     }
 
     private fun resolvePartitionPath(base: String, slot: String): String {
-        val slotted = "/dev/block/by-name/$base$slot"
-        if (slot.isNotEmpty() && File(slotted).exists()) return slotted
-        val plain = "/dev/block/by-name/$base"
-        if (File(plain).exists()) return plain
-        return slotted
+        val candidates = buildList {
+            if (slot.isNotEmpty()) {
+                add("/dev/block/by-name/$base$slot")
+                add("/dev/block/bootdevice/by-name/$base$slot")
+            }
+            add("/dev/block/by-name/$base")
+            add("/dev/block/bootdevice/by-name/$base")
+        }
+        return candidates.firstOrNull { File(it).exists() }
+            ?: if (slot.isNotEmpty()) "/dev/block/by-name/$base$slot" else "/dev/block/by-name/$base"
     }
 
 

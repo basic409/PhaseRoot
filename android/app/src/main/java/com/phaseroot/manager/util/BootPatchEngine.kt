@@ -402,7 +402,10 @@ class BootPatchEngine(
             val line = out.lines().lastOrNull { it.trim().startsWith("{") && it.trim().endsWith("}") }
                 ?: return@runCatching null
             val json = JSONObject(line.trim())
-            json.optBoolean("ksu_patched", false) to json.optString("stock_sha1", "")
+            val patched = json.optBoolean("foreign_patched", false) ||
+                json.optBoolean("ksu_patched", false) ||
+                json.optBoolean("magisk_patched", false)
+            patched to json.optString("stock_sha1", "")
         }.getOrNull()
     }
 

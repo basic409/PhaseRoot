@@ -116,7 +116,7 @@ fn usage_text() -> String {
          daemon   start|stop|status\n\
          policy   list|allow|deny|revoke|check|flush\n\
          mod      list|install|remove|run|stop|status|logs|boot-stage|selftest|inspect|foreign-list|runtime-version|sync-avc\n\
-         boot     install-hooks|status|slot-info|dump|flash|restore|find-ksu-backup|repair-keystore|prepare-stock|uninstall|reboot
+         boot     install-hooks|status|slot-info|dump|flash|restore|find-ksu-backup|find-magisk-backup|find-apatch-backup|repair-keystore|prepare-stock|uninstall|reboot
          migrate  scan|clean --yes|keep [--root DIR]
 device   profile [--root DIR] [--state DIR]\n\
          sve      install|status|verify|tables|feed|clean|reconcile\n\
@@ -4197,6 +4197,8 @@ fn boot_inner(args: &[String]) -> CmdResult {
         "flash" => boot_flash::cmd_flash(args),
         "restore" => boot_flash::cmd_restore(args),
         "find-ksu-backup" => boot_flash::cmd_find_ksu_backup(args),
+        "find-magisk-backup" => boot_flash::cmd_find_magisk_backup(args),
+        "find-apatch-backup" => boot_flash::cmd_find_apatch_backup(args),
         "repair-keystore" => boot_flash::cmd_repair_keystore(args),
         "prepare-stock" => boot_flash::cmd_prepare_stock(args),
         "uninstall" => boot_flash::cmd_uninstall(args),

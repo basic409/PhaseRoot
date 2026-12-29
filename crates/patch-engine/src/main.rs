@@ -959,8 +959,20 @@ fn cmd_patch(args: &[String]) -> CmdResult {
 
     // 2. Symbol tables.
     println!("[2/6] restoring the symbol table ...");
+    if patch_engine::detect_apatch_kernel(plain).is_some() {
+        return Err(
+            "input boot image is patched by APatch/KernelPatch; strip APatch first (patch-engine ksu-restore) or provide stock boot.img"
+                .into(),
+        );
+    }
     let tab = Ksymtab::parse(plain)?;
     let ks = Kallsyms::parse(plain, &tab)?;
+    if let Some(sym) = patch_engine::detect_ksu_gki_in_kallsyms(&ks) {
+        return Err(format!(
+            "input boot image is a KernelSU/SukiSU GKI kernel (built-in symbol: {sym}); please provide the stock boot.img instead of patching over a KSU GKI kernel"
+        )
+        .into());
+    }
     println!(
         "      __ksymtab {} symbols / kallsyms {} symbols (cross-check {} / {} agree)",
         tab.len(),
@@ -1678,7 +1690,7 @@ fn cmd_patch(args: &[String]) -> CmdResult {
         let recompressed = if matches!(comp, Compression::Raw) {
             patched_kernel
         } else {
-            patch_engine::image::compress(&patched_kernel, comp)?
+            patch_engine::image::compress_matching_source(&patched_kernel, img.kernel, comp)?
         };
         let rebuilt = img
             .rebuild_to_size(&data, &recompressed, img.ramdisk, data.len())
@@ -1707,7 +1719,8 @@ fn cmd_patch(args: &[String]) -> CmdResult {
             (binary_size, 0),
         )?;
         patch_engine::apply_extra_hooks(&mut patched_kernel, 0, &extra_hooks)?;
-        let recompressed = patch_engine::image::compress(&patched_kernel, comp)?;
+        let recompressed =
+            patch_engine::image::compress_matching_source(&patched_kernel, img.kernel, comp)?;
         let rebuilt = img
             .rebuild_to_size(&data, &recompressed, img.ramdisk, data.len())
             .map_err(|e| format!("repacked compressed image exceeds original partition: {e}"))?;
@@ -1949,10 +1962,21 @@ fn cmd_ksu_check(args: &[String]) -> CmdResult {
     let data = std::fs::read(path)?;
     let rep = patch_engine::inspect_ksu_boot(&data)?;
     let sha = rep.stock_sha1.as_deref().unwrap_or("");
+    let gki_sym = rep.ksu_gki_symbol.unwrap_or("");
+    let foreign_patched =
+        rep.ksu_patched || rep.magisk_patched || rep.apatch_patched || rep.ksu_gki_patched;
     println!(
-        "{{\"ksu_patched\":{},\"has_init_real\":{},\"stock_sha1\":\"{}\",\"compression\":\"{}\",\"ramdisk_bytes\":{}}}",
+        "{{\"ksu_patched\":{},\"magisk_patched\":{},\"apatch_patched\":{},\"ksu_gki_patched\":{},\"foreign_patched\":{},\"foreign_manager\":\"{}\",\"foreign_kernel_manager\":\"{}\",\"ksu_gki_symbol\":\"{}\",\"has_init_real\":{},\"has_magisk_backup_init\":{},\"stock_sha1\":\"{}\",\"compression\":\"{}\",\"ramdisk_bytes\":{}}}",
         rep.ksu_patched,
+        rep.magisk_patched,
+        rep.apatch_patched,
+        rep.ksu_gki_patched,
+        foreign_patched,
+        rep.foreign_manager,
+        rep.foreign_kernel_manager,
+        gki_sym,
         rep.has_init_real,
+        rep.has_magisk_backup_init,
         sha,
         rep.compression,
         rep.ramdisk_bytes
@@ -2007,10 +2031,13 @@ fn cmd_ksu_restore(args: &[String]) -> CmdResult {
         .collect::<Vec<_>>()
         .join(",");
     println!(
-        "{{\"restored\":true,\"bytes\":{},\"sha256\":\"{}\",\"restored_init_real\":{},\"removed\":[{}]}}",
+        "{{\"restored\":true,\"bytes\":{},\"sha256\":\"{}\",\"restored_init_real\":{},\"restored_magisk_backup\":{},\"restored_apatch\":{},\"foreign_manager\":\"{}\",\"removed\":[{}]}}",
         rep.bytes,
         sha256_hex(&restored),
         rep.restored_init_real,
+        rep.restored_magisk_backup,
+        rep.restored_apatch,
+        rep.foreign_manager,
         removed_json
     );
     Ok(())

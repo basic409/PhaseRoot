@@ -420,9 +420,22 @@ fun DirectFlashSheet(
                                     style = MaterialTheme.typography.bodySmall,
                                     color = summaryColor,
                                 )
+                                if (info.bootForeignKernel == "apatch") {
+                                    Text(
+                                        text = "检测到 ${info.bootPartitionName} 含 APatch (KernelPatch) 修改，刷入时会自动还原。",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = colors.statusDegraded,
+                                    )
+                                }
                                 if (info.hasInitBoot && info.initBootCheckState == InitBootCheckState.KSU_PATCHED) {
                                     Text(
                                         text = "检测到 ${info.initBootPartitionName} 含 KernelSU 修改，刷入时会自动还原。",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = colors.statusDegraded,
+                                    )
+                                } else if (info.hasInitBoot && info.initBootCheckState == InitBootCheckState.MAGISK_PATCHED) {
+                                    Text(
+                                        text = "检测到 ${info.initBootPartitionName} 含 Magisk 修改，刷入时会自动还原。",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = colors.statusDegraded,
                                     )
@@ -489,6 +502,7 @@ fun DirectFlashSheet(
                                             val initLabel = when (info.initBootCheckState) {
                                                 InitBootCheckState.CLEAN -> "原厂未修改"
                                                 InitBootCheckState.KSU_PATCHED -> "含 KernelSU 修改"
+                                                InitBootCheckState.MAGISK_PATCHED -> "含 Magisk 修改"
                                                 InitBootCheckState.CHECK_FAILED -> "校验失败"
                                                 else -> "待校验"
                                             }

@@ -46,8 +46,9 @@ pub use inject::{
 pub use insn::{derive, Derived, DerivedOffsets, InsnError};
 pub use kallsyms::{KallSym, Kallsyms, KallsymsError, KallsymsLayout};
 pub use ksu_ramdisk::{
-    inspect_ksu_boot, restore_ksu_boot, CpioArchive, CpioEntry, KsuInspectReport, KsuRamdiskError,
-    KsuRestoreReport,
+    detect_apatch_kernel, detect_ksu_gki_in_kallsyms, detect_ksu_gki_kernel, inspect_ksu_boot,
+    restore_ksu_boot, unpatch_apatch_kernel, ApatchKernelInfo, CpioArchive, CpioEntry,
+    KsuInspectReport, KsuRamdiskError, KsuRestoreReport,
 };
 pub use ksymtab::{Ksymtab, KsymtabError, SymEntry};
 pub use pe::PeImage;

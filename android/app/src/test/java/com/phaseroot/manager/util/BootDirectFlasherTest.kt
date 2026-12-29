@@ -27,6 +27,7 @@ class BootDirectFlasherTest {
         var slotInfoHandler: () -> Triple<Int, String, String> = { Triple(0, "", "") }
         var prctlHandler: (List<String>) -> Triple<Int, String, String> = { Triple(0, """{"ok":true}""", "") }
         var ksuInspectHandler: (File) -> Pair<Boolean, String>? = { false to "" }
+        var foreignInspectHandler: ((File) -> ForeignRamdiskInspect?)? = null
         var ksuRestoreHandler: (File, File) -> Boolean = { _, out ->
             out.parentFile?.mkdirs()
             out.writeBytes(ByteArray(8192) { 0x53 })
@@ -60,6 +61,9 @@ class BootDirectFlasherTest {
         }
 
         override fun inspectKsuBoot(file: File): Pair<Boolean, String>? = ksuInspectHandler(file)
+
+        override fun inspectForeignRamdisk(file: File): ForeignRamdiskInspect? =
+            foreignInspectHandler?.invoke(file) ?: super.inspectForeignRamdisk(file)
 
         override fun restoreKsuBoot(inputFile: File, outFile: File): Boolean =
             ksuRestoreHandler(inputFile, outFile)
@@ -461,5 +465,331 @@ class BootDirectFlasherTest {
         assertFalse(last.completed)
         assertTrue(last.error?.contains("boot flash failed") == true)
         assertFalse(localCleaned)
+    }
+
+    @Test
+    fun non_init_boot_device_strips_ksu_from_boot_ramdisk_before_patching() {
+        val cache = tempDir("pr-boot-ksu-strip")
+        var ksuRestoreCalled = false
+        var patchedInputName = ""
+        val exec = FakeExecutor().apply {
+            slotInfoHandler = {
+                Triple(
+                    0,
+                    """{"slot":"_a","slot_suffix":"_a","device":"/dev/block/boot_a","partition_bytes":67108864,"patched":false,"patched_state":"unpatched","inspect_error":"","entry_id":null,"kdf_profile":null,"stub_fp":"","sha256":"","has_stock_backup":false,"backup_path":"","backup_sha256":"","has_init_boot":false,"init_boot_device":"","init_boot_bytes":0}""",
+                    "",
+                )
+            }
+            prctlHandler = { args ->
+                when (args.firstOrNull()) {
+                    "dump" -> {
+                        val outIdx = args.indexOf("--out")
+                        if (outIdx >= 0) writeFakeImage(File(args[outIdx + 1]), 8192)
+                        Triple(0, """{"bytes":8192}""", "")
+                    }
+                    "flash" -> Triple(0, """{"flashed":true,"partition":"boot","sha256":"abc123"}""", "")
+                    else -> Triple(0, "{}", "")
+                }
+            }
+            ksuInspectHandler = { true to "" }
+            ksuRestoreHandler = { _, out ->
+                ksuRestoreCalled = true
+                out.parentFile?.mkdirs()
+                writeFakeImage(out, 8192)
+                true
+            }
+            patchHandler = { input, out ->
+                patchedInputName = input.name
+                out.parentFile?.mkdirs()
+                writeFakeImage(out, 8192)
+                Triple(true, "patched ok", null)
+            }
+        }
+        val flasher = makeFlasher(exec, cache)
+        val events = runBlocking {
+            flasher.runDirectPatchAndFlashCore(
+                channel = channel,
+                sourceBootFile = null,
+                bundledStubFp = "01234567",
+                entryId = 10,
+                secretsName = "k",
+                secretsRaw = ByteArray(16) { 1 },
+            ).toList()
+        }
+        assertTrue(events.last().completed)
+        assertTrue(ksuRestoreCalled)
+        assertEquals("ksu_cleaned_boot_a.img", patchedInputName)
+        assertTrue(events.any { it.logLine.contains("已先剥离 boot_a ramdisk 中的 KernelSU") })
+    }
+
+    @Test
+    fun magisk_init_boot_uses_magisk_backup_when_available_and_flashes_both() {
+        val cache = tempDir("pr-magisk-init-bk")
+        val sha1 = "a".repeat(40)
+        var restoreCalled = false
+        val exec = FakeExecutor().apply {
+            slotInfoHandler = {
+                Triple(
+                    0,
+                    """{"slot":"_a","slot_suffix":"_a","device":"/dev/block/boot_a","partition_bytes":67108864,"patched":false,"patched_state":"unpatched","inspect_error":"","entry_id":null,"kdf_profile":null,"stub_fp":"","sha256":"","has_stock_backup":false,"backup_path":"","backup_sha256":"","has_init_boot":true,"init_boot_device":"/dev/block/by-name/init_boot_a","init_boot_bytes":8388608}""",
+                    "",
+                )
+            }
+            foreignInspectHandler = { file ->
+                if (file.name.contains("init_boot")) ForeignRamdiskInspect(true, "magisk", sha1)
+                else ForeignRamdiskInspect(false, "none", "")
+            }
+            prctlHandler = { args ->
+                when (args.firstOrNull()) {
+                    "dump" -> {
+                        val outIdx = args.indexOf("--out")
+                        if (outIdx >= 0) writeFakeImage(File(args[outIdx + 1]), 8192)
+                        Triple(0, """{"bytes":8192}""", "")
+                    }
+                    "find-magisk-backup" -> {
+                        val outIdx = args.indexOf("--out")
+                        if (outIdx >= 0) writeFakeImage(File(args[outIdx + 1]), 8192)
+                        Triple(0, """{"found":true,"bytes":8192,"sha256":"${"d".repeat(64)}"}""", "")
+                    }
+                    "flash" -> Triple(0, """{"flashed":true,"sha256":"abc123"}""", "")
+                    else -> Triple(0, "{}", "")
+                }
+            }
+            ksuRestoreHandler = { _, out ->
+                restoreCalled = true
+                writeFakeImage(out, 8192)
+                true
+            }
+        }
+        val flasher = makeFlasher(exec, cache)
+        val info = flasher.querySlotInfoCore(channel, "01234567", checkInitBoot = true).getOrThrow()
+        assertEquals(InitBootCheckState.MAGISK_PATCHED, info.initBootCheckState)
+        assertEquals("magisk", info.initBootForeignManager)
+        assertTrue(info.initBootKsuPatched)
+        assertFalse(info.isFlashBlockedByCheck)
+
+        val events = runBlocking {
+            flasher.runDirectPatchAndFlashCore(
+                channel = channel,
+                sourceBootFile = null,
+                bundledStubFp = "01234567",
+                entryId = 10,
+                secretsName = "k",
+                secretsRaw = ByteArray(16) { 1 },
+            ).toList()
+        }
+        assertTrue(events.last().completed)
+        assertFalse(restoreCalled)
+        assertTrue(exec.prctlCalls.any { it.firstOrNull() == "find-magisk-backup" && it.contains("init_boot") })
+        assertTrue(events.last().initBootRestored)
+        assertTrue(events.last().initBootRestoreMethod?.contains("Magisk 原厂备份") == true)
+    }
+
+    @Test
+    fun magisk_boot_patched_restores_from_backup_or_strips_before_patching() {
+        // Case 1: backup available on non-init_boot device.
+        val cacheA = tempDir("pr-magisk-boot-bk")
+        val sha1 = "b".repeat(40)
+        var patchedInputA = ""
+        val execA = FakeExecutor().apply {
+            slotInfoHandler = {
+                Triple(
+                    0,
+                    """{"slot":"_a","slot_suffix":"_a","device":"/dev/block/boot_a","partition_bytes":67108864,"patched":false,"patched_state":"unpatched","inspect_error":"","entry_id":null,"kdf_profile":null,"stub_fp":"","sha256":"","has_stock_backup":false,"backup_path":"","backup_sha256":"","has_init_boot":false,"init_boot_device":"","init_boot_bytes":0}""",
+                    "",
+                )
+            }
+            foreignInspectHandler = { ForeignRamdiskInspect(true, "magisk", sha1) }
+            prctlHandler = { args ->
+                when (args.firstOrNull()) {
+                    "dump" -> {
+                        val outIdx = args.indexOf("--out")
+                        if (outIdx >= 0) writeFakeImage(File(args[outIdx + 1]), 8192)
+                        Triple(0, """{"bytes":8192}""", "")
+                    }
+                    "find-magisk-backup" -> {
+                        val outIdx = args.indexOf("--out")
+                        if (outIdx >= 0) writeFakeImage(File(args[outIdx + 1]), 8192)
+                        Triple(0, """{"found":true,"bytes":8192,"sha256":"${"e".repeat(64)}"}""", "")
+                    }
+                    "flash" -> Triple(0, """{"flashed":true,"sha256":"abc123"}""", "")
+                    else -> Triple(0, "{}", "")
+                }
+            }
+            patchHandler = { input, out ->
+                patchedInputA = input.name
+                writeFakeImage(out, 8192)
+                Triple(true, "patched ok", null)
+            }
+        }
+        val flasherA = makeFlasher(execA, cacheA)
+        val eventsA = runBlocking {
+            flasherA.runDirectPatchAndFlashCore(
+                channel = channel,
+                sourceBootFile = null,
+                bundledStubFp = "01234567",
+                entryId = 10,
+                secretsName = "k",
+                secretsRaw = ByteArray(16) { 1 },
+            ).toList()
+        }
+        assertTrue(eventsA.last().completed)
+        assertEquals("ksu_cleaned_boot_a.img", patchedInputA)
+        assertTrue(execA.prctlCalls.any { it.firstOrNull() == "find-magisk-backup" && it.contains("boot") })
+        assertTrue(eventsA.any { it.logLine.contains("已从 Magisk 原厂备份还原 boot_a") })
+
+        // Case 2: Android 13+ device with init_boot=clean but boot.img itself Magisk-patched, no backup -> strip.
+        val cacheB = tempDir("pr-magisk-boot-strip")
+        var strippedB = false
+        val execB = FakeExecutor().apply {
+            slotInfoHandler = {
+                Triple(
+                    0,
+                    """{"slot":"_a","slot_suffix":"_a","device":"/dev/block/boot_a","partition_bytes":67108864,"patched":false,"patched_state":"unpatched","inspect_error":"","entry_id":null,"kdf_profile":null,"stub_fp":"","sha256":"","has_stock_backup":false,"backup_path":"","backup_sha256":"","has_init_boot":true,"init_boot_device":"/dev/block/by-name/init_boot_a","init_boot_bytes":8388608}""",
+                    "",
+                )
+            }
+            foreignInspectHandler = { file ->
+                if (file.name.contains("init_boot")) ForeignRamdiskInspect(false, "none", "")
+                else ForeignRamdiskInspect(true, "magisk", sha1)
+            }
+            prctlHandler = { args ->
+                when (args.firstOrNull()) {
+                    "dump" -> {
+                        val outIdx = args.indexOf("--out")
+                        if (outIdx >= 0) writeFakeImage(File(args[outIdx + 1]), 8192)
+                        Triple(0, """{"bytes":8192}""", "")
+                    }
+                    "find-magisk-backup" -> Triple(0, """{"found":false}""", "")
+                    "flash" -> Triple(0, """{"flashed":true,"sha256":"abc123"}""", "")
+                    else -> Triple(0, "{}", "")
+                }
+            }
+            ksuRestoreHandler = { _, out ->
+                strippedB = true
+                writeFakeImage(out, 8192)
+                true
+            }
+        }
+        val flasherB = makeFlasher(execB, cacheB)
+        val eventsB = runBlocking {
+            flasherB.runDirectPatchAndFlashCore(
+                channel = channel,
+                sourceBootFile = null,
+                bundledStubFp = "01234567",
+                entryId = 10,
+                secretsName = "k",
+                secretsRaw = ByteArray(16) { 1 },
+            ).toList()
+        }
+        assertTrue(eventsB.last().completed)
+        assertTrue(strippedB)
+        assertTrue(eventsB.any { it.logLine.contains("已先剥离 boot_a 中的 Magisk 修改") })
+    }
+
+    @Test
+    fun apatch_boot_uses_backup_or_unpatches_and_ksu_gki_prompts_stock_boot() {
+        // Case 1: APatch backup hit
+        val cacheA = tempDir("pr-apatch-bk")
+        val execA = FakeExecutor().apply {
+            slotInfoHandler = {
+                Triple(
+                    0,
+                    """{"slot":"_a","slot_suffix":"_a","device":"/dev/block/boot_a","partition_bytes":67108864,"patched":false,"patched_state":"unpatched","inspect_error":"","entry_id":null,"kdf_profile":null,"stub_fp":"","foreign_kernel":"apatch","sha256":"","has_stock_backup":false,"backup_path":"","backup_sha256":"","has_init_boot":false,"init_boot_device":"","init_boot_bytes":0}""",
+                    "",
+                )
+            }
+            foreignInspectHandler = { ForeignRamdiskInspect(false, "none", "", foreignKernel = "apatch") }
+            prctlHandler = { args ->
+                when (args.firstOrNull()) {
+                    "dump" -> {
+                        val outIdx = args.indexOf("--out")
+                        if (outIdx >= 0) writeFakeImage(File(args[outIdx + 1]), 8192)
+                        Triple(0, """{"bytes":8192}""", "")
+                    }
+                    "find-apatch-backup" -> {
+                        val outIdx = args.indexOf("--out")
+                        if (outIdx >= 0) writeFakeImage(File(args[outIdx + 1]), 8192)
+                        Triple(0, """{"found":true,"bytes":8192,"sha256":"${"f".repeat(64)}"}""", "")
+                    }
+                    "flash" -> Triple(0, """{"flashed":true,"sha256":"abc123"}""", "")
+                    else -> Triple(0, "{}", "")
+                }
+            }
+        }
+        val eventsA = runBlocking {
+            makeFlasher(execA, cacheA).runDirectPatchAndFlashCore(
+                channel = channel, sourceBootFile = null, bundledStubFp = "01234567",
+                entryId = 10, secretsName = "k", secretsRaw = ByteArray(16) { 1 },
+            ).toList()
+        }
+        assertTrue(eventsA.last().completed)
+        assertTrue(execA.prctlCalls.any { it.firstOrNull() == "find-apatch-backup" })
+        assertTrue(eventsA.any { it.logLine.contains("已从 APatch 原厂备份还原 boot_a") })
+
+        // Case 2: APatch no backup -> pure-Rust restoreKsuBoot fallback
+        val cacheB = tempDir("pr-apatch-strip")
+        var strippedB = false
+        val execB = FakeExecutor().apply {
+            slotInfoHandler = execA.slotInfoHandler
+            foreignInspectHandler = { ForeignRamdiskInspect(false, "none", "", foreignKernel = "apatch") }
+            prctlHandler = { args ->
+                when (args.firstOrNull()) {
+                    "dump" -> {
+                        val outIdx = args.indexOf("--out")
+                        if (outIdx >= 0) writeFakeImage(File(args[outIdx + 1]), 8192)
+                        Triple(0, """{"bytes":8192}""", "")
+                    }
+                    "find-apatch-backup" -> Triple(0, """{"found":false}""", "")
+                    "flash" -> Triple(0, """{"flashed":true,"sha256":"abc123"}""", "")
+                    else -> Triple(0, "{}", "")
+                }
+            }
+            ksuRestoreHandler = { _, out ->
+                strippedB = true
+                writeFakeImage(out, 8192)
+                true
+            }
+        }
+        val eventsB = runBlocking {
+            makeFlasher(execB, cacheB).runDirectPatchAndFlashCore(
+                channel = channel, sourceBootFile = null, bundledStubFp = "01234567",
+                entryId = 10, secretsName = "k", secretsRaw = ByteArray(16) { 1 },
+            ).toList()
+        }
+        assertTrue(eventsB.last().completed)
+        assertTrue(strippedB)
+        assertTrue(eventsB.any { it.logLine.contains("已先剥离 boot_a 中的 APatch (KernelPatch) 补丁") })
+
+        // Case 3: KSU GKI built-in kernel blocks patching cleanly and prompts for stock boot.img
+        val cacheC = tempDir("pr-ksu-gki")
+        val execC = FakeExecutor().apply {
+            slotInfoHandler = {
+                Triple(
+                    0,
+                    """{"slot":"_a","slot_suffix":"_a","device":"/dev/block/boot_a","partition_bytes":67108864,"patched":false,"patched_state":"unpatched","inspect_error":"","entry_id":null,"kdf_profile":null,"stub_fp":"","foreign_kernel":"","sha256":"","has_stock_backup":false,"backup_path":"","backup_sha256":"","has_init_boot":false,"init_boot_device":"","init_boot_bytes":0}""",
+                    "",
+                )
+            }
+            foreignInspectHandler = {
+                ForeignRamdiskInspect(false, "none", "", foreignKernel = "kernelsu-gki", ksuGkiSymbol = "ksu_handle_execveat")
+            }
+            prctlHandler = { args ->
+                if (args.firstOrNull() == "dump") {
+                    val outIdx = args.indexOf("--out")
+                    if (outIdx >= 0) writeFakeImage(File(args[outIdx + 1]), 8192)
+                    Triple(0, """{"bytes":8192}""", "")
+                } else Triple(0, "{}", "")
+            }
+        }
+        val eventsC = runBlocking {
+            makeFlasher(execC, cacheC).runDirectPatchAndFlashCore(
+                channel = channel, sourceBootFile = null, bundledStubFp = "01234567",
+                entryId = 10, secretsName = "k", secretsRaw = ByteArray(16) { 1 },
+            ).toList()
+        }
+        assertFalse(eventsC.last().completed)
+        assertTrue(eventsC.last().error?.contains("选择本地原厂 boot.img") == true)
+        assertFalse(execC.prctlCalls.any { it.firstOrNull() == "flash" })
     }
 }

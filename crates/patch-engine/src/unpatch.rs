@@ -529,8 +529,9 @@ pub fn unpatch_boot_image(data: &[u8]) -> Result<(Vec<u8>, UnpatchReport), Unpat
         img.rebuild_to_size(data, &patched_kernel, img.ramdisk, data.len())
             .map_err(|e| UnpatchError::ImageError(e.to_string()))?
     } else {
-        let recompressed = crate::image::compress(&patched_kernel, comp)
-            .map_err(|e| UnpatchError::ImageError(e.to_string()))?;
+        let recompressed =
+            crate::image::compress_matching_source(&patched_kernel, img.kernel, comp)
+                .map_err(|e| UnpatchError::ImageError(e.to_string()))?;
         img.rebuild_to_size(data, &recompressed, img.ramdisk, data.len())
             .map_err(|e| UnpatchError::ImageError(e.to_string()))?
     };

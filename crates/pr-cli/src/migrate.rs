@@ -19,14 +19,20 @@ pub const MARKER: &str = "migrate.state";
 
 /// `(name, owner, shared)`. Shared trees are used by more than one manager: removing them is still
 /// allowed, but the caller is told, because a module the user wants may live there.
-pub const CANDIDATES: [(&str, &str, bool); 11] = [
+pub const CANDIDATES: [(&str, &str, bool); 17] = [
     ("ksu", "kernelsu", false),
     ("ksud", "kernelsu", false),
     ("ksu-modules", "kernelsu", false),
+    ("sukisu", "kernelsu", false),
+    ("ksun", "kernelsu", false),
+    ("rksu", "kernelsu", false),
+    ("wildksu", "kernelsu", false),
     ("ap", "apatch", false),
     ("apd", "apatch", false),
+    ("folkpatch", "apatch", false),
     ("magisk", "magisk", false),
     ("magisk.db", "magisk", false),
+    ("kitsune", "magisk", false),
     ("modules", "shared", true),
     ("modules_update", "shared", true),
     ("post-fs-data.d", "shared", true),

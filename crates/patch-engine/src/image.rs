@@ -134,7 +134,7 @@ pub fn decompress(data: &[u8]) -> Result<Vec<u8>, DecompressError> {
         Compression::Raw => Ok(data.to_vec()),
         Compression::Gzip => {
             let mut out = Vec::new();
-            flate2::read::GzDecoder::new(data)
+            flate2::read::MultiGzDecoder::new(data)
                 .take(limit)
                 .read_to_end(&mut out)
                 .map_err(|e| DecompressError::Corrupt(e.to_string()))?;
@@ -197,12 +197,85 @@ pub fn compress(data: &[u8], kind: Compression) -> Result<Vec<u8>, DecompressErr
                 out.extend_from_slice(&(n as u32).to_le_bytes());
                 out.extend_from_slice(&chunk_buf[..n]);
             }
-            // Terminator: 4 zero bytes.
-            out.extend_from_slice(&0u32.to_le_bytes());
             Ok(out)
         }
         Compression::Zstd => Err(DecompressError::Unsupported(Compression::Zstd)),
         Compression::Unknown => Err(DecompressError::Unsupported(Compression::Unknown)),
+    }
+}
+
+/// Trailing marker style of a legacy LZ4 frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lz4LegacyTrailer {
+    /// Standard `lz4 -l` frame with no trailing bytes after the final block.
+    None,
+    /// `lz4 -B4 --content-size` style trailing 4-byte uncompressed total length.
+    SizeAppend,
+    /// Explicit 4-byte zero block-length terminator.
+    ZeroTerminator,
+}
+
+/// Detects the trailing marker style of a legacy LZ4 payload.
+pub fn detect_lz4_legacy_trailer(data: &[u8]) -> Lz4LegacyTrailer {
+    if data.len() < 4 {
+        return Lz4LegacyTrailer::None;
+    }
+    let magic = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+    if magic != LZ4_LEGACY_MAGIC {
+        return Lz4LegacyTrailer::None;
+    }
+    let max_compressed = lz4_flex::block::get_maximum_output_size(LZ4_MAX_BLOCK);
+    let mut pos = 4usize;
+    while data.len() - pos > 4 {
+        let block_len =
+            u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
+        pos += 4;
+        if block_len == LZ4_LEGACY_MAGIC as usize {
+            continue;
+        }
+        if block_len == 0 {
+            return Lz4LegacyTrailer::ZeroTerminator;
+        }
+        if block_len > max_compressed || block_len > data.len() - pos {
+            return Lz4LegacyTrailer::None;
+        }
+        pos += block_len;
+    }
+    if data.len() - pos == 4 {
+        let tail = u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]);
+        if tail == 0 {
+            Lz4LegacyTrailer::ZeroTerminator
+        } else {
+            Lz4LegacyTrailer::SizeAppend
+        }
+    } else {
+        Lz4LegacyTrailer::None
+    }
+}
+
+/// Compresses a payload while preserving the source stream's framing (notably legacy LZ4 trailers).
+pub fn compress_matching_source(
+    data: &[u8],
+    source: &[u8],
+    kind: Compression,
+) -> Result<Vec<u8>, DecompressError> {
+    if kind == Compression::Lz4Legacy {
+        let mut out = compress(data, Compression::Lz4Legacy)?;
+        match detect_lz4_legacy_trailer(source) {
+            Lz4LegacyTrailer::None => {}
+            Lz4LegacyTrailer::SizeAppend => {
+                let len_u32 = u32::try_from(data.len()).map_err(|_| DecompressError::TooLarge {
+                    limit: u32::MAX as usize,
+                })?;
+                out.extend_from_slice(&len_u32.to_le_bytes());
+            }
+            Lz4LegacyTrailer::ZeroTerminator => {
+                out.extend_from_slice(&0u32.to_le_bytes());
+            }
+        }
+        Ok(out)
+    } else {
+        compress(data, kind)
     }
 }
 
@@ -249,6 +322,9 @@ pub fn lz4_legacy_decompress(data: &[u8]) -> Result<Vec<u8>, DecompressError> {
         let block_len =
             u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
         pos += 4;
+        if block_len == LZ4_LEGACY_MAGIC as usize {
+            continue;
+        }
         if block_len == 0 {
             terminated = true;
             break;
@@ -397,5 +473,74 @@ mod tests {
             assert_eq!(Compression::detect(&packed), kind, "magic for {kind:?}");
             assert_eq!(decompress(&packed).unwrap(), payload, "roundtrip {kind:?}");
         }
+    }
+
+    #[test]
+    fn lz4_legacy_compress_has_no_zero_terminator_and_matches_source_trailer() {
+        let payload = b"lz4-legacy-trailer-preservation-test-".repeat(256);
+        let plain_packed = compress(&payload, Compression::Lz4Legacy).unwrap();
+        assert_eq!(
+            detect_lz4_legacy_trailer(&plain_packed),
+            Lz4LegacyTrailer::None
+        );
+        assert_eq!(decompress(&plain_packed).unwrap(), payload);
+
+        let mut with_zero = plain_packed.clone();
+        with_zero.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            detect_lz4_legacy_trailer(&with_zero),
+            Lz4LegacyTrailer::ZeroTerminator
+        );
+        let re_zero =
+            compress_matching_source(&payload, &with_zero, Compression::Lz4Legacy).unwrap();
+        assert_eq!(
+            detect_lz4_legacy_trailer(&re_zero),
+            Lz4LegacyTrailer::ZeroTerminator
+        );
+        assert!(re_zero.ends_with(&0u32.to_le_bytes()));
+        assert_eq!(decompress(&re_zero).unwrap(), payload);
+
+        let mut with_size = plain_packed.clone();
+        with_size.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        assert_eq!(
+            detect_lz4_legacy_trailer(&with_size),
+            Lz4LegacyTrailer::SizeAppend
+        );
+        let new_payload = b"updated-payload-size-".repeat(300);
+        let re_size =
+            compress_matching_source(&new_payload, &with_size, Compression::Lz4Legacy).unwrap();
+        assert_eq!(
+            detect_lz4_legacy_trailer(&re_size),
+            Lz4LegacyTrailer::SizeAppend
+        );
+        assert!(re_size.ends_with(&(new_payload.len() as u32).to_le_bytes()));
+        assert_eq!(decompress(&re_size).unwrap(), new_payload);
+    }
+
+    #[test]
+    fn decompress_supports_concatenated_lz4_legacy_and_multi_member_gzip() {
+        let part_a = b"first-stream-part-".repeat(32);
+        let part_b = b"second-stream-part-".repeat(48);
+
+        let mut lz4_cat = compress(&part_a, Compression::Lz4Legacy).unwrap();
+        lz4_cat.extend_from_slice(&compress(&part_b, Compression::Lz4Legacy).unwrap());
+        let mut want = Vec::new();
+        want.extend_from_slice(&part_a);
+        want.extend_from_slice(&part_b);
+        assert_eq!(decompress(&lz4_cat).unwrap(), want);
+
+        use std::io::Write;
+        let mut gz_cat = Vec::new();
+        {
+            let mut enc = flate2::write::GzEncoder::new(&mut gz_cat, flate2::Compression::fast());
+            enc.write_all(&part_a).unwrap();
+            enc.finish().unwrap();
+        }
+        {
+            let mut enc = flate2::write::GzEncoder::new(&mut gz_cat, flate2::Compression::fast());
+            enc.write_all(&part_b).unwrap();
+            enc.finish().unwrap();
+        }
+        assert_eq!(decompress(&gz_cat).unwrap(), want);
     }
 }

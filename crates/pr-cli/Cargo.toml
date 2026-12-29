@@ -28,6 +28,7 @@ dev-sve-log = []
 
 [dependencies]
 shared-abi = { workspace = true }
+patch-engine = { path = "../patch-engine" }
 pr-keys = { path = "../pr-keys" }
 pr-daemon = { path = "../pr-daemon" }
 zeroize = { workspace = true }

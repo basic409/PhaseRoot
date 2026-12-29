@@ -54,17 +54,50 @@ pub fn detect_active_slot() -> String {
         }
     }
     if !slot.is_empty()
-        && !Path::new(&format!("/dev/block/by-name/boot{slot}")).exists()
-        && Path::new("/dev/block/by-name/boot").exists()
+        && !resolve_partition("boot", &slot).exists()
+        && resolve_partition("boot", "").exists()
     {
         return String::new();
     }
     slot
 }
 
-/// Returns the partition path `/dev/block/by-name/<base><slot>`.
+/// Resolves a partition block device path (`boot` / `init_boot`), falling back from
+/// `/dev/block/by-name` to `/dev/block/bootdevice/by-name` and `/dev/block/platform/*/by-name`.
 pub fn resolve_partition(base: &str, slot: &str) -> PathBuf {
-    PathBuf::from(format!("/dev/block/by-name/{base}{slot}"))
+    let target = format!("{base}{slot}");
+    let primary = PathBuf::from(format!("/dev/block/by-name/{target}"));
+    if primary.exists() {
+        return primary;
+    }
+    let bootdevice = PathBuf::from(format!("/dev/block/bootdevice/by-name/{target}"));
+    if bootdevice.exists() {
+        return bootdevice;
+    }
+    if let Ok(entries) = fs::read_dir("/dev/block/platform") {
+        let mut dirs: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|x| x.path())).collect();
+        dirs.sort();
+        for dir in &dirs {
+            let direct = dir.join("by-name").join(&target);
+            if direct.exists() {
+                return direct;
+            }
+        }
+        for dir in &dirs {
+            if let Ok(sub_entries) = fs::read_dir(dir) {
+                let mut subdirs: Vec<PathBuf> =
+                    sub_entries.filter_map(|e| e.ok().map(|x| x.path())).collect();
+                subdirs.sort();
+                for sub in &subdirs {
+                    let nested = sub.join("by-name").join(&target);
+                    if nested.exists() {
+                        return nested;
+                    }
+                }
+            }
+        }
+    }
+    primary
 }
 
 /// Which partition family is being operated on (`boot` or `init_boot`).
@@ -219,19 +252,101 @@ fn sha256_file_hex(path: &Path) -> Result<(u64, String), String> {
     Ok((total, hex))
 }
 
-fn find_patch_config(data: &[u8]) -> Option<(usize, PatchConfig)> {
-    let magic = shared_abi::MAGIC.to_le_bytes();
-    let size = shared_abi::SIZE;
-    let mut at = 0usize;
-    while at + size <= data.len() {
-        if data[at..at + 4] == magic {
-            if let Ok(cfg) = PatchConfig::from_bytes(&data[at..at + size]) {
-                return Some((at, cfg));
-            }
+fn detect_kernel_start(head: &[u8], hdr_len: usize) -> usize {
+    if head.len() >= 4096 && head[hdr_len..4096].iter().all(|&b| b == 0) {
+        if !matches!(
+            patch_engine::image::Compression::detect(&head[hdr_len..]),
+            patch_engine::image::Compression::Unknown
+        ) {
+            hdr_len
+        } else {
+            4096
         }
-        at += 4;
+    } else {
+        hdr_len
     }
-    None
+}
+
+/// Reads the boot header from `f` and searches its kernel payload (decompressing gzip / lz4-legacy /
+/// lz4-frame payloads when needed, or streaming raw payloads with overlap) for a valid sealed `PatchConfig`.
+fn find_patch_config_in_boot_reader(
+    f: &mut File,
+    max_len: u64,
+) -> Result<Option<PatchConfig>, String> {
+    f.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("seek boot header: {e}"))?;
+    let head_len = (4096usize + 64).min(max_len as usize);
+    let mut head = vec![0u8; head_len];
+    f.read_exact(&mut head)
+        .map_err(|e| format!("read boot header: {e}"))?;
+    let (version, kernel_size, _ramdisk_size) = parse_boot_header(&head)?;
+    if kernel_size == 0 {
+        return Ok(None);
+    }
+    let hdr_len = if version == 4 { 1584usize } else { 1580usize };
+    let kernel_start = detect_kernel_start(&head, hdr_len);
+    let lead = head.get(kernel_start..).unwrap_or(&[]);
+    let comp = patch_engine::image::Compression::detect(lead);
+    match comp {
+        patch_engine::image::Compression::Gzip
+        | patch_engine::image::Compression::Lz4Legacy
+        | patch_engine::image::Compression::Lz4Frame => {
+            let end = (kernel_start as u64)
+                .checked_add(kernel_size as u64)
+                .ok_or_else(|| "compressed kernel payload overflow".to_string())?;
+            if end > max_len {
+                return Err("compressed kernel payload truncated".to_string());
+            }
+            if kernel_size > patch_engine::image::MAX_DECOMPRESSED {
+                return Err("compressed kernel payload exceeds limit".to_string());
+            }
+            f.seek(SeekFrom::Start(kernel_start as u64))
+                .map_err(|e| format!("seek compressed kernel: {e}"))?;
+            let mut compressed = vec![0u8; kernel_size];
+            f.read_exact(&mut compressed)
+                .map_err(|e| format!("read compressed kernel payload: {e}"))?;
+            let plain = patch_engine::image::decompress(&compressed).map_err(|e| {
+                format!(
+                    "failed to decompress {} kernel payload: {e}",
+                    comp.as_str()
+                )
+            })?;
+            Ok(patch_engine::find_patch_config(&plain).map(|(_, cfg)| cfg))
+        }
+        patch_engine::image::Compression::Zstd => {
+            Err("unsupported kernel compression: zstd".to_string())
+        }
+        patch_engine::image::Compression::Raw | patch_engine::image::Compression::Unknown => {
+            let scan_end = (kernel_start as u64)
+                .saturating_add(kernel_size as u64)
+                .min(max_len);
+            if scan_end <= kernel_start as u64 {
+                return Ok(None);
+            }
+            f.seek(SeekFrom::Start(kernel_start as u64))
+                .map_err(|e| format!("seek kernel payload: {e}"))?;
+            let chunk_cap = 1024usize * 1024;
+            let cfg_size = shared_abi::SIZE;
+            let mut carry: Vec<u8> = Vec::new();
+            let mut remaining = scan_end - kernel_start as u64;
+            while remaining > 0 {
+                let want = remaining.min(chunk_cap as u64) as usize;
+                let old_len = carry.len();
+                carry.resize(old_len + want, 0u8);
+                f.read_exact(&mut carry[old_len..])
+                    .map_err(|e| format!("read kernel payload: {e}"))?;
+                if let Some((_, cfg)) = patch_engine::find_patch_config(&carry) {
+                    return Ok(Some(cfg));
+                }
+                if carry.len() > cfg_size {
+                    let keep_from = carry.len() - cfg_size;
+                    carry.drain(..keep_from);
+                }
+                remaining -= want as u64;
+            }
+            Ok(None)
+        }
+    }
 }
 
 /// Streaming inspection result for the `boot` block device.
@@ -242,6 +357,7 @@ struct BootInspect {
     kdf_profile: Option<u8>,
     stub_fp: Option<u64>,
     payload_version: Option<u16>,
+    foreign_kernel: Option<&'static str>,
 }
 
 impl BootInspect {
@@ -251,58 +367,108 @@ impl BootInspect {
         kdf_profile: None,
         stub_fp: None,
         payload_version: None,
+        foreign_kernel: None,
     };
 }
 
-/// Streaming inspection of the `boot` block device: validates the Android boot header and scans the
-/// kernel payload in bounded chunks (with a `shared_abi::SIZE` overlap window) for a sealed
-/// `PatchConfig` whose `fast_fail_key != 0`.
+/// Fast header-only check for an APatch / KernelPatch kernel payload inside a boot image reader.
+fn detect_apatch_in_boot_reader(f: &mut File, max_len: u64) -> Option<&'static str> {
+    f.seek(SeekFrom::Start(0)).ok()?;
+    let head_len = (4096usize + 64).min(max_len as usize);
+    let mut head = vec![0u8; head_len];
+    f.read_exact(&mut head).ok()?;
+    let (version, kernel_size, _ramdisk_size) = parse_boot_header(&head).ok()?;
+    if kernel_size == 0 {
+        return None;
+    }
+    let hdr_len = if version == 4 { 1584usize } else { 1580usize };
+    let kernel_start = detect_kernel_start(&head, hdr_len);
+    let lead = head.get(kernel_start..)?;
+    let comp = patch_engine::image::Compression::detect(lead);
+    match comp {
+        patch_engine::image::Compression::Raw => {
+            if lead.len() < 4 {
+                return None;
+            }
+            let code0 = u32::from_le_bytes([lead[0], lead[1], lead[2], lead[3]]);
+            if (code0 & 0xFC00_0000) != 0x1400_0000 {
+                return None;
+            }
+            let raw_imm = (code0 & 0x03FF_FFFF) as i64;
+            let signed = if (raw_imm & 0x0200_0000) != 0 {
+                raw_imm - 0x0400_0000
+            } else {
+                raw_imm
+            };
+            let kp_off = signed.checked_mul(4)?;
+            if kp_off < 0x1000 || kp_off as usize >= kernel_size {
+                return None;
+            }
+            let kp_off = kp_off as usize;
+            let magic_len = 0x200usize.min(kernel_size.saturating_sub(kp_off));
+            if magic_len < 6 {
+                return None;
+            }
+            let file_off = (kernel_start as u64).checked_add(kp_off as u64)?;
+            if file_off.checked_add(magic_len as u64)? > max_len {
+                return None;
+            }
+            f.seek(SeekFrom::Start(file_off)).ok()?;
+            let mut magic_buf = vec![0u8; magic_len];
+            f.read_exact(&mut magic_buf).ok()?;
+            let has_kp = magic_buf.windows(6).any(|b| {
+                b[0] == b'K'
+                    && b[1] == b'P'
+                    && b[2].is_ascii_digit()
+                    && b[3].is_ascii_digit()
+                    && b[4] == b'k'
+                    && b[5] == 0
+            });
+            has_kp.then_some("apatch")
+        }
+        patch_engine::image::Compression::Gzip
+        | patch_engine::image::Compression::Lz4Legacy
+        | patch_engine::image::Compression::Lz4Frame => {
+            if kernel_size > patch_engine::image::MAX_DECOMPRESSED {
+                return None;
+            }
+            let end = (kernel_start as u64).checked_add(kernel_size as u64)?;
+            if end > max_len {
+                return None;
+            }
+            f.seek(SeekFrom::Start(kernel_start as u64)).ok()?;
+            let mut compressed = vec![0u8; kernel_size];
+            f.read_exact(&mut compressed).ok()?;
+            let plain = patch_engine::image::decompress(&compressed).ok()?;
+            patch_engine::detect_apatch_kernel(&plain).map(|_| "apatch")
+        }
+        _ => None,
+    }
+}
+
+/// Inspection of the `boot` block device: validates the Android boot header and scans the
+/// kernel payload (including compressed kernels) for a sealed `PatchConfig` whose `fast_fail_key != 0`.
 fn inspect_boot_device(dev_path: &Path, part_size: u64) -> Result<BootInspect, String> {
     let mut f = File::open(dev_path).map_err(|e| format!("open {}: {e}", dev_path.display()))?;
-    let head_len = 4096usize.min(part_size as usize);
-    let mut head = vec![0u8; head_len];
-    f.read_exact(&mut head)
-        .map_err(|e| format!("read header {}: {e}", dev_path.display()))?;
-    let (_version, kernel_size, _ramdisk_size) = parse_boot_header(&head)?;
-    if kernel_size == 0 {
-        return Ok(BootInspect::UNPATCHED);
-    }
-    let scan_end = (4096u64.saturating_add(kernel_size as u64)).min(part_size);
-    if scan_end <= 4096 {
-        return Ok(BootInspect::UNPATCHED);
-    }
-    f.seek(SeekFrom::Start(4096))
-        .map_err(|e| format!("seek {}: {e}", dev_path.display()))?;
-    let chunk_cap = 1024usize * 1024;
-    let cfg_size = shared_abi::SIZE;
-    let mut carry: Vec<u8> = Vec::new();
-    let mut remaining = scan_end - 4096;
-    while remaining > 0 {
-        let want = remaining.min(chunk_cap as u64) as usize;
-        let old_len = carry.len();
-        carry.resize(old_len + want, 0u8);
-        f.read_exact(&mut carry[old_len..])
-            .map_err(|e| format!("read kernel payload {}: {e}", dev_path.display()))?;
-        if let Some((_, cfg)) = find_patch_config(&carry) {
-            if cfg.fast_fail_key != 0 {
-                let fp = cfg.stub_fingerprint();
-                let pv = cfg.payload_version();
-                return Ok(BootInspect {
-                    is_patched: true,
-                    entry_id: Some(cfg.entry_id as u32),
-                    kdf_profile: Some(cfg.kdf_profile()),
-                    stub_fp: (fp != 0).then_some(fp),
-                    payload_version: (pv != 0).then_some(pv),
-                });
-            }
+    if let Some(cfg) = find_patch_config_in_boot_reader(&mut f, part_size)? {
+        if cfg.fast_fail_key != 0 {
+            let fp = cfg.stub_fingerprint();
+            let pv = cfg.payload_version();
+            return Ok(BootInspect {
+                is_patched: true,
+                entry_id: Some(cfg.entry_id as u32),
+                kdf_profile: Some(cfg.kdf_profile()),
+                stub_fp: (fp != 0).then_some(fp),
+                payload_version: (pv != 0).then_some(pv),
+                foreign_kernel: None,
+            });
         }
-        if carry.len() > cfg_size {
-            let keep_from = carry.len() - cfg_size;
-            carry.drain(..keep_from);
-        }
-        remaining -= want as u64;
     }
-    Ok(BootInspect::UNPATCHED)
+    let foreign_kernel = detect_apatch_in_boot_reader(&mut f, part_size);
+    Ok(BootInspect {
+        foreign_kernel,
+        ..BootInspect::UNPATCHED
+    })
 }
 
 fn backup_stock_paths(kind: PartitionKind, slot: &str) -> (PathBuf, PathBuf) {
@@ -462,37 +628,47 @@ pub fn cmd_slot_info(args: &[String]) -> Result<(), String> {
     let (resolved, size) = validate_block_target(PartitionKind::Boot, &path)
         .map_err(|e| format!("cannot inspect active boot partition: {e}"))?;
     let inspected_result = inspect_boot_device(&resolved, size);
-    let (is_patched, patched_state, inspect_error, entry_id, kdf, stub_fp, payload_version) =
-        match inspected_result {
-            Ok(inspected) => (
-                if inspected.is_patched {
-                    "true"
-                } else {
-                    "false"
-                },
-                if inspected.is_patched {
-                    "patched"
-                } else {
-                    "unpatched"
-                },
-                String::new(),
-                inspected.entry_id,
-                inspected.kdf_profile,
-                inspected
-                    .stub_fp
-                    .map_or_else(String::new, |fp| format!("{fp:016x}")),
-                inspected.payload_version,
-            ),
-            Err(err) => (
-                "null",
-                "unknown",
-                err.clone(),
-                None,
-                None,
-                String::new(),
-                None,
-            ),
-        };
+    let (
+        is_patched,
+        patched_state,
+        inspect_error,
+        entry_id,
+        kdf,
+        stub_fp,
+        payload_version,
+        foreign_kernel,
+    ) = match inspected_result {
+        Ok(inspected) => (
+            if inspected.is_patched {
+                "true"
+            } else {
+                "false"
+            },
+            if inspected.is_patched {
+                "patched"
+            } else {
+                "unpatched"
+            },
+            String::new(),
+            inspected.entry_id,
+            inspected.kdf_profile,
+            inspected
+                .stub_fp
+                .map_or_else(String::new, |fp| format!("{fp:016x}")),
+            inspected.payload_version,
+            inspected.foreign_kernel.unwrap_or(""),
+        ),
+        Err(err) => (
+            "null",
+            "unknown",
+            err.clone(),
+            None,
+            None,
+            String::new(),
+            None,
+            "",
+        ),
+    };
     let sha = if with_sha {
         sha256_file_hex(&resolved)
             .map(|(_, h)| h)
@@ -514,7 +690,7 @@ pub fn cmd_slot_info(args: &[String]) -> Result<(), String> {
     let kdf_json = kdf.map_or("null".to_string(), |k| k.to_string());
     let pv_json = payload_version.map_or("null".to_string(), |v| v.to_string());
     println!(
-        "{{\"slot\":\"{}\",\"slot_suffix\":\"{}\",\"device\":\"{}\",\"partition_bytes\":{},\"patched\":{},\"patched_state\":\"{}\",\"inspect_error\":\"{}\",\"entry_id\":{},\"kdf_profile\":{},\"stub_fp\":\"{}\",\"payload_version\":{},\"sha256\":\"{}\",\"has_stock_backup\":{},\"backup_path\":\"{}\",\"backup_sha256\":\"{}\",\"has_init_boot\":{},\"init_boot_device\":\"{}\",\"init_boot_bytes\":{}}}",
+        "{{\"slot\":\"{}\",\"slot_suffix\":\"{}\",\"device\":\"{}\",\"partition_bytes\":{},\"patched\":{},\"patched_state\":\"{}\",\"inspect_error\":\"{}\",\"entry_id\":{},\"kdf_profile\":{},\"stub_fp\":\"{}\",\"payload_version\":{},\"foreign_kernel\":\"{}\",\"sha256\":\"{}\",\"has_stock_backup\":{},\"backup_path\":\"{}\",\"backup_sha256\":\"{}\",\"has_init_boot\":{},\"init_boot_device\":\"{}\",\"init_boot_bytes\":{}}}",
         json_escape(&slot),
         json_escape(&active),
         json_escape(&resolved.to_string_lossy()),
@@ -526,6 +702,7 @@ pub fn cmd_slot_info(args: &[String]) -> Result<(), String> {
         kdf_json,
         json_escape(&stub_fp),
         pv_json,
+        json_escape(foreign_kernel),
         sha,
         has_backup,
         json_escape(&backup_path),
@@ -637,14 +814,9 @@ fn flash_verified(
                     return Err("boot image has empty kernel payload".to_string());
                 }
                 if !allow_raw {
-                    let mut whole = Vec::with_capacity(file_len as usize);
-                    reader
-                        .seek(SeekFrom::Start(0))
-                        .map_err(|e| format!("seek: {e}"))?;
-                    reader
-                        .read_to_end(&mut whole)
-                        .map_err(|e| format!("read whole image: {e}"))?;
-                    let (_, cfg) = find_patch_config(&whole).ok_or(
+                    let mut whole_file = File::open(input_path)
+                        .map_err(|e| format!("open {}: {e}", input_path.display()))?;
+                    let cfg = find_patch_config_in_boot_reader(&mut whole_file, file_len)?.ok_or(
                         "input boot image is not a valid PhaseRoot-patched image (missing PatchConfig); pass --allow-raw only for stock restore",
                     )?;
                     if cfg.fast_fail_key == 0 || cfg.verify_key == [0u8; 32] {
@@ -1087,11 +1259,26 @@ pub fn cmd_find_ksu_backup(args: &[String]) -> Result<(), String> {
     if cleaned.len() != 40 || !cleaned.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("invalid --sha1 (must be 40 hex characters)".to_string());
     }
-    let candidate = PathBuf::from(format!("/data/adb/ksu/ksu_backup_{cleaned}"));
-    if !candidate.is_file() {
+    let candidate_dirs = [
+        "/data/adb/ksu",
+        "/data/adb/sukisu",
+        "/data/adb/ksun",
+        "/data/adb/rksu",
+        "/data/adb/wildksu",
+        "/data/adb",
+    ];
+    let mut found_candidate: Option<PathBuf> = None;
+    for dir in candidate_dirs {
+        let p = PathBuf::from(format!("{dir}/ksu_backup_{cleaned}"));
+        if p.is_file() {
+            found_candidate = Some(p);
+            break;
+        }
+    }
+    let Some(candidate) = found_candidate else {
         println!("{{\"found\":false}}");
         return Ok(());
-    }
+    };
     let active = detect_active_slot();
     let max_bytes = validate_block_target(
         PartitionKind::InitBoot,
@@ -1115,6 +1302,183 @@ pub fn cmd_find_ksu_backup(args: &[String]) -> Result<(), String> {
             println!("{{\"found\":false,\"reason\":\"validation_or_sha1_mismatch\"}}");
         }
     }
+    Ok(())
+}
+
+/// Validates and extracts a Magisk stock backup (`magisk_backup_<sha1>.gz` or raw uncompressed
+/// backup) as a clean stock `boot` or `init_boot` image.
+fn validate_and_extract_magisk_backup(
+    candidate: &Path,
+    kind: PartitionKind,
+    out: &Path,
+    max_bytes: Option<u64>,
+    chown_uid: Option<u32>,
+) -> Result<Option<(u64, String)>, String> {
+    if !candidate.is_file() {
+        return Ok(None);
+    }
+    let raw_len = fs::metadata(candidate)
+        .map_err(|e| format!("stat {}: {e}", candidate.display()))?
+        .len();
+    if raw_len == 0 || raw_len > patch_engine::image::MAX_DECOMPRESSED as u64 {
+        return Ok(None);
+    }
+    let raw = fs::read(candidate).map_err(|e| format!("read {}: {e}", candidate.display()))?;
+    let comp = patch_engine::image::Compression::detect(&raw);
+    let plain = match comp {
+        patch_engine::image::Compression::Gzip => match patch_engine::image::decompress(&raw) {
+            Ok(b) => b,
+            Err(_) => return Ok(None),
+        },
+        _ => raw,
+    };
+    if plain.len() <= 4096 {
+        return Ok(None);
+    }
+    if let Some(limit) = max_bytes {
+        if plain.len() as u64 > limit {
+            return Ok(None);
+        }
+    }
+    let (_ver, kernel_size, ramdisk_size) = match parse_boot_header(&plain) {
+        Ok(v) => v,
+        Err(_) => return Ok(None),
+    };
+    match kind {
+        PartitionKind::InitBoot => {
+            if ramdisk_size == 0 || kernel_size != 0 {
+                return Ok(None);
+            }
+        }
+        PartitionKind::Boot => {
+            if kernel_size == 0 {
+                return Ok(None);
+            }
+        }
+    }
+    let inspect = match patch_engine::inspect_ksu_boot(&plain) {
+        Ok(r) => r,
+        Err(_) => return Ok(None),
+    };
+    if inspect.ksu_patched || inspect.magisk_patched {
+        return Ok(None);
+    }
+    if let Some(parent) = out.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+        }
+    }
+    let tmp = format!("{}.tmp.{}", out.display(), std::process::id());
+    {
+        let mut dst = File::create(&tmp).map_err(|e| format!("create {tmp}: {e}"))?;
+        dst.write_all(&plain)
+            .map_err(|e| format!("write {tmp}: {e}"))?;
+        dst.sync_all().map_err(|e| format!("sync {tmp}: {e}"))?;
+    }
+    if matches!(kind, PartitionKind::Boot) && validate_stock_boot_image(Path::new(&tmp)).is_err() {
+        let _ = fs::remove_file(&tmp);
+        return Ok(None);
+    }
+    let (_, sha256) = sha256_file_hex(Path::new(&tmp))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        if let Some(uid) = chown_uid {
+            if let Ok(c_path) = std::ffi::CString::new(tmp.as_str()) {
+                let _ = unsafe { libc::chown(c_path.as_ptr(), uid, u32::MAX) };
+            }
+        }
+    }
+    let _ = chown_uid;
+    fs::rename(&tmp, out).map_err(|e| format!("rename backup: {e}"))?;
+    Ok(Some((plain.len() as u64, sha256)))
+}
+
+/// `prctl boot find-magisk-backup --sha1 <40hex> --out <path> [--partition boot|init_boot] [--chown-uid <uid>]`
+///
+/// Locates Magisk's stock backup (`/data/magisk_backup_<sha1>.gz`, `/data/adb/magisk/magisk_backup_<sha1>.gz`,
+/// or uncompressed `/data/magisk_backup_<sha1>`), decompresses and validates it as a clean stock
+/// image matching `--partition`, then writes it to `--out`. Falls back cleanly with `{"found":false}`.
+pub fn cmd_find_magisk_backup(args: &[String]) -> Result<(), String> {
+    let sha1 = crate::take_opt(args, "--sha1").ok_or("find-magisk-backup needs --sha1 <40hex>")?;
+    let out = crate::take_opt(args, "--out").ok_or("find-magisk-backup needs --out <path>")?;
+    let kind = parse_partition_kind(crate::take_opt(args, "--partition").as_deref().or(Some("init_boot")))?;
+    let chown_uid = crate::take_opt(args, "--chown-uid").and_then(|s| s.parse::<u32>().ok());
+    let cleaned = sha1.trim().to_ascii_lowercase();
+    if cleaned.len() != 40 || !cleaned.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid --sha1 (must be 40 hex characters)".to_string());
+    }
+    let candidates = [
+        PathBuf::from(format!("/data/magisk_backup_{cleaned}.gz")),
+        PathBuf::from(format!("/data/adb/magisk/magisk_backup_{cleaned}.gz")),
+        PathBuf::from(format!("/data/adb/kitsune/magisk_backup_{cleaned}.gz")),
+        PathBuf::from(format!("/data/magisk_backup_{cleaned}")),
+    ];
+    let Some(candidate) = candidates.into_iter().find(|p| p.is_file()) else {
+        println!("{{\"found\":false}}");
+        return Ok(());
+    };
+    let active = detect_active_slot();
+    let max_bytes = validate_block_target(kind, &resolve_partition(kind.base(), &active))
+        .ok()
+        .map(|(_, part_size)| part_size);
+    match validate_and_extract_magisk_backup(&candidate, kind, Path::new(&out), max_bytes, chown_uid)? {
+        Some((bytes, sha256)) => {
+            println!(
+                "{{\"found\":true,\"source\":\"{}\",\"out\":\"{}\",\"bytes\":{},\"sha256\":\"{}\"}}",
+                json_escape(&candidate.to_string_lossy()),
+                json_escape(&out),
+                bytes,
+                sha256
+            );
+        }
+        None => {
+            println!("{{\"found\":false,\"reason\":\"validation_failed\"}}");
+        }
+    }
+    Ok(())
+}
+
+/// `prctl boot find-apatch-backup --out <path> [--chown-uid <uid>]`
+///
+/// Locates APatch / FolkPatch's saved stock `boot.img` backup (`ori.img` / `boot_backup.img` /
+/// `stock_boot.img`), validates it as a clean stock boot image, and writes it to `--out`.
+pub fn cmd_find_apatch_backup(args: &[String]) -> Result<(), String> {
+    let out = crate::take_opt(args, "--out").ok_or("find-apatch-backup needs --out <path>")?;
+    let chown_uid = crate::take_opt(args, "--chown-uid").and_then(|s| s.parse::<u32>().ok());
+    let candidates = [
+        PathBuf::from("/data/adb/ap/ori.img"),
+        PathBuf::from("/data/adb/ap/boot_backup.img"),
+        PathBuf::from("/data/adb/ap/stock_boot.img"),
+        PathBuf::from("/data/adb/folkpatch/ori.img"),
+    ];
+    let active = detect_active_slot();
+    let max_bytes = validate_block_target(PartitionKind::Boot, &resolve_partition("boot", &active))
+        .ok()
+        .map(|(_, part_size)| part_size);
+    for candidate in candidates {
+        if !candidate.is_file() {
+            continue;
+        }
+        if let Some((bytes, sha256)) = validate_and_extract_magisk_backup(
+            &candidate,
+            PartitionKind::Boot,
+            Path::new(&out),
+            max_bytes,
+            chown_uid,
+        )? {
+            println!(
+                "{{\"found\":true,\"source\":\"{}\",\"out\":\"{}\",\"bytes\":{},\"sha256\":\"{}\"}}",
+                json_escape(&candidate.to_string_lossy()),
+                json_escape(&out),
+                bytes,
+                sha256
+            );
+            return Ok(());
+        }
+    }
+    println!("{{\"found\":false}}");
     Ok(())
 }
 
@@ -1613,32 +1977,13 @@ pub fn validate_stock_boot_image(path: &Path) -> Result<(), String> {
         return Err("stock boot image has empty kernel payload".to_string());
     }
     let mut f = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
-    let scan_end = 4096u64.saturating_add(kernel_size as u64).min(file_len);
-    f.seek(SeekFrom::Start(4096))
-        .map_err(|e| format!("seek {}: {e}", path.display()))?;
-    let chunk_cap = 1024usize * 1024;
-    let cfg_size = shared_abi::SIZE;
-    let mut carry: Vec<u8> = Vec::new();
-    let mut remaining = scan_end.saturating_sub(4096);
-    while remaining > 0 {
-        let want = remaining.min(chunk_cap as u64) as usize;
-        let old_len = carry.len();
-        carry.resize(old_len + want, 0u8);
-        f.read_exact(&mut carry[old_len..])
-            .map_err(|e| format!("read kernel payload {}: {e}", path.display()))?;
-        if let Some((_, cfg)) = find_patch_config(&carry) {
-            if cfg.fast_fail_key != 0 {
-                return Err(
-                    "refusing to restore a PhaseRoot-patched boot image (contains active PatchConfig)"
-                        .to_string(),
-                );
-            }
+    if let Some(cfg) = find_patch_config_in_boot_reader(&mut f, file_len)? {
+        if cfg.fast_fail_key != 0 {
+            return Err(
+                "refusing to restore a PhaseRoot-patched boot image (contains active PatchConfig)"
+                    .to_string(),
+            );
         }
-        if carry.len() > cfg_size {
-            let keep_from = carry.len() - cfg_size;
-            carry.drain(..keep_from);
-        }
-        remaining -= want as u64;
     }
     Ok(())
 }
@@ -2264,5 +2609,209 @@ mod tests {
         assert_eq!(parse_reboot_mode(Some("fastbootd")), Ok(Some("fastboot")));
         assert!(parse_reboot_mode(Some("sideload")).is_err());
         assert!(parse_reboot_mode(Some(";reboot")).is_err());
+    }
+
+    fn make_test_patch_config(entry_id: u16) -> PatchConfig {
+        let mut cfg = PatchConfig::placeholder();
+        cfg.entry_id = entry_id;
+        cfg.fast_fail_key = 0x1122_3344_5566_7788;
+        cfg.verify_key = [0xAB; 32];
+        cfg.set_stub_fingerprint(0x0123_4567_89ab_cdef);
+        cfg.set_payload_version(4);
+        cfg.seal();
+        cfg
+    }
+
+    fn make_v4_boot_with_kernel(kernel: &[u8], page_aligned: bool) -> Vec<u8> {
+        let hdr_len = 1584usize;
+        let pad = if page_aligned { 4096 - hdr_len } else { 0 };
+        let mut img = vec![0u8; hdr_len + pad];
+        img[0..8].copy_from_slice(b"ANDROID!");
+        img[8..12].copy_from_slice(&(kernel.len() as u32).to_le_bytes());
+        img[20..24].copy_from_slice(&(hdr_len as u32).to_le_bytes());
+        img[40..44].copy_from_slice(&4u32.to_le_bytes());
+        img.extend_from_slice(kernel);
+        if img.len() < 8192 {
+            img.resize(8192, 0);
+        }
+        img
+    }
+
+    #[test]
+    fn inspects_and_validates_compressed_and_tightly_packed_boot_images() {
+        let dir = std::env::temp_dir().join(format!("pr-comp-boot-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut plain_clean = vec![0u8; 8192];
+        plain_clean[0x38..0x3C].copy_from_slice(b"ARMd");
+        let mut plain_patched = plain_clean.clone();
+        let cfg = make_test_patch_config(9);
+        plain_patched[0x100..0x100 + shared_abi::SIZE].copy_from_slice(&cfg.to_bytes());
+
+        for (label, comp) in [
+            ("lz4-legacy", patch_engine::image::Compression::Lz4Legacy),
+            ("gzip", patch_engine::image::Compression::Gzip),
+            ("lz4-frame", patch_engine::image::Compression::Lz4Frame),
+        ] {
+            let k_clean = patch_engine::image::compress(&plain_clean, comp).unwrap();
+            let k_patched = patch_engine::image::compress(&plain_patched, comp).unwrap();
+
+            for page_aligned in [true, false] {
+                let clean_img = make_v4_boot_with_kernel(&k_clean, page_aligned);
+                let patched_img = make_v4_boot_with_kernel(&k_patched, page_aligned);
+                let clean_path = dir.join(format!("clean_{label}_{page_aligned}.img"));
+                let patched_path = dir.join(format!("patched_{label}_{page_aligned}.img"));
+                fs::write(&clean_path, &clean_img).unwrap();
+                fs::write(&patched_path, &patched_img).unwrap();
+
+                let ins_clean = inspect_boot_device(&clean_path, clean_img.len() as u64)
+                    .expect("inspect clean compressed");
+                assert_eq!(ins_clean, BootInspect::UNPATCHED, "{label}/{page_aligned}");
+                validate_stock_boot_image(&clean_path).expect("clean stock must pass");
+
+                let ins_patched = inspect_boot_device(&patched_path, patched_img.len() as u64)
+                    .expect("inspect patched compressed");
+                assert!(ins_patched.is_patched, "{label}/{page_aligned}");
+                assert_eq!(ins_patched.entry_id, Some(9));
+                assert_eq!(ins_patched.stub_fp, Some(0x0123_4567_89ab_cdef));
+
+                let mut f = File::open(&patched_path).unwrap();
+                let found = find_patch_config_in_boot_reader(&mut f, patched_img.len() as u64)
+                    .unwrap()
+                    .expect("flash_verified reader must find PatchConfig");
+                assert_eq!(found.entry_id, 9);
+
+                let err = validate_stock_boot_image(&patched_path).unwrap_err();
+                assert!(err.contains("PhaseRoot-patched"), "{label}: {err}");
+            }
+        }
+
+        // zstd must fail closed rather than silently returning unpatched.
+        let zstd_img = make_v4_boot_with_kernel(&[0x28, 0xB5, 0x2F, 0xFD, 0, 0, 0, 0], true);
+        let zstd_path = dir.join("zstd.img");
+        fs::write(&zstd_path, &zstd_img).unwrap();
+        let err = inspect_boot_device(&zstd_path, zstd_img.len() as u64).unwrap_err();
+        assert!(err.contains("zstd"), "expected zstd error, got: {err}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_magisk_backup_extracts_clean_gzip_backup_and_rejects_patched_or_wrong_partition() {
+        let dir = std::env::temp_dir().join(format!("pr-magisk-bk-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mk_cpio = |entries: Vec<(&str, &[u8])>| -> Vec<u8> {
+            let archive = patch_engine::CpioArchive {
+                entries: entries
+                    .into_iter()
+                    .map(|(name, data)| patch_engine::CpioEntry {
+                        ino: 1,
+                        mode: 0o100755,
+                        uid: 0,
+                        gid: 0,
+                        nlink: 1,
+                        mtime: 0,
+                        filesize: data.len() as u32,
+                        devmajor: 0,
+                        devminor: 0,
+                        rdevmajor: 0,
+                        rdevminor: 0,
+                        name: name.as_bytes().to_vec(),
+                        data: data.to_vec(),
+                    })
+                    .collect(),
+            };
+            archive.serialize()
+        };
+
+        let make_init_boot = |ramdisk: &[u8]| -> Vec<u8> {
+            let mut img = vec![0u8; 4096];
+            img[0..8].copy_from_slice(b"ANDROID!");
+            img[8..12].copy_from_slice(&0u32.to_le_bytes());
+            img[12..16].copy_from_slice(&(ramdisk.len() as u32).to_le_bytes());
+            img[20..24].copy_from_slice(&1584u32.to_le_bytes());
+            img[40..44].copy_from_slice(&4u32.to_le_bytes());
+            img.extend_from_slice(ramdisk);
+            if img.len() < 8192 {
+                img.resize(8192, 0);
+            }
+            img
+        };
+
+        // 1. Clean init_boot gzip backup extracts for InitBoot and rejects for Boot.
+        let clean_init_raw = make_init_boot(&mk_cpio(vec![("init", b"STOCK_INIT")]));
+        let clean_init_gz =
+            patch_engine::image::compress(&clean_init_raw, patch_engine::image::Compression::Gzip)
+                .unwrap();
+        let clean_init_path = dir.join("magisk_backup_init.gz");
+        fs::write(&clean_init_path, &clean_init_gz).unwrap();
+        let out_init = dir.join("out_init.img");
+        let extracted = validate_and_extract_magisk_backup(
+            &clean_init_path,
+            PartitionKind::InitBoot,
+            &out_init,
+            None,
+            None,
+        )
+        .unwrap()
+        .expect("clean init_boot backup must extract");
+        assert_eq!(extracted.0, clean_init_raw.len() as u64);
+        assert_eq!(fs::read(&out_init).unwrap(), clean_init_raw);
+
+        let wrong_part = validate_and_extract_magisk_backup(
+            &clean_init_path,
+            PartitionKind::Boot,
+            &dir.join("out_wrong.img"),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(wrong_part.is_none());
+
+        // 2. Magisk-patched init_boot backup must be rejected.
+        let patched_init_raw = make_init_boot(&mk_cpio(vec![
+            ("init", b"MAGISKINIT"),
+            (".backup/.magisk", b"KEEPVERITY=true\n"),
+        ]));
+        let patched_init_gz =
+            patch_engine::image::compress(&patched_init_raw, patch_engine::image::Compression::Gzip)
+                .unwrap();
+        let patched_init_path = dir.join("magisk_backup_patched.gz");
+        fs::write(&patched_init_path, &patched_init_gz).unwrap();
+        assert!(validate_and_extract_magisk_backup(
+            &patched_init_path,
+            PartitionKind::InitBoot,
+            &dir.join("out_patched.img"),
+            None,
+            None,
+        )
+        .unwrap()
+        .is_none());
+
+        // 3. Clean boot gzip backup extracts for Boot.
+        let mut kernel = vec![0u8; 4096];
+        kernel[0x38..0x3C].copy_from_slice(b"ARMd");
+        let clean_boot_raw = make_v4_boot_with_kernel(&kernel, true);
+        let clean_boot_gz =
+            patch_engine::image::compress(&clean_boot_raw, patch_engine::image::Compression::Gzip)
+                .unwrap();
+        let clean_boot_path = dir.join("magisk_backup_boot.gz");
+        fs::write(&clean_boot_path, &clean_boot_gz).unwrap();
+        let out_boot = dir.join("out_boot.img");
+        let extracted_boot = validate_and_extract_magisk_backup(
+            &clean_boot_path,
+            PartitionKind::Boot,
+            &out_boot,
+            None,
+            None,
+        )
+        .unwrap()
+        .expect("clean boot backup must extract");
+        assert_eq!(extracted_boot.0, clean_boot_raw.len() as u64);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
